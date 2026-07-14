@@ -187,7 +187,7 @@ Create `package.json` with scripts:
 Run:
 
 ```powershell
-pnpm add vue pinia zod lucide-vue-next
+pnpm add vue pinia zod @lucide/vue
 pnpm add -D electron electron-vite vite typescript vue-tsc @vitejs/plugin-vue vitest @vitest/coverage-v8 happy-dom @vue/test-utils @playwright/test electron-builder eslint @eslint/js typescript-eslint eslint-plugin-vue prettier
 ```
 

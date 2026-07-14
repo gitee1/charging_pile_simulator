@@ -2,6 +2,10 @@
   "name": "ykc-charger-simulator",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22.12.0 <23"
+  },
+  "packageManager": "pnpm@10.33.2",
   "main": "out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
@@ -15,7 +19,7 @@
     "dist:win": "pnpm build && electron-builder --win nsis portable"
   },
   "dependencies": {
-    "lucide-vue-next": "1.0.0",
+    "@lucide/vue": "1.24.0",
     "pinia": "3.0.4",
     "vue": "3.5.39",
     "zod": "4.4.3"
@@ -23,7 +27,7 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.61.1",
-    "@types/node": "26.1.1",
+    "@types/node": "22.20.1",
     "@vitejs/plugin-vue": "6.0.7",
     "@vitest/coverage-v8": "4.1.10",
     "@vue/test-utils": "2.4.11",
