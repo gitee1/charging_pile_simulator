@@ -57,27 +57,24 @@ function physicalCard(value: Buffer): Buffer {
   return fixedBuffer(value, 8, 'physicalCard')
 }
 
-function exactAscii(value: string, bytes: number, field: string): Buffer {
-  if (typeof value !== 'string' || value.length !== bytes) {
-    invalidField(field, value)
+function encodeVin(value: string): Buffer {
+  if (value === '') return Buffer.alloc(17)
+  if (typeof value !== 'string' || value.length !== 17) {
+    invalidField('vin', value)
   }
-  const encoded = decodeField(field, () => encodeAscii(value, bytes))
-  if (encoded.includes(0)) invalidField(field, value)
+  const encoded = decodeField('vin', () => encodeAscii(value, 17))
+  if (encoded.includes(0)) invalidField('vin', value)
   return encoded
 }
 
-function decodeExactAscii(
-  body: Buffer,
-  offset: number,
-  bytes: number,
-  field: string,
-): string {
-  const encoded = body.subarray(offset, offset + bytes)
-  if (encoded.includes(0)) invalidField(field, Buffer.from(encoded))
+function decodeVin(body: Buffer, offset: number): string {
+  const encoded = body.subarray(offset, offset + 17)
+  if (encoded.every((byte) => byte === 0)) return ''
+  if (encoded.includes(0)) invalidField('vin', Buffer.from(encoded))
   try {
     return decodeAscii(encoded)
   } catch (error) {
-    invalidField(field, Buffer.from(encoded), error)
+    invalidField('vin', Buffer.from(encoded), error)
   }
 }
 
@@ -95,7 +92,20 @@ function decodeLogicalCard(
 
 function bigintBytes(value: bigint, bytes: number, field: string): Buffer {
   if (typeof value !== 'bigint') invalidField(field, value)
-  return decodeField(field, () => writeUIntLE(value, bytes))
+  try {
+    return writeUIntLE(value, bytes)
+  } catch (error) {
+    invalidField(field, value, error)
+  }
+}
+
+function decodeTime(body: Buffer, offset: number, field: string): Date {
+  const encoded = Buffer.from(body.subarray(offset, offset + 7))
+  try {
+    return decodeCp56Time2a(encoded)
+  } catch (error) {
+    invalidField(field, encoded, error)
+  }
 }
 
 function decodeTransactionHeader(body: Buffer): TransactionMessage {
@@ -140,7 +150,7 @@ export const pileStartRequestCodec = exactBodyCodec<PileStartRequest>(
         passwordRequired: enumValue(body[9], [0, 1], 'passwordRequired'),
         physicalCard: physicalCard(body.subarray(10, 18)),
         passwordMd5: fixedBuffer(body.subarray(18, 34), 16, 'passwordMd5'),
-        vin: decodeExactAscii(wireVin, 0, 17, 'vin'),
+        vin: decodeVin(wireVin, 0),
       }
     },
     encode: (message) => {
@@ -151,7 +161,7 @@ export const pileStartRequestCodec = exactBodyCodec<PileStartRequest>(
         Buffer.from([message.startMethod, message.passwordRequired]),
         physicalCard(message.physicalCard),
         fixedBuffer(message.passwordMd5, 16, 'passwordMd5'),
-        Buffer.from(exactAscii(message.vin, 17, 'vin')).reverse(),
+        Buffer.from(encodeVin(message.vin)).reverse(),
       ])
     },
   },
@@ -309,12 +319,8 @@ export const transactionRecordCodec = exactBodyCodec<TransactionRecord>(
   {
     decode: (body) => ({
       ...decodeTransactionHeader(body),
-      startTime: decodeField('startTime', () =>
-        decodeCp56Time2a(body.subarray(24, 31)),
-      ),
-      endTime: decodeField('endTime', () =>
-        decodeCp56Time2a(body.subarray(31, 38)),
-      ),
+      startTime: decodeTime(body, 24, 'startTime'),
+      endTime: decodeTime(body, 31, 'endTime'),
       sharp: decodeTariff(body, 38),
       peak: decodeTariff(body, 54),
       flat: decodeTariff(body, 70),
@@ -324,11 +330,9 @@ export const transactionRecordCodec = exactBodyCodec<TransactionRecord>(
       totalEnergyTenThousandths: readUIntLE(body, 112, 4),
       totalLossEnergyTenThousandths: readUIntLE(body, 116, 4),
       totalAmountTenThousandths: readUIntLE(body, 120, 4),
-      vin: decodeExactAscii(body, 124, 17, 'vin'),
+      vin: decodeVin(body, 124),
       transactionType: enumValue(body[141], [1, 2, 4, 5], 'transactionType'),
-      transactionTime: decodeField('transactionTime', () =>
-        decodeCp56Time2a(body.subarray(142, 149)),
-      ),
+      transactionTime: decodeTime(body, 142, 'transactionTime'),
       stopReason: stopReason(body[149]),
       physicalCard: physicalCard(body.subarray(150, 158)),
     }),
@@ -364,7 +368,7 @@ export const transactionRecordCodec = exactBodyCodec<TransactionRecord>(
           4,
           'totalAmountTenThousandths',
         ),
-        exactAscii(message.vin, 17, 'vin'),
+        encodeVin(message.vin),
         Buffer.from([message.transactionType]),
         decodeField('transactionTime', () =>
           encodeCp56Time2a(message.transactionTime),

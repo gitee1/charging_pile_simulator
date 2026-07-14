@@ -16,6 +16,7 @@ import {
   remoteStartResponseCodec,
   remoteStopRequestCodec,
   remoteStopResponseCodec,
+  type MessageCodec,
 } from '../../../src/core/protocol/messages'
 
 const PILE = createPileCode('55031412782305')
@@ -25,12 +26,10 @@ const PHYSICAL_CARD = Buffer.from('00000000d14b0a54', 'hex')
 const VIN = 'LDC123456789ABCDE'
 
 const BODY = {
-  pileStartRequest: Buffer.concat([
-    Buffer.from('55031412782305010300', 'hex'),
-    Buffer.from('00000000d14b0a54', 'hex'),
-    Buffer.alloc(16),
-    Buffer.from('454443424139383736353433323143444c', 'hex'),
-  ]),
+  pileStartRequest: Buffer.from(
+    '5503141278230501030000000000d14b0a5400000000000000000000000000000000454443424139383736353433323143444c',
+    'hex',
+  ),
   platformStartResponse: Buffer.from(
     '5503141278230501201806191444468055031412782305010000001000000573a0860100010b',
     'hex',
@@ -46,6 +45,11 @@ const BODY = {
   remoteStopRequest: Buffer.from('5503141278230501', 'hex'),
   remoteStopResponse: Buffer.from('55031412782305010100', 'hex'),
 } as const
+
+const ZERO_VIN_PILE_START_BODY = Buffer.from(
+  '5503141278230501010000000000d14b0a54000000000000000000000000000000000000000000000000000000000000000000',
+  'hex',
+)
 
 function expectFieldError(
   action: () => unknown,
@@ -79,6 +83,23 @@ describe('charging start operation codecs', () => {
       vin: VIN,
     })
     expect(pileStartRequestCodec.encode(decoded)).toEqual(BODY.pileStartRequest)
+  })
+
+  it('round-trips the PDF all-zero type 0x31 VIN as an empty domain VIN', () => {
+    const decoded = pileStartRequestCodec.decode(ZERO_VIN_PILE_START_BODY)
+
+    expect(decoded.vin).toBe('')
+    expect(pileStartRequestCodec.encode(decoded)).toEqual(
+      ZERO_VIN_PILE_START_BODY,
+    )
+    expect(
+      pileStartRequestCodec
+        .encode({
+          ...pileStartRequestCodec.decode(BODY.pileStartRequest),
+          vin: '',
+        })
+        .subarray(34, 51),
+    ).toEqual(Buffer.alloc(17))
   })
 
   it('keeps logical BCD cards distinct from owned physical binary cards', () => {
@@ -250,6 +271,121 @@ describe('charging stop operation codecs', () => {
 
 describe('operation validation and registry dispatch', () => {
   it.each([
+    {
+      title: '0x31 pile start request',
+      type: 0x31,
+      codec: pileStartRequestCodec as MessageCodec<unknown>,
+      body: BODY.pileStartRequest,
+      bodyLength: 51,
+      dataLength: 55,
+      expected: {
+        pileCode: PILE,
+        gunCode: GUN,
+        startMethod: 3,
+        passwordRequired: 0,
+        physicalCard: PHYSICAL_CARD,
+        passwordMd5: Buffer.alloc(16),
+        vin: VIN,
+      },
+    },
+    {
+      title: '0x32 platform start response',
+      type: 0x32,
+      codec: platformStartResponseCodec as MessageCodec<unknown>,
+      body: BODY.platformStartResponse,
+      bodyLength: 38,
+      dataLength: 42,
+      expected: {
+        transactionId: Buffer.from('55031412782305012018061914444680', 'hex'),
+        pileCode: PILE,
+        gunCode: GUN,
+        logicalCard: LOGICAL_CARD,
+        balance: 100_000n,
+        result: 1,
+        failureReason: 11,
+      },
+    },
+    {
+      title: '0x33 remote start response',
+      type: 0x33,
+      codec: remoteStartResponseCodec as MessageCodec<unknown>,
+      body: BODY.remoteStartResponse,
+      bodyLength: 26,
+      dataLength: 30,
+      expected: {
+        transactionId: Buffer.from('55031412782305012018061914444680', 'hex'),
+        pileCode: PILE,
+        gunCode: GUN,
+        result: 1,
+        failureReason: 0,
+      },
+    },
+    {
+      title: '0x34 remote start request',
+      type: 0x34,
+      codec: remoteStartRequestCodec as MessageCodec<unknown>,
+      body: BODY.remoteStartRequest,
+      bodyLength: 44,
+      dataLength: 48,
+      expected: {
+        transactionId: Buffer.from('55031412782305012018061914444680', 'hex'),
+        pileCode: PILE,
+        gunCode: GUN,
+        logicalCard: LOGICAL_CARD,
+        physicalCard: PHYSICAL_CARD,
+        balance: 100_000n,
+      },
+    },
+    {
+      title: '0x35 remote stop response',
+      type: 0x35,
+      codec: remoteStopResponseCodec as MessageCodec<unknown>,
+      body: BODY.remoteStopResponse,
+      bodyLength: 10,
+      dataLength: 14,
+      expected: {
+        pileCode: PILE,
+        gunCode: GUN,
+        result: 1,
+        failureReason: 0,
+      },
+    },
+    {
+      title: '0x36 remote stop request',
+      type: 0x36,
+      codec: remoteStopRequestCodec as MessageCodec<unknown>,
+      body: BODY.remoteStopRequest,
+      bodyLength: 8,
+      dataLength: 12,
+      expected: { pileCode: PILE, gunCode: GUN },
+    },
+  ])(
+    'accepts the independent $title literal body and frame metadata',
+    ({ type, codec, body, bodyLength, dataLength, expected }) => {
+      const mutableBody = Buffer.from(body)
+      const decoded = codec.decode(mutableBody)
+      mutableBody.fill(0)
+
+      expect(body).toHaveLength(bodyLength)
+      expect(decoded).toEqual(expected)
+      expect(codec.encode(decoded)).toEqual(body)
+
+      const frame = encodeFrame({
+        sequence: 0x8123,
+        encryption: 0,
+        type,
+        body,
+      })
+      expect(frame[1]).toBe(dataLength)
+      expect(decodeFrame(frame)).toMatchObject({
+        sequence: 0x8123,
+        type,
+        body,
+      })
+    },
+  )
+
+  it.each([
     { type: '0x31', codec: pileStartRequestCodec, length: 51 },
     { type: '0x32', codec: platformStartResponseCodec, length: 38 },
     { type: '0x33', codec: remoteStartResponseCodec, length: 26 },
@@ -288,6 +424,16 @@ describe('operation validation and registry dispatch', () => {
     )
   })
 
+  it('rejects a mixed NUL/ASCII reverse VIN with exact wire context', () => {
+    const malformed = Buffer.from(BODY.pileStartRequest)
+    malformed[42] = 0
+    expectFieldError(
+      () => pileStartRequestCodec.decode(malformed),
+      'vin',
+      Buffer.from(malformed.subarray(34, 51)).reverse(),
+    )
+  })
+
   it('rejects malformed logical cards and physical-card lengths', () => {
     const malformed = Buffer.from(BODY.remoteStartRequest)
     malformed[24] = 0xfa
@@ -306,6 +452,19 @@ describe('operation validation and registry dispatch', () => {
         }),
       'physicalCard',
       Buffer.alloc(7),
+    )
+  })
+
+  it('reports the exact out-of-range balance on encode', () => {
+    const decoded = remoteStartRequestCodec.decode(BODY.remoteStartRequest)
+    expectFieldError(
+      () =>
+        remoteStartRequestCodec.encode({
+          ...decoded,
+          balance: 0x1_0000_0000n,
+        }),
+      'balance',
+      0x1_0000_0000n,
     )
   })
 

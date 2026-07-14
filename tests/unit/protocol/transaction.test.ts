@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 
 import { describe, expect, it } from 'vitest'
 
-import { encodeFrame } from '../../../src/core/protocol/frame'
+import { decodeFrame, encodeFrame } from '../../../src/core/protocol/frame'
 import {
   createGunCode,
   createPileCode,
@@ -17,29 +17,20 @@ const GUN = createGunCode('01')
 const VIN = 'LDC123456789ABCDE'
 const PHYSICAL_CARD = Buffer.from('00000000d14b0a54', 'hex')
 
-const START_TIME = Buffer.from('98b70e11300314', 'hex')
-const END_TIME = Buffer.from('40e20f12300314', 'hex')
-const TRANSACTION_TIME = Buffer.from('00001013300314', 'hex')
+const TRANSACTION_BODY = Buffer.from(
+  '55031412782305012018061910262392550314127823050198b70e1130031440e20f12300314a1860100122700001327000014270000410d0300224e0000234e0000244e0000e1930400327500003375000034750000811a0600429c0000439c0000449c000005040302010e0d0c0b0a55c3000056c3000057c300004c4443313233343536373839414243444505000010133003144500000000d14b0a54',
+  'hex',
+)
 
-const TRANSACTION_BODY = Buffer.concat([
-  TRANSACTION_ID,
-  Buffer.from('5503141278230501', 'hex'),
-  START_TIME,
-  END_TIME,
-  Buffer.from('a1860100122700001327000014270000', 'hex'),
-  Buffer.from('410d0300224e0000234e0000244e0000', 'hex'),
-  Buffer.from('e1930400327500003375000034750000', 'hex'),
-  Buffer.from('811a0600429c0000439c0000449c0000', 'hex'),
-  Buffer.from('05040302010e0d0c0b0a', 'hex'),
-  Buffer.from('55c3000056c3000057c30000', 'hex'),
-  Buffer.from(VIN, 'ascii'),
-  Buffer.from([0x05]),
-  TRANSACTION_TIME,
-  Buffer.from([0x45]),
-  PHYSICAL_CARD,
-])
+const ZERO_VIN_TRANSACTION_BODY = Buffer.from(
+  '55031412782305012018061910262392550314127823050198b70e1130031440e20f12300314a1860100122700001327000014270000410d0300224e0000234e0000244e0000e1930400327500003375000034750000811a0600429c0000439c0000449c000005040302010e0d0c0b0a55c3000056c3000057c30000000000000000000000000000000000000005000010133003144500000000d14b0a54',
+  'hex',
+)
 
-const CONFIRMATION_BODY = Buffer.concat([TRANSACTION_ID, Buffer.from([0x01])])
+const CONFIRMATION_BODY = Buffer.from(
+  '5503141278230501201806191026239201',
+  'hex',
+)
 
 function expectFieldError(
   action: () => unknown,
@@ -60,6 +51,85 @@ function expectFieldError(
 }
 
 describe('type 0x3b transaction record codec', () => {
+  it('accepts the complete independent literal with exact frame metadata', () => {
+    const mutableBody = Buffer.from(TRANSACTION_BODY)
+    const decoded = transactionRecordCodec.decode(mutableBody)
+    mutableBody.fill(0)
+
+    expect(decoded).toEqual({
+      transactionId: TRANSACTION_ID,
+      pileCode: PILE,
+      gunCode: GUN,
+      startTime: new Date(2020, 2, 16, 17, 14, 47),
+      endTime: new Date(2020, 2, 16, 18, 15, 57, 920),
+      sharp: {
+        priceHundredThousandths: 100_001n,
+        energyTenThousandths: 10_002n,
+        lossEnergyTenThousandths: 10_003n,
+        amountTenThousandths: 10_004n,
+      },
+      peak: {
+        priceHundredThousandths: 200_001n,
+        energyTenThousandths: 20_002n,
+        lossEnergyTenThousandths: 20_003n,
+        amountTenThousandths: 20_004n,
+      },
+      flat: {
+        priceHundredThousandths: 300_001n,
+        energyTenThousandths: 30_002n,
+        lossEnergyTenThousandths: 30_003n,
+        amountTenThousandths: 30_004n,
+      },
+      valley: {
+        priceHundredThousandths: 400_001n,
+        energyTenThousandths: 40_002n,
+        lossEnergyTenThousandths: 40_003n,
+        amountTenThousandths: 40_004n,
+      },
+      meterStartTenThousandths: 0x01_0203_0405n,
+      meterEndTenThousandths: 0x0a_0b0c_0d0en,
+      totalEnergyTenThousandths: 50_005n,
+      totalLossEnergyTenThousandths: 50_006n,
+      totalAmountTenThousandths: 50_007n,
+      vin: VIN,
+      transactionType: 5,
+      transactionTime: new Date(2020, 2, 16, 19, 16, 0),
+      stopReason: 0x45,
+      physicalCard: PHYSICAL_CARD,
+    })
+    expect(transactionRecordCodec.encode(decoded)).toEqual(TRANSACTION_BODY)
+
+    const frame = encodeFrame({
+      sequence: 0x8123,
+      encryption: 0,
+      type: 0x3b,
+      body: TRANSACTION_BODY,
+    })
+    expect(frame[1]).toBe(162)
+    expect(decodeFrame(frame)).toMatchObject({
+      sequence: 0x8123,
+      type: 0x3b,
+      body: TRANSACTION_BODY,
+    })
+  })
+
+  it('round-trips the PDF all-zero type 0x3b VIN as an empty domain VIN', () => {
+    const decoded = transactionRecordCodec.decode(ZERO_VIN_TRANSACTION_BODY)
+
+    expect(decoded.vin).toBe('')
+    expect(transactionRecordCodec.encode(decoded)).toEqual(
+      ZERO_VIN_TRANSACTION_BODY,
+    )
+    expect(
+      transactionRecordCodec
+        .encode({
+          ...transactionRecordCodec.decode(TRANSACTION_BODY),
+          vin: '',
+        })
+        .subarray(124, 141),
+    ).toEqual(Buffer.alloc(17))
+  })
+
   it('matches the PDF 0xa2 data length and exact 158-byte codec body', () => {
     expect(TRANSACTION_BODY).toHaveLength(158)
     const frame = encodeFrame({
@@ -198,7 +268,11 @@ describe('type 0x3b transaction record codec', () => {
 
     const badTime = Buffer.from(TRANSACTION_BODY)
     badTime[26] = 60
-    expectFieldError(() => transactionRecordCodec.decode(badTime), 'startTime')
+    expectFieldError(
+      () => transactionRecordCodec.decode(badTime),
+      'startTime',
+      badTime.subarray(24, 31),
+    )
   })
 
   it('rejects short and extra bodies and out-of-range raw integers', () => {
@@ -224,6 +298,7 @@ describe('type 0x3b transaction record codec', () => {
           meterStartTenThousandths: 0x1_0000_0000_00n,
         }),
       'meterStartTenThousandths',
+      0x1_0000_0000_00n,
     )
     expectFieldError(
       () =>
@@ -232,11 +307,37 @@ describe('type 0x3b transaction record codec', () => {
           sharp: { ...decoded.sharp, priceHundredThousandths: -1n },
         }),
       'sharp.priceHundredThousandths',
+      -1n,
     )
   })
 })
 
 describe('type 0x40 transaction confirmation codec', () => {
+  it('accepts the complete independent literal with exact frame metadata', () => {
+    const mutableBody = Buffer.from(CONFIRMATION_BODY)
+    const decoded = transactionConfirmationCodec.decode(mutableBody)
+    mutableBody.fill(0)
+
+    expect(decoded).toEqual({ transactionId: TRANSACTION_ID, result: 1 })
+    expect(transactionConfirmationCodec.encode(decoded)).toEqual(
+      CONFIRMATION_BODY,
+    )
+
+    const frame = encodeFrame({
+      sequence: 0x8123,
+      encryption: 0,
+      type: 0x40,
+      body: CONFIRMATION_BODY,
+    })
+    expect(CONFIRMATION_BODY).toHaveLength(17)
+    expect(frame[1]).toBe(21)
+    expect(decodeFrame(frame)).toMatchObject({
+      sequence: 0x8123,
+      type: 0x40,
+      body: CONFIRMATION_BODY,
+    })
+  })
+
   it.each([{ result: 0 }, { result: 1 }] as const)(
     'round-trips confirmation result $result',
     ({ result }) => {
