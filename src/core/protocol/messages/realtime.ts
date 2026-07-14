@@ -907,6 +907,8 @@ export const bmsInformationCodec = exactBodyCodec<BmsInformation>(
       const secondStatus = body[30]
       const maxBatteryTemperatureCelsius = decodeTemperature(body[25])
       const minBatteryTemperatureCelsius = decodeTemperature(body[27])
+      const maxTemperaturePoint = body[26] + 1
+      const minTemperaturePoint = body[28] + 1
       integer(
         maxBatteryTemperatureCelsius,
         'maxBatteryTemperatureCelsius',
@@ -919,14 +921,16 @@ export const bmsInformationCodec = exactBodyCodec<BmsInformation>(
         -50,
         200,
       )
+      integer(maxTemperaturePoint, 'maxTemperaturePoint', 1, 128)
+      integer(minTemperaturePoint, 'minTemperaturePoint', 1, 128)
       assertReserved(secondStatus, 0xc0, 'status.reserved')
       return {
         ...decodeTransactionHeader(body),
         maxCellVoltageNumber: body[24] + 1,
         maxBatteryTemperatureCelsius,
-        maxTemperaturePoint: body[26] + 1,
+        maxTemperaturePoint,
         minBatteryTemperatureCelsius,
-        minTemperaturePoint: body[28] + 1,
+        minTemperaturePoint,
         cellVoltageStatus: decodeTwoBit(firstStatus, 0, 'cellVoltageStatus'),
         socStatus: decodeTwoBit(firstStatus, 2, 'socStatus'),
         chargingOvercurrentStatus: decodeTwoBit(

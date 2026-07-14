@@ -434,6 +434,49 @@ describe('realtime and DC BMS codecs', () => {
     expectMessageError(() => codecFor(0x25).decode(malformed), 'INVALID_FIELD')
   })
 
+  it.each([
+    [26, 'maxTemperaturePoint', 0x00, 1],
+    [26, 'maxTemperaturePoint', 0x7f, 128],
+    [28, 'minTemperaturePoint', 0x00, 1],
+    [28, 'minTemperaturePoint', 0x7f, 128],
+  ] as const)(
+    'decodes the 0x25 %s wire boundary %# as %i',
+    (offset, field, raw, expected) => {
+      const body = Buffer.from(FIXTURES.bmsInformation)
+      body[offset] = raw
+
+      expect(codecFor(0x25).decode(body)).toMatchObject({
+        [field]: expected,
+      })
+    },
+  )
+
+  it.each([
+    [26, 'maxTemperaturePoint', 0x80, 129],
+    [26, 'maxTemperaturePoint', 0xff, 256],
+    [28, 'minTemperaturePoint', 0x80, 129],
+    [28, 'minTemperaturePoint', 0xff, 256],
+  ] as const)(
+    'rejects the 0x25 %s wire value %# with exact context',
+    (offset, field, raw, actual) => {
+      const body = Buffer.from(FIXTURES.bmsInformation)
+      body[offset] = raw
+
+      try {
+        codecFor(0x25).decode(body)
+        throw new Error('Expected message validation to fail')
+      } catch (error) {
+        expect(error).toBeInstanceOf(MessageValidationError)
+        expect(error).toMatchObject({
+          category: 'message',
+          code: 'INVALID_FIELD',
+          field,
+          actual,
+        })
+      }
+    },
+  )
+
   it('converts the 0x19 one-based charger number at both wire boundaries', () => {
     const codec = codecFor(0x19)
     const minimum = Buffer.from(FIXTURES.bmsChargingEnd)
