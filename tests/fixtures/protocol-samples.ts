@@ -95,6 +95,42 @@ export const PROTOCOL_SAMPLES = {
     type: 0x25,
     bodyHex: '112233445566778899001122334455665503141278230501fffa7f00006619',
   },
+  pileStartRequest: {
+    type: 0x31,
+    bodyHex:
+      '5503141278230501030000000000d14b0a5400000000000000000000000000000000454443424139383736353433323143444c',
+  },
+  platformStartResponse: {
+    type: 0x32,
+    bodyHex:
+      '5503141278230501201806191444468055031412782305010000001000000573a0860100010b',
+  },
+  remoteStartResponse: {
+    type: 0x33,
+    bodyHex: '5503141278230501201806191444468055031412782305010100',
+  },
+  remoteStartRequest: {
+    type: 0x34,
+    bodyHex:
+      '550314127823050120180619144446805503141278230501000000100000057300000000d14b0a54a0860100',
+  },
+  remoteStopResponse: {
+    type: 0x35,
+    bodyHex: '55031412782305010100',
+  },
+  remoteStopRequest: {
+    type: 0x36,
+    bodyHex: '5503141278230501',
+  },
+  transactionRecord: {
+    type: 0x3b,
+    bodyHex:
+      '55031412782305012018061910262392550314127823050198b70e1130031440e20f12300314a1860100122700001327000014270000410d0300224e0000234e0000244e0000e1930400327500003375000034750000811a0600429c0000439c0000449c000005040302010e0d0c0b0a55c3000056c3000057c300004c4443313233343536373839414243444505000010133003144500000000d14b0a54',
+  },
+  transactionConfirmation: {
+    type: 0x40,
+    bodyHex: '5503141278230501201806191026239201',
+  },
   pileBalanceResponse: {
     type: 0x41,
     bodyHex: `${SAMPLE_PILE_CODE}0123456789abcdef02`,
@@ -141,6 +177,14 @@ type BodyOnlySample =
   | 'chargerStop'
   | 'bmsDemand'
   | 'bmsInformation'
+  | 'pileStartRequest'
+  | 'platformStartResponse'
+  | 'remoteStartResponse'
+  | 'remoteStartRequest'
+  | 'remoteStopResponse'
+  | 'remoteStopRequest'
+  | 'transactionRecord'
+  | 'transactionConfirmation'
 
 export const EXACT_SAMPLE_FRAMES: Record<
   Exclude<keyof typeof PROTOCOL_SAMPLES, BodyOnlySample>,

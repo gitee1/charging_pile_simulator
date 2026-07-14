@@ -28,6 +28,16 @@ import {
   realtimeRequestCodec,
 } from './realtime'
 import {
+  pileStartRequestCodec,
+  platformStartResponseCodec,
+  remoteStartRequestCodec,
+  remoteStartResponseCodec,
+  remoteStopRequestCodec,
+  remoteStopResponseCodec,
+  transactionConfirmationCodec,
+  transactionRecordCodec,
+} from './operations'
+import {
   billingModelSettingCodec,
   billingModelSettingResponseCodec,
   pileBalanceResponseCodec,
@@ -41,6 +51,7 @@ import {
 export * from '../message-types'
 export * from './registration'
 export * from './realtime'
+export * from './operations'
 export * from './settings'
 
 type RegistryCodec = {
@@ -67,6 +78,14 @@ export const codecMap = {
   [MessageType.CHARGER_STOP]: chargerStopCodec,
   [MessageType.BMS_DEMAND]: bmsDemandCodec,
   [MessageType.BMS_INFORMATION]: bmsInformationCodec,
+  [MessageType.PILE_START_REQUEST]: pileStartRequestCodec,
+  [MessageType.PLATFORM_START_RESPONSE]: platformStartResponseCodec,
+  [MessageType.REMOTE_START_RESPONSE]: remoteStartResponseCodec,
+  [MessageType.REMOTE_START_REQUEST]: remoteStartRequestCodec,
+  [MessageType.REMOTE_STOP_RESPONSE]: remoteStopResponseCodec,
+  [MessageType.REMOTE_STOP_REQUEST]: remoteStopRequestCodec,
+  [MessageType.TRANSACTION_RECORD]: transactionRecordCodec,
+  [MessageType.TRANSACTION_CONFIRMATION]: transactionConfirmationCodec,
   [MessageType.PILE_BALANCE_RESPONSE]: pileBalanceResponseCodec,
   [MessageType.PLATFORM_BALANCE_UPDATE]: platformBalanceUpdateCodec,
   [MessageType.WORK_RESPONSE]: workResponseCodec,

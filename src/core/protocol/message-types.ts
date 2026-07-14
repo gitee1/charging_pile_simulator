@@ -19,6 +19,14 @@ export const MessageType = {
   CHARGER_STOP: 0x21,
   BMS_DEMAND: 0x23,
   BMS_INFORMATION: 0x25,
+  PILE_START_REQUEST: 0x31,
+  PLATFORM_START_RESPONSE: 0x32,
+  REMOTE_START_RESPONSE: 0x33,
+  REMOTE_START_REQUEST: 0x34,
+  REMOTE_STOP_RESPONSE: 0x35,
+  REMOTE_STOP_REQUEST: 0x36,
+  TRANSACTION_RECORD: 0x3b,
+  TRANSACTION_CONFIRMATION: 0x40,
   PILE_BALANCE_RESPONSE: 0x41,
   PLATFORM_BALANCE_UPDATE: 0x42,
   WORK_RESPONSE: 0x51,
@@ -78,6 +86,7 @@ declare const modelCodeBrand: unique symbol
 declare const rawRateBrand: unique symbol
 declare const lossPercentBrand: unique symbol
 declare const gunCountBrand: unique symbol
+declare const logicalCardBrand: unique symbol
 
 export type PileCode = string & { readonly [pileCodeBrand]: true }
 export type GunCode = string & { readonly [gunCodeBrand]: true }
@@ -85,6 +94,7 @@ export type ModelCode = string & { readonly [modelCodeBrand]: true }
 export type RawRate = bigint & { readonly [rawRateBrand]: true }
 export type LossPercent = number & { readonly [lossPercentBrand]: true }
 export type GunCount = number & { readonly [gunCountBrand]: true }
+export type LogicalCard = string & { readonly [logicalCardBrand]: true }
 
 function validateDigitCode(value: string, digits: number, field: string): void {
   if (
@@ -130,6 +140,11 @@ export function createGunCount(value: number): GunCount {
     invalidField('gunCount', value)
   }
   return value as GunCount
+}
+
+export function createLogicalCard(value: string): LogicalCard {
+  validateDigitCode(value, 16, 'logicalCard')
+  return value as LogicalCard
 }
 
 export interface LoginRequest {
@@ -231,6 +246,154 @@ export type TimeResponse = TimeMessage
 export interface RealtimeRequest {
   pileCode: PileCode
   gunCode: GunCode
+}
+
+export interface PileStartRequest extends RealtimeRequest {
+  startMethod: 1 | 2 | 3
+  passwordRequired: 0 | 1
+  physicalCard: Buffer
+  passwordMd5: Buffer
+  vin: string
+}
+
+export interface PlatformStartResponse extends TransactionMessage {
+  logicalCard: LogicalCard
+  balance: bigint
+  result: 0 | 1
+  failureReason: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11
+}
+
+export interface RemoteStartRequest extends TransactionMessage {
+  logicalCard: LogicalCard
+  physicalCard: Buffer
+  balance: bigint
+}
+
+export interface RemoteStartResponse extends TransactionMessage {
+  result: 0 | 1
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5
+}
+
+export type RemoteStopRequest = RealtimeRequest
+
+export interface RemoteStopResponse extends RealtimeRequest {
+  result: 0 | 1
+  failureReason: 0 | 1 | 2 | 3
+}
+
+export interface TransactionTariffBucket {
+  priceHundredThousandths: bigint
+  energyTenThousandths: bigint
+  lossEnergyTenThousandths: bigint
+  amountTenThousandths: bigint
+}
+
+export type StopReason =
+  | 0x00
+  | 0x40
+  | 0x41
+  | 0x42
+  | 0x43
+  | 0x44
+  | 0x45
+  | 0x46
+  | 0x47
+  | 0x48
+  | 0x49
+  | 0x4a
+  | 0x4b
+  | 0x4c
+  | 0x4d
+  | 0x4e
+  | 0x4f
+  | 0x50
+  | 0x51
+  | 0x52
+  | 0x53
+  | 0x54
+  | 0x55
+  | 0x56
+  | 0x57
+  | 0x58
+  | 0x59
+  | 0x5a
+  | 0x5b
+  | 0x5c
+  | 0x5d
+  | 0x5e
+  | 0x5f
+  | 0x60
+  | 0x61
+  | 0x62
+  | 0x63
+  | 0x64
+  | 0x65
+  | 0x66
+  | 0x67
+  | 0x68
+  | 0x69
+  | 0x6a
+  | 0x6b
+  | 0x6c
+  | 0x6d
+  | 0x6e
+  | 0x6f
+  | 0x70
+  | 0x71
+  | 0x72
+  | 0x73
+  | 0x74
+  | 0x75
+  | 0x76
+  | 0x77
+  | 0x78
+  | 0x79
+  | 0x7a
+  | 0x7b
+  | 0x7c
+  | 0x7d
+  | 0x7e
+  | 0x7f
+  | 0x80
+  | 0x81
+  | 0x82
+  | 0x83
+  | 0x84
+  | 0x85
+  | 0x86
+  | 0x87
+  | 0x88
+  | 0x89
+  | 0x8a
+  | 0x8b
+  | 0x8c
+  | 0x8d
+  | 0x8e
+  | 0x8f
+  | 0x90
+
+export interface TransactionRecord extends TransactionMessage {
+  startTime: Date
+  endTime: Date
+  sharp: TransactionTariffBucket
+  peak: TransactionTariffBucket
+  flat: TransactionTariffBucket
+  valley: TransactionTariffBucket
+  meterStartTenThousandths: bigint
+  meterEndTenThousandths: bigint
+  totalEnergyTenThousandths: bigint
+  totalLossEnergyTenThousandths: bigint
+  totalAmountTenThousandths: bigint
+  vin: string
+  transactionType: 1 | 2 | 4 | 5
+  transactionTime: Date
+  stopReason: StopReason
+  physicalCard: Buffer
+}
+
+export interface TransactionConfirmation {
+  transactionId: Buffer
+  result: 0 | 1
 }
 
 export interface HardwareFaults {
