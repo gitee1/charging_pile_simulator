@@ -50,6 +50,51 @@ export const PROTOCOL_SAMPLES = {
     bodyHex:
       '55031412782305000139300000a05b0000078700006eb20000d5dd00003209010035340100b45b010005000102030001020300010203000102030001020300010203000102030001020300010203000102030001020300010203',
   },
+  realtimeRequest: {
+    type: 0x12,
+    bodyHex: '5503141278230501',
+  },
+  realtimeData: {
+    type: 0x13,
+    bodyHex:
+      '112233445566778899001122334455665503141278230501030001010941011e0102030405060708427d2c012d004e61bc0015ec6501d2760f020002',
+  },
+  bmsHandshake: {
+    type: 0x15,
+    bodyHex:
+      '11223344556677889900112233445566550314127823050101000103d2042e16594b43310102030427070e03020101004c444331323334353637383941424344450102030405060708',
+  },
+  bmsParameters: {
+    type: 0x17,
+    bodyHex:
+      '1122334455667788990011223344556655031412782305016009ce0a10274c1daf6b030019401fd007ac0d1810',
+  },
+  bmsChargingEnd: {
+    type: 0x19,
+    bodyHex:
+      '112233445566778899001122334455665503141278230501584101c8011e7358021027efcdab89',
+  },
+  bmsError: {
+    type: 0x1b,
+    bodyHex: '1122334455667788990011223344556655031412782305010100010000000000',
+  },
+  bmsStop: {
+    type: 0x1d,
+    bodyHex: '11223344556677889900112233445566550314127823050101000801',
+  },
+  chargerStop: {
+    type: 0x21,
+    bodyHex: '11223344556677889900112233445566550314127823050104000108',
+  },
+  bmsDemand: {
+    type: 0x23,
+    bodyHex:
+      '1122334455667788990011223344556655031412782305016419ce0a023219f00a60f96358020019b80b2c01',
+  },
+  bmsInformation: {
+    type: 0x25,
+    bodyHex: '112233445566778899001122334455665503141278230501fffa7f00006619',
+  },
   pileBalanceResponse: {
     type: 0x41,
     bodyHex: `${SAMPLE_PILE_CODE}0123456789abcdef02`,
@@ -85,8 +130,20 @@ export const PROTOCOL_SAMPLES = {
   },
 } as const
 
+type BodyOnlySample =
+  | 'realtimeRequest'
+  | 'realtimeData'
+  | 'bmsHandshake'
+  | 'bmsParameters'
+  | 'bmsChargingEnd'
+  | 'bmsError'
+  | 'bmsStop'
+  | 'chargerStop'
+  | 'bmsDemand'
+  | 'bmsInformation'
+
 export const EXACT_SAMPLE_FRAMES: Record<
-  keyof typeof PROTOCOL_SAMPLES,
+  Exclude<keyof typeof PROTOCOL_SAMPLES, BodyOnlySample>,
   string
 > = {
   loginRequest:

@@ -16,6 +16,18 @@ import {
   loginResponseCodec,
 } from './registration'
 import {
+  bmsChargingEndCodec,
+  bmsDemandCodec,
+  bmsErrorCodec,
+  bmsHandshakeCodec,
+  bmsInformationCodec,
+  bmsParametersCodec,
+  bmsStopCodec,
+  chargerStopCodec,
+  realtimeDataCodec,
+  realtimeRequestCodec,
+} from './realtime'
+import {
   billingModelSettingCodec,
   billingModelSettingResponseCodec,
   pileBalanceResponseCodec,
@@ -28,6 +40,7 @@ import {
 
 export * from '../message-types'
 export * from './registration'
+export * from './realtime'
 export * from './settings'
 
 type RegistryCodec = {
@@ -44,6 +57,16 @@ export const codecMap = {
   [MessageType.BILLING_MODEL_VERIFY_RESPONSE]: billingModelVerifyResponseCodec,
   [MessageType.BILLING_MODEL_REQUEST]: billingModelRequestCodec,
   [MessageType.BILLING_MODEL_RESPONSE]: billingModelResponseCodec,
+  [MessageType.REALTIME_REQUEST]: realtimeRequestCodec,
+  [MessageType.REALTIME_DATA]: realtimeDataCodec,
+  [MessageType.BMS_HANDSHAKE]: bmsHandshakeCodec,
+  [MessageType.BMS_PARAMETERS]: bmsParametersCodec,
+  [MessageType.BMS_CHARGING_END]: bmsChargingEndCodec,
+  [MessageType.BMS_ERROR]: bmsErrorCodec,
+  [MessageType.BMS_STOP]: bmsStopCodec,
+  [MessageType.CHARGER_STOP]: chargerStopCodec,
+  [MessageType.BMS_DEMAND]: bmsDemandCodec,
+  [MessageType.BMS_INFORMATION]: bmsInformationCodec,
   [MessageType.PILE_BALANCE_RESPONSE]: pileBalanceResponseCodec,
   [MessageType.PLATFORM_BALANCE_UPDATE]: platformBalanceUpdateCodec,
   [MessageType.WORK_RESPONSE]: workResponseCodec,

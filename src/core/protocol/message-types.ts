@@ -9,6 +9,16 @@ export const MessageType = {
   BILLING_MODEL_VERIFY_RESPONSE: 0x06,
   BILLING_MODEL_REQUEST: 0x09,
   BILLING_MODEL_RESPONSE: 0x0a,
+  REALTIME_REQUEST: 0x12,
+  REALTIME_DATA: 0x13,
+  BMS_HANDSHAKE: 0x15,
+  BMS_PARAMETERS: 0x17,
+  BMS_CHARGING_END: 0x19,
+  BMS_ERROR: 0x1b,
+  BMS_STOP: 0x1d,
+  CHARGER_STOP: 0x21,
+  BMS_DEMAND: 0x23,
+  BMS_INFORMATION: 0x25,
   PILE_BALANCE_RESPONSE: 0x41,
   PLATFORM_BALANCE_UPDATE: 0x42,
   WORK_RESPONSE: 0x51,
@@ -217,6 +227,173 @@ export interface TimeMessage {
 
 export type TimeSetting = TimeMessage
 export type TimeResponse = TimeMessage
+
+export interface RealtimeRequest {
+  pileCode: PileCode
+  gunCode: GunCode
+}
+
+export interface HardwareFaults {
+  emergencyStop: boolean
+  noRectifierModule: boolean
+  outletOvertemperature: boolean
+  acSurgeProtection: boolean
+  dc20Communication: boolean
+  fc08Communication: boolean
+  meterCommunication: boolean
+  cardReaderCommunication: boolean
+  rc10Communication: boolean
+  fanControlBoard: boolean
+  dcFuse: boolean
+  highVoltageContactor: boolean
+  doorOpen: boolean
+}
+
+export interface TransactionMessage extends RealtimeRequest {
+  transactionId: Buffer
+}
+
+export interface RealtimeData extends TransactionMessage {
+  status: 0 | 1 | 2 | 3
+  gunAtHome: 0 | 1 | 2
+  pluggedIn: 0 | 1
+  outputVoltageTenths: number
+  outputCurrentTenths: number
+  gunTemperatureCelsius: number
+  gunCableCode: bigint
+  socPercent: number
+  batteryMaxTemperatureCelsius: number
+  chargedMinutes: number
+  remainingMinutes: number
+  energyTenThousandths: bigint
+  lossEnergyTenThousandths: bigint
+  amountTenThousandths: bigint
+  hardwareFaults: HardwareFaults
+}
+
+export interface BmsHandshake extends TransactionMessage {
+  bmsProtocolVersion: Buffer
+  batteryType: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 255
+  ratedCapacityTenthsAh: number
+  ratedTotalVoltageTenths: number
+  manufacturer: string
+  batteryPackSerial: Buffer
+  manufactureYear: number
+  manufactureMonth: number
+  manufactureDay: number
+  chargeCount: bigint
+  property: 0 | 1
+  vin: string
+  softwareVersion: Buffer
+}
+
+export interface BmsParameters extends TransactionMessage {
+  maxCellVoltageHundredths: number
+  maxChargeCurrentTenths: number
+  nominalEnergyTenths: number
+  maxTotalVoltageTenths: number
+  maxTemperatureCelsius: number
+  socTenthsPercent: number
+  currentBatteryVoltageRaw: number
+  chargerMaxOutputVoltageTenths: number
+  chargerMinOutputVoltageTenths: number
+  chargerMaxOutputCurrentTenths: number
+  chargerMinOutputCurrentTenths: number
+}
+
+export interface BmsChargingEnd extends TransactionMessage {
+  stopSocPercent: number
+  minCellVoltageHundredths: number
+  maxCellVoltageHundredths: number
+  minBatteryTemperatureCelsius: number
+  maxBatteryTemperatureCelsius: number
+  chargedMinutes: number
+  outputEnergyTenths: number
+  chargerNumber: bigint
+}
+
+export type TwoBitStatus = 0 | 1 | 2
+
+export interface BmsError extends TransactionMessage {
+  chargerIdentification00Timeout: TwoBitStatus
+  chargerIdentificationAaTimeout: TwoBitStatus
+  chargerTimeSyncOrCapabilityTimeout: TwoBitStatus
+  chargerReadyTimeout: TwoBitStatus
+  chargerStatusTimeout: TwoBitStatus
+  chargerStopTimeout: TwoBitStatus
+  chargerStatisticsTimeout: TwoBitStatus
+  bmsOtherStatusBits: number
+  bmsVehicleIdentificationTimeout: TwoBitStatus
+  bmsChargingParametersTimeout: TwoBitStatus
+  bmsReadyTimeout: TwoBitStatus
+  bmsStatusTimeout: TwoBitStatus
+  bmsDemandTimeout: TwoBitStatus
+  bmsStopTimeout: TwoBitStatus
+  bmsStatisticsTimeout: TwoBitStatus
+  chargerOtherStatusBits: number
+}
+
+export interface BmsStop extends TransactionMessage {
+  socTargetReached: TwoBitStatus
+  totalVoltageTargetReached: TwoBitStatus
+  cellVoltageTargetReached: TwoBitStatus
+  chargerInitiatedStop: TwoBitStatus
+  insulationFault: TwoBitStatus
+  outputConnectorOvertemperatureFault: TwoBitStatus
+  bmsOrConnectorOvertemperatureFault: TwoBitStatus
+  chargingConnectorFault: TwoBitStatus
+  batteryOvertemperatureFault: TwoBitStatus
+  highVoltageRelayFault: TwoBitStatus
+  voltageDetectionPoint2Fault: TwoBitStatus
+  otherFault: TwoBitStatus
+  overcurrentError: TwoBitStatus
+  abnormalVoltageError: TwoBitStatus
+}
+
+export interface ChargerStop extends TransactionMessage {
+  conditionReached: TwoBitStatus
+  manualStop: TwoBitStatus
+  faultStop: TwoBitStatus
+  bmsInitiatedStop: TwoBitStatus
+  chargerOvertemperatureFault: TwoBitStatus
+  chargingConnectorFault: TwoBitStatus
+  chargerInternalOvertemperatureFault: TwoBitStatus
+  energyTransferFault: TwoBitStatus
+  emergencyStopFault: TwoBitStatus
+  otherFault: TwoBitStatus
+  currentMismatchError: TwoBitStatus
+  abnormalVoltageError: TwoBitStatus
+}
+
+export interface BmsDemand extends TransactionMessage {
+  requestedVoltageTenths: number
+  requestedCurrentTenths: number
+  chargingMode: 1 | 2
+  measuredVoltageTenths: number
+  measuredCurrentTenths: number
+  maxCellVoltageHundredths: number
+  maxCellVoltageGroup: number
+  socPercent: number
+  remainingMinutes: number
+  chargerOutputVoltageTenths: number
+  chargerOutputCurrentTenths: number
+  chargedMinutes: number
+}
+
+export interface BmsInformation extends TransactionMessage {
+  maxCellVoltageNumber: number
+  maxBatteryTemperatureCelsius: number
+  maxTemperaturePoint: number
+  minBatteryTemperatureCelsius: number
+  minTemperaturePoint: number
+  cellVoltageStatus: TwoBitStatus
+  socStatus: TwoBitStatus
+  chargingOvercurrentStatus: TwoBitStatus
+  batteryOvertemperatureStatus: TwoBitStatus
+  insulationStatus: TwoBitStatus
+  outputConnectorStatus: TwoBitStatus
+  chargingPermission: 0 | 1
+}
 
 export function invalidBodyLength(actual: number, expected: number): never {
   throw new MessageValidationError(
