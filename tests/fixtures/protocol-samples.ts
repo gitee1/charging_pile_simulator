@@ -1,5 +1,3 @@
-import { writeUIntLE } from '../../src/core/protocol/bytes'
-
 export const SAMPLE_PILE_CODE = '55031412782305'
 export const SAMPLE_GUN_CODE = '01'
 export const SAMPLE_MODEL_CODE = '0001'
@@ -16,11 +14,6 @@ export const DISTINCT_RATES = {
 } as const
 
 export const MIXED_PERIODS = Array.from({ length: 48 }, (_, index) => index % 4)
-
-const modelRatesHex = Object.values(DISTINCT_RATES)
-  .map((value) => writeUIntLE(value, 4).toString('hex'))
-  .join('')
-const periodsHex = Buffer.from(MIXED_PERIODS).toString('hex')
 
 export const PROTOCOL_SAMPLES = {
   loginRequest: {
@@ -54,7 +47,8 @@ export const PROTOCOL_SAMPLES = {
   },
   billingModelResponse: {
     type: 0x0a,
-    bodyHex: `${SAMPLE_PILE_CODE}${SAMPLE_MODEL_CODE}${modelRatesHex}05${periodsHex}`,
+    bodyHex:
+      '55031412782305000139300000a05b0000078700006eb20000d5dd00003209010035340100b45b010005000102030001020300010203000102030001020300010203000102030001020300010203000102030001020300010203',
   },
   pileBalanceResponse: {
     type: 0x41,
@@ -82,7 +76,8 @@ export const PROTOCOL_SAMPLES = {
   },
   billingModelSetting: {
     type: 0x58,
-    bodyHex: `${SAMPLE_PILE_CODE}${SAMPLE_MODEL_CODE}${modelRatesHex}05${periodsHex}`,
+    bodyHex:
+      '55031412782305000139300000a05b0000078700006eb20000d5dd00003209010035340100b45b010005000102030001020300010203000102030001020300010203000102030001020300010203000102030001020300010203',
   },
   billingModelSettingResponse: {
     type: 0x57,

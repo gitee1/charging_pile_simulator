@@ -6,6 +6,12 @@ import {
   billingModelResponseCodec,
   billingModelVerifyRequestCodec,
   billingModelVerifyResponseCodec,
+  createGunCode,
+  createGunCount,
+  createLossPercent,
+  createModelCode,
+  createPileCode,
+  createRawRate,
   heartbeatRequestCodec,
   heartbeatResponseCodec,
   loginRequestCodec,
@@ -19,10 +25,14 @@ import {
   EXACT_SAMPLE_FRAMES,
   MIXED_PERIODS,
   PROTOCOL_SAMPLES,
-  SAMPLE_GUN_CODE,
-  SAMPLE_MODEL_CODE,
-  SAMPLE_PILE_CODE,
+  SAMPLE_GUN_CODE as RAW_SAMPLE_GUN_CODE,
+  SAMPLE_MODEL_CODE as RAW_SAMPLE_MODEL_CODE,
+  SAMPLE_PILE_CODE as RAW_SAMPLE_PILE_CODE,
 } from '../../fixtures/protocol-samples'
+
+const SAMPLE_PILE_CODE = createPileCode(RAW_SAMPLE_PILE_CODE)
+const SAMPLE_GUN_CODE = createGunCode(RAW_SAMPLE_GUN_CODE)
+const SAMPLE_MODEL_CODE = createModelCode(RAW_SAMPLE_MODEL_CODE)
 
 function body(name: keyof typeof PROTOCOL_SAMPLES): Buffer {
   return Buffer.from(PROTOCOL_SAMPLES[name].bodyHex, 'hex')
@@ -53,6 +63,30 @@ const fixedCodecs = [
 ] as const
 
 describe('registration and heartbeat messages', () => {
+  it('constructs validated protocol scalar values at their boundaries', () => {
+    expect(createPileCode(SAMPLE_PILE_CODE)).toBe(SAMPLE_PILE_CODE)
+    expect(createGunCode(SAMPLE_GUN_CODE)).toBe(SAMPLE_GUN_CODE)
+    expect(createModelCode(SAMPLE_MODEL_CODE)).toBe(SAMPLE_MODEL_CODE)
+    expect(createRawRate(0n)).toBe(0n)
+    expect(createRawRate(0xffff_ffffn)).toBe(0xffff_ffffn)
+    expect(createLossPercent(0)).toBe(0)
+    expect(createLossPercent(100)).toBe(100)
+    expect(createGunCount(0)).toBe(0)
+    expect(createGunCount(255)).toBe(255)
+  })
+
+  it.each([
+    () => createPileCode('123'),
+    () => createGunCode('1a'),
+    () => createModelCode('123'),
+    () => createRawRate(-1n),
+    () => createRawRate(0x1_0000_0000n),
+    () => createLossPercent(101),
+    () => createGunCount(256),
+  ])('rejects malformed protocol scalar construction', (construct) => {
+    expectMessageError(construct, 'INVALID_FIELD')
+  })
+
   it('decodes and re-encodes the exact login request body', () => {
     const decoded = loginRequestCodec.decode(body('loginRequest'))
 
@@ -163,7 +197,10 @@ describe('registration and heartbeat messages', () => {
 
     const valid = loginRequestCodec.decode(body('loginRequest'))
     expectMessageError(
-      () => loginRequestCodec.encode({ ...valid, pileCode: '123' }),
+      () =>
+        Reflect.apply(loginRequestCodec.encode, loginRequestCodec, [
+          { ...valid, pileCode: '123' },
+        ]),
       'INVALID_FIELD',
     )
     expectMessageError(
@@ -171,7 +208,10 @@ describe('registration and heartbeat messages', () => {
       'INVALID_FIELD',
     )
     expectMessageError(
-      () => loginRequestCodec.encode({ ...valid, gunCount: 256 }),
+      () =>
+        Reflect.apply(loginRequestCodec.encode, loginRequestCodec, [
+          { ...valid, gunCount: 256 },
+        ]),
       'INVALID_FIELD',
     )
   })
@@ -200,18 +240,20 @@ describe('billing model messages', () => {
 
     expectMessageError(
       () =>
-        billingModelResponseCodec.encode({
-          ...valid,
-          sharpElectricityRate: -1n,
-        }),
+        Reflect.apply(
+          billingModelResponseCodec.encode,
+          billingModelResponseCodec,
+          [{ ...valid, sharpElectricityRate: -1n }],
+        ),
       'INVALID_FIELD',
     )
     expectMessageError(
       () =>
-        billingModelResponseCodec.encode({
-          ...valid,
-          valleyServiceRate: 0x1_0000_0000n,
-        }),
+        Reflect.apply(
+          billingModelResponseCodec.encode,
+          billingModelResponseCodec,
+          [{ ...valid, valleyServiceRate: 0x1_0000_0000n }],
+        ),
       'INVALID_FIELD',
     )
     expectMessageError(
@@ -238,6 +280,93 @@ describe('billing model messages', () => {
       () => billingModelResponseCodec.decode(malformed),
       'INVALID_FIELD',
     )
+  })
+
+  it.each([0, 100])('accepts loss percentage boundary %i', (lossPercent) => {
+    const valid = billingModelResponseCodec.decode(body('billingModelResponse'))
+    const encoded = billingModelResponseCodec.encode({
+      ...valid,
+      lossPercent: createLossPercent(lossPercent),
+    })
+
+    expect(billingModelResponseCodec.decode(encoded).lossPercent).toBe(
+      lossPercent,
+    )
+  })
+
+  it('rejects loss percentage 101 on decode and defensive encode', () => {
+    const malformed = body('billingModelResponse')
+    malformed[41] = 101
+    expectMessageError(
+      () => billingModelResponseCodec.decode(malformed),
+      'INVALID_FIELD',
+    )
+
+    const valid = billingModelResponseCodec.decode(body('billingModelResponse'))
+    expectMessageError(
+      () =>
+        Reflect.apply(
+          billingModelResponseCodec.encode,
+          billingModelResponseCodec,
+          [{ ...valid, lossPercent: 101 }],
+        ),
+      'INVALID_FIELD',
+    )
+  })
+
+  it.each([['billingModelResponse', billingModelResponseCodec]] as const)(
+    'decodes every field directly from fixed full-frame vector %s',
+    (name, codec) => {
+      const frame = decodeFrame(Buffer.from(EXACT_SAMPLE_FRAMES[name], 'hex'))
+      const decoded = codec.decode(frame.body)
+
+      expect(decoded.modelCode).toBe(SAMPLE_MODEL_CODE)
+      expect({
+        sharpElectricityRate: decoded.sharpElectricityRate,
+        sharpServiceRate: decoded.sharpServiceRate,
+        peakElectricityRate: decoded.peakElectricityRate,
+        peakServiceRate: decoded.peakServiceRate,
+        flatElectricityRate: decoded.flatElectricityRate,
+        flatServiceRate: decoded.flatServiceRate,
+        valleyElectricityRate: decoded.valleyElectricityRate,
+        valleyServiceRate: decoded.valleyServiceRate,
+      }).toEqual(DISTINCT_RATES)
+      expect(decoded.lossPercent).toBe(5)
+      expect(decoded.periods).toEqual(MIXED_PERIODS)
+    },
+  )
+})
+
+describe('structured validation context', () => {
+  it('reports exact body lengths as machine-readable fields', () => {
+    try {
+      loginResponseCodec.decode(Buffer.alloc(7))
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toMatchObject({
+        category: 'message',
+        code: 'INVALID_BODY_LENGTH',
+        actualLength: 7,
+        expectedLength: 8,
+      })
+    }
+  })
+
+  it('reports the invalid field name and actual value', () => {
+    const malformed = body('loginResponse')
+    malformed[7] = 2
+
+    try {
+      loginResponseCodec.decode(malformed)
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toMatchObject({
+        category: 'message',
+        code: 'INVALID_FIELD',
+        field: 'result',
+        actual: 2,
+      })
+    }
   })
 })
 

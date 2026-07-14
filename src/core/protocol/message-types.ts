@@ -27,23 +27,103 @@ export interface MessageCodec<T> {
 
 export type MessageErrorCode = 'INVALID_BODY_LENGTH' | 'INVALID_FIELD'
 
+export interface MessageValidationContext {
+  field?: string
+  actualLength?: number
+  expectedLength?: number
+  actual?: unknown
+  cause?: unknown
+}
+
 export class MessageValidationError extends Error {
   readonly category = 'message' as const
 
   constructor(
     readonly code: MessageErrorCode,
     message: string,
-    options?: ErrorOptions,
+    context: MessageValidationContext = {},
   ) {
-    super(message, options)
+    super(
+      message,
+      context.cause === undefined ? undefined : { cause: context.cause },
+    )
     this.name = 'MessageValidationError'
+    this.field = context.field
+    this.actualLength = context.actualLength
+    this.expectedLength = context.expectedLength
+    this.actual = context.actual
+  }
+
+  readonly field?: string
+  readonly actualLength?: number
+  readonly expectedLength?: number
+  readonly actual?: unknown
+}
+
+declare const pileCodeBrand: unique symbol
+declare const gunCodeBrand: unique symbol
+declare const modelCodeBrand: unique symbol
+declare const rawRateBrand: unique symbol
+declare const lossPercentBrand: unique symbol
+declare const gunCountBrand: unique symbol
+
+export type PileCode = string & { readonly [pileCodeBrand]: true }
+export type GunCode = string & { readonly [gunCodeBrand]: true }
+export type ModelCode = string & { readonly [modelCodeBrand]: true }
+export type RawRate = bigint & { readonly [rawRateBrand]: true }
+export type LossPercent = number & { readonly [lossPercentBrand]: true }
+export type GunCount = number & { readonly [gunCountBrand]: true }
+
+function validateDigitCode(value: string, digits: number, field: string): void {
+  if (
+    typeof value !== 'string' ||
+    value.length !== digits ||
+    !/^\d+$/.test(value)
+  ) {
+    invalidField(field, value)
   }
 }
 
+export function createPileCode(value: string): PileCode {
+  validateDigitCode(value, 14, 'pileCode')
+  return value as PileCode
+}
+
+export function createGunCode(value: string): GunCode {
+  validateDigitCode(value, 2, 'gunCode')
+  return value as GunCode
+}
+
+export function createModelCode(value: string): ModelCode {
+  validateDigitCode(value, 4, 'modelCode')
+  return value as ModelCode
+}
+
+export function createRawRate(value: bigint): RawRate {
+  if (typeof value !== 'bigint' || value < 0n || value > 0xffff_ffffn) {
+    invalidField('rate', value)
+  }
+  return value as RawRate
+}
+
+export function createLossPercent(value: number): LossPercent {
+  if (!Number.isInteger(value) || value < 0 || value > 100) {
+    invalidField('lossPercent', value)
+  }
+  return value as LossPercent
+}
+
+export function createGunCount(value: number): GunCount {
+  if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+    invalidField('gunCount', value)
+  }
+  return value as GunCount
+}
+
 export interface LoginRequest {
-  pileCode: string
+  pileCode: PileCode
   pileType: 0 | 1
-  gunCount: number
+  gunCount: GunCount
   protocolVersion: number
   programVersion: string
   networkType: 0 | 1 | 2 | 3
@@ -52,25 +132,25 @@ export interface LoginRequest {
 }
 
 export interface LoginResponse {
-  pileCode: string
+  pileCode: PileCode
   result: 0 | 1
 }
 
 export interface HeartbeatRequest {
-  pileCode: string
-  gunCode: string
+  pileCode: PileCode
+  gunCode: GunCode
   gunStatus: 0 | 1
 }
 
 export interface HeartbeatResponse {
-  pileCode: string
-  gunCode: string
+  pileCode: PileCode
+  gunCode: GunCode
   response: 0
 }
 
 export interface BillingModelVerifyRequest {
-  pileCode: string
-  modelCode: string
+  pileCode: PileCode
+  modelCode: ModelCode
 }
 
 export interface BillingModelVerifyResponse extends BillingModelVerifyRequest {
@@ -78,21 +158,21 @@ export interface BillingModelVerifyResponse extends BillingModelVerifyRequest {
 }
 
 export interface BillingModelRequest {
-  pileCode: string
+  pileCode: PileCode
 }
 
 export interface BillingModelBody {
-  pileCode: string
-  modelCode: string
-  sharpElectricityRate: bigint
-  sharpServiceRate: bigint
-  peakElectricityRate: bigint
-  peakServiceRate: bigint
-  flatElectricityRate: bigint
-  flatServiceRate: bigint
-  valleyElectricityRate: bigint
-  valleyServiceRate: bigint
-  lossPercent: number
+  pileCode: PileCode
+  modelCode: ModelCode
+  sharpElectricityRate: RawRate
+  sharpServiceRate: RawRate
+  peakElectricityRate: RawRate
+  peakServiceRate: RawRate
+  flatElectricityRate: RawRate
+  flatServiceRate: RawRate
+  valleyElectricityRate: RawRate
+  valleyServiceRate: RawRate
+  lossPercent: LossPercent
   periods: PeriodValue[]
 }
 
@@ -102,26 +182,26 @@ export type BillingModelSetting = BillingModelBody
 export type PeriodValue = 0 | 1 | 2 | 3
 
 export interface PlatformBalanceUpdate {
-  pileCode: string
-  gunCode: string
+  pileCode: PileCode
+  gunCode: GunCode
   physicalCard: Buffer
   balance: bigint
 }
 
 export interface PileBalanceResponse {
-  pileCode: string
+  pileCode: PileCode
   physicalCard: Buffer
   result: 0 | 1 | 2
 }
 
 export interface WorkSetting {
-  pileCode: string
+  pileCode: PileCode
   permission: 0 | 1
   powerPercent: number
 }
 
 export interface ResultResponse {
-  pileCode: string
+  pileCode: PileCode
   result: 0 | 1
 }
 
@@ -129,71 +209,30 @@ export type WorkResponse = ResultResponse
 export type BillingModelSettingResponse = ResultResponse
 
 export interface TimeMessage {
-  pileCode: string
+  pileCode: PileCode
   time: Date
 }
 
 export type TimeSetting = TimeMessage
 export type TimeResponse = TimeMessage
 
-export type TypedMessage =
-  | { type: typeof MessageType.LOGIN_REQUEST; message: LoginRequest }
-  | { type: typeof MessageType.LOGIN_RESPONSE; message: LoginResponse }
-  | { type: typeof MessageType.HEARTBEAT_REQUEST; message: HeartbeatRequest }
-  | { type: typeof MessageType.HEARTBEAT_RESPONSE; message: HeartbeatResponse }
-  | {
-      type: typeof MessageType.BILLING_MODEL_VERIFY_REQUEST
-      message: BillingModelVerifyRequest
-    }
-  | {
-      type: typeof MessageType.BILLING_MODEL_VERIFY_RESPONSE
-      message: BillingModelVerifyResponse
-    }
-  | {
-      type: typeof MessageType.BILLING_MODEL_REQUEST
-      message: BillingModelRequest
-    }
-  | {
-      type: typeof MessageType.BILLING_MODEL_RESPONSE
-      message: BillingModelResponse
-    }
-  | {
-      type: typeof MessageType.PILE_BALANCE_RESPONSE
-      message: PileBalanceResponse
-    }
-  | {
-      type: typeof MessageType.PLATFORM_BALANCE_UPDATE
-      message: PlatformBalanceUpdate
-    }
-  | { type: typeof MessageType.WORK_RESPONSE; message: WorkResponse }
-  | { type: typeof MessageType.WORK_SETTING; message: WorkSetting }
-  | { type: typeof MessageType.TIME_RESPONSE; message: TimeResponse }
-  | { type: typeof MessageType.TIME_SETTING; message: TimeSetting }
-  | {
-      type: typeof MessageType.BILLING_MODEL_SETTING_RESPONSE
-      message: BillingModelSettingResponse
-    }
-  | {
-      type: typeof MessageType.BILLING_MODEL_SETTING
-      message: BillingModelSetting
-    }
-
-export type DecodedMessage =
-  | (TypedMessage & { kind: 'known' })
-  | { kind: 'unknown'; type: number; body: Buffer }
-
 export function invalidBodyLength(actual: number, expected: number): never {
   throw new MessageValidationError(
     'INVALID_BODY_LENGTH',
     `Message body must be exactly ${expected} bytes; received ${actual}`,
+    { actualLength: actual, expectedLength: expected },
   )
 }
 
-export function invalidField(field: string, cause?: unknown): never {
+export function invalidField(
+  field: string,
+  actual?: unknown,
+  cause?: unknown,
+): never {
   throw new MessageValidationError(
     'INVALID_FIELD',
     `Message field ${field} is invalid`,
-    cause instanceof Error ? { cause } : undefined,
+    { field, actual, cause },
   )
 }
 
@@ -210,13 +249,13 @@ export function decodeField<T>(field: string, decode: () => T): T {
     if (error instanceof MessageValidationError) {
       throw error
     }
-    invalidField(field, error)
+    invalidField(field, undefined, error)
   }
 }
 
 export function assertUint8(value: number, field: string): void {
   if (!Number.isInteger(value) || value < 0 || value > 0xff) {
-    invalidField(field)
+    invalidField(field, value)
   }
 }
 
@@ -226,6 +265,6 @@ export function assertEnum(
   field: string,
 ): void {
   if (!accepted.includes(value)) {
-    invalidField(field)
+    invalidField(field, value)
   }
 }

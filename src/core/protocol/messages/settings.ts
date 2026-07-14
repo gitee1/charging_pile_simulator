@@ -1,17 +1,16 @@
 import { Buffer } from 'node:buffer'
 
 import {
-  decodeBcd,
   decodeCp56Time2a,
-  encodeBcd,
   encodeCp56Time2a,
   readUIntLE,
   writeUIntLE,
 } from '../bytes'
 import {
-  assertBodyLength,
   assertEnum,
   assertUint8,
+  createGunCode,
+  createPileCode,
   decodeField,
   invalidField,
   MessageType,
@@ -25,63 +24,25 @@ import {
   type WorkResponse,
   type WorkSetting,
 } from '../message-types'
-import { decodeBillingModelBody, encodeBillingModelBody } from './registration'
-
-function bcd(
-  body: Buffer,
-  offset: number,
-  bytes: number,
-  field: string,
-): string {
-  return decodeField(field, () =>
-    decodeBcd(body.subarray(offset, offset + bytes)),
-  )
-}
-
-function encodedBcd(value: string, bytes: number, field: string): Buffer {
-  return decodeField(field, () => encodeBcd(value, bytes))
-}
-
-function enumValue<T extends number>(
-  value: number,
-  accepted: readonly T[],
-  field: string,
-): T {
-  assertEnum(value, accepted, field)
-  return value as T
-}
-
-function exactBodyCodec<T>(
-  type: number,
-  length: number,
-  operations: {
-    decode(body: Buffer): T
-    encode(message: T): Buffer
-  },
-): MessageCodec<T> {
-  return {
-    type,
-    decode(body) {
-      assertBodyLength(body, length)
-      return operations.decode(body)
-    },
-    encode(message) {
-      return decodeField('message', () => {
-        const body = operations.encode(message)
-        assertBodyLength(body, length)
-        return body
-      })
-    },
-  }
-}
+import {
+  decodeBcdField,
+  encodeBcdField,
+  enumValue,
+  exactBodyCodec,
+} from './codec-helpers'
+import {
+  decodeBillingModelBody,
+  encodeBillingModelBody,
+  MODEL_BODY_LENGTH,
+} from './model-body'
 
 export const platformBalanceUpdateCodec = exactBodyCodec<PlatformBalanceUpdate>(
   MessageType.PLATFORM_BALANCE_UPDATE,
   20,
   {
     decode: (body) => ({
-      pileCode: bcd(body, 0, 7, 'pileCode'),
-      gunCode: bcd(body, 7, 1, 'gunCode'),
+      pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
+      gunCode: decodeBcdField(body, 7, 1, 'gunCode', createGunCode),
       physicalCard: Buffer.from(body.subarray(8, 16)),
       balance: readUIntLE(body, 16, 4),
     }),
@@ -90,11 +51,11 @@ export const platformBalanceUpdateCodec = exactBodyCodec<PlatformBalanceUpdate>(
         !Buffer.isBuffer(message.physicalCard) ||
         message.physicalCard.length !== 8
       ) {
-        invalidField('physicalCard')
+        invalidField('physicalCard', message.physicalCard)
       }
       return Buffer.concat([
-        encodedBcd(message.pileCode, 7, 'pileCode'),
-        encodedBcd(message.gunCode, 1, 'gunCode'),
+        encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
+        encodeBcdField(createGunCode(message.gunCode), 1, 'gunCode'),
         Buffer.from(message.physicalCard),
         decodeField('balance', () => writeUIntLE(message.balance, 4)),
       ])
@@ -107,7 +68,7 @@ export const pileBalanceResponseCodec = exactBodyCodec<PileBalanceResponse>(
   16,
   {
     decode: (body) => ({
-      pileCode: bcd(body, 0, 7, 'pileCode'),
+      pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
       physicalCard: Buffer.from(body.subarray(7, 15)),
       result: enumValue(body[15], [0, 1, 2], 'result'),
     }),
@@ -116,11 +77,11 @@ export const pileBalanceResponseCodec = exactBodyCodec<PileBalanceResponse>(
         !Buffer.isBuffer(message.physicalCard) ||
         message.physicalCard.length !== 8
       ) {
-        invalidField('physicalCard')
+        invalidField('physicalCard', message.physicalCard)
       }
       assertEnum(message.result, [0, 1, 2], 'result')
       return Buffer.concat([
-        encodedBcd(message.pileCode, 7, 'pileCode'),
+        encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
         Buffer.from(message.physicalCard),
         Buffer.from([message.result]),
       ])
@@ -135,10 +96,10 @@ export const workSettingCodec = exactBodyCodec<WorkSetting>(
     decode: (body) => {
       const powerPercent = body[8]
       if (powerPercent < 30 || powerPercent > 100) {
-        invalidField('powerPercent')
+        invalidField('powerPercent', powerPercent)
       }
       return {
-        pileCode: bcd(body, 0, 7, 'pileCode'),
+        pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
         permission: enumValue(body[7], [0, 1], 'permission'),
         powerPercent,
       }
@@ -147,68 +108,58 @@ export const workSettingCodec = exactBodyCodec<WorkSetting>(
       assertEnum(message.permission, [0, 1], 'permission')
       assertUint8(message.powerPercent, 'powerPercent')
       if (message.powerPercent < 30 || message.powerPercent > 100) {
-        invalidField('powerPercent')
+        invalidField('powerPercent', message.powerPercent)
       }
       return Buffer.concat([
-        encodedBcd(message.pileCode, 7, 'pileCode'),
+        encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
         Buffer.from([message.permission, message.powerPercent]),
       ])
     },
   },
 )
 
-function resultCodec<T extends WorkResponse | BillingModelSettingResponse>(
-  type: number,
-): MessageCodec<T> {
-  return exactBodyCodec<T>(type, 8, {
-    decode: (body) =>
-      ({
-        pileCode: bcd(body, 0, 7, 'pileCode'),
-        result: enumValue(body[7], [0, 1], 'result'),
-      }) as T,
+function resultCodec(type: number): MessageCodec<WorkResponse> {
+  return exactBodyCodec<WorkResponse>(type, 8, {
+    decode: (body) => ({
+      pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
+      result: enumValue(body[7], [0, 1], 'result'),
+    }),
     encode: (message) => {
       assertEnum(message.result, [0, 1], 'result')
       return Buffer.concat([
-        encodedBcd(message.pileCode, 7, 'pileCode'),
+        encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
         Buffer.from([message.result]),
       ])
     },
   })
 }
 
-export const workResponseCodec = resultCodec<WorkResponse>(
-  MessageType.WORK_RESPONSE,
-)
+export const workResponseCodec = resultCodec(MessageType.WORK_RESPONSE)
 
-function timeCodec<T extends TimeSetting | TimeResponse>(
-  type: number,
-): MessageCodec<T> {
-  return exactBodyCodec<T>(type, 14, {
-    decode: (body) =>
-      ({
-        pileCode: bcd(body, 0, 7, 'pileCode'),
-        time: decodeField('time', () => decodeCp56Time2a(body.subarray(7, 14))),
-      }) as T,
+function timeCodec(type: number): MessageCodec<TimeSetting> {
+  return exactBodyCodec<TimeSetting>(type, 14, {
+    decode: (body) => ({
+      pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
+      time: decodeField('time', () => decodeCp56Time2a(body.subarray(7, 14))),
+    }),
     encode: (message) =>
       Buffer.concat([
-        encodedBcd(message.pileCode, 7, 'pileCode'),
+        encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
         decodeField('time', () => encodeCp56Time2a(message.time)),
       ]),
   })
 }
 
-export const timeSettingCodec = timeCodec<TimeSetting>(MessageType.TIME_SETTING)
-export const timeResponseCodec = timeCodec<TimeResponse>(
+export const timeSettingCodec = timeCodec(MessageType.TIME_SETTING)
+export const timeResponseCodec: MessageCodec<TimeResponse> = timeCodec(
   MessageType.TIME_RESPONSE,
 )
 
 export const billingModelSettingCodec = exactBodyCodec<BillingModelSetting>(
   MessageType.BILLING_MODEL_SETTING,
-  90,
+  MODEL_BODY_LENGTH,
   { decode: decodeBillingModelBody, encode: encodeBillingModelBody },
 )
 
-export const billingModelSettingResponseCodec =
-  resultCodec<BillingModelSettingResponse>(
-    MessageType.BILLING_MODEL_SETTING_RESPONSE,
-  )
+export const billingModelSettingResponseCodec: MessageCodec<BillingModelSettingResponse> =
+  resultCodec(MessageType.BILLING_MODEL_SETTING_RESPONSE)

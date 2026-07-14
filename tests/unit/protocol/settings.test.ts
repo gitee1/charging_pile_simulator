@@ -5,8 +5,13 @@ import {
   billingModelResponseCodec,
   billingModelSettingCodec,
   billingModelSettingResponseCodec,
+  codecMap,
+  createGunCode,
+  createModelCode,
+  createPileCode,
   decodeMessage,
   MessageValidationError,
+  MessageType,
   pileBalanceResponseCodec,
   platformBalanceUpdateCodec,
   timeSettingCodec,
@@ -21,10 +26,14 @@ import {
   EXACT_SAMPLE_FRAMES,
   MIXED_PERIODS,
   PROTOCOL_SAMPLES,
-  SAMPLE_GUN_CODE,
-  SAMPLE_MODEL_CODE,
-  SAMPLE_PILE_CODE,
+  SAMPLE_GUN_CODE as RAW_SAMPLE_GUN_CODE,
+  SAMPLE_MODEL_CODE as RAW_SAMPLE_MODEL_CODE,
+  SAMPLE_PILE_CODE as RAW_SAMPLE_PILE_CODE,
 } from '../../fixtures/protocol-samples'
+
+const SAMPLE_PILE_CODE = createPileCode(RAW_SAMPLE_PILE_CODE)
+const SAMPLE_GUN_CODE = createGunCode(RAW_SAMPLE_GUN_CODE)
+const SAMPLE_MODEL_CODE = createModelCode(RAW_SAMPLE_MODEL_CODE)
 
 function body(name: keyof typeof PROTOCOL_SAMPLES): Buffer {
   return Buffer.from(PROTOCOL_SAMPLES[name].bodyHex, 'hex')
@@ -231,6 +240,27 @@ describe('work, time, and model settings', () => {
     )
   })
 
+  it('decodes every model field directly from the fixed 0x58 full-frame vector', () => {
+    const frame = decodeFrame(
+      Buffer.from(EXACT_SAMPLE_FRAMES.billingModelSetting, 'hex'),
+    )
+    const decoded = billingModelSettingCodec.decode(frame.body)
+
+    expect(decoded.modelCode).toBe(SAMPLE_MODEL_CODE)
+    expect({
+      sharpElectricityRate: decoded.sharpElectricityRate,
+      sharpServiceRate: decoded.sharpServiceRate,
+      peakElectricityRate: decoded.peakElectricityRate,
+      peakServiceRate: decoded.peakServiceRate,
+      flatElectricityRate: decoded.flatElectricityRate,
+      flatServiceRate: decoded.flatServiceRate,
+      valleyElectricityRate: decoded.valleyElectricityRate,
+      valleyServiceRate: decoded.valleyServiceRate,
+    }).toEqual(DISTINCT_RATES)
+    expect(decoded.lossPercent).toBe(5)
+    expect(decoded.periods).toEqual(MIXED_PERIODS)
+  })
+
   it('round-trips the model setting response result', () => {
     expect(
       billingModelSettingResponseCodec.decode(
@@ -286,6 +316,34 @@ describe('work, time, and model settings', () => {
 })
 
 describe('message registry', () => {
+  it('contains and dispatches every supported message type', () => {
+    const supportedTypes = Object.values(MessageType).sort(
+      (left, right) => left - right,
+    )
+    const registeredTypes = Object.keys(codecMap)
+      .map(Number)
+      .sort((left, right) => left - right)
+
+    expect(registeredTypes).toEqual(supportedTypes)
+    for (const type of supportedTypes) {
+      const sample = Object.values(PROTOCOL_SAMPLES).find(
+        (candidate) => candidate.type === type,
+      )
+      expect(sample).toBeDefined()
+      if (sample === undefined) continue
+
+      const sampleBody = Buffer.from(sample.bodyHex, 'hex')
+      const codec = codecMap[type]
+      const decoded = decodeMessage(type, sampleBody)
+      expect(decoded.kind).toBe('known')
+      expect(decoded.type).toBe(type)
+      expect(codec.type).toBe(type)
+      if (decoded.kind === 'known') {
+        expect(decoded.message).toEqual(codec.decode(sampleBody))
+      }
+    }
+  })
+
   it('dispatches supported types into a discriminated known result', () => {
     const decoded = decodeMessage(0x52, body('workSetting'))
 
