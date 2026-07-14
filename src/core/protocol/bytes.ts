@@ -112,6 +112,7 @@ export function encodeCp56Time2a(date: Date): Buffer {
   const result = Buffer.alloc(7)
   result.writeUInt16LE(date.getSeconds() * 1000 + date.getMilliseconds(), 0)
   result[2] = date.getMinutes()
+  // Date has no explicit protocol SU metadata, so encoding intentionally leaves SU clear.
   result[3] = date.getHours()
   result[4] = (weekday(date) << 5) | date.getDate()
   result[5] = date.getMonth() + 1
@@ -126,7 +127,8 @@ export function decodeCp56Time2a(buffer: Buffer): Date {
 
   const millisecondsWithinMinute = buffer.readUInt16LE(0)
   const minute = buffer[2]
-  const hour = buffer[3]
+  const hourByte = buffer[3]
+  const hour = hourByte & 0x1f
   const day = buffer[4] & 0x1f
   const encodedWeekday = buffer[4] >> 5
   const month = buffer[5] & 0x0f
@@ -135,7 +137,7 @@ export function decodeCp56Time2a(buffer: Buffer): Date {
   if ((minute & 0xc0) !== 0 || minute > 59) {
     throw new RangeError('CP56Time2a minute contains reserved bits or is out of range')
   }
-  if ((hour & 0xe0) !== 0 || hour > 23) {
+  if ((hourByte & 0x60) !== 0 || hour > 23) {
     throw new RangeError('CP56Time2a hour contains reserved bits or is out of range')
   }
   if ((buffer[5] & 0xf0) !== 0 || month < 1 || month > 12) {

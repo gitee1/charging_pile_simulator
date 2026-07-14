@@ -19,21 +19,39 @@ export interface DecodedFrameResult {
 export interface InvalidFrameResult {
   ok: false
   error: FrameValidationError
+  candidate?: Buffer
   discarded: Buffer
 }
 
 export type FrameStreamResult = DecodedFrameResult | InvalidFrameResult
 
-function invalid(code: 'BAD_START' | 'DATA_LENGTH', message: string, discarded: Buffer): InvalidFrameResult {
-  return {
+function invalid(
+  code: 'BAD_START' | 'DATA_LENGTH',
+  message: string,
+  discarded: Buffer,
+  candidate?: Buffer,
+): InvalidFrameResult {
+  const result: InvalidFrameResult = {
     ok: false,
     error: new FrameValidationError(code, message),
-    discarded,
+    discarded: Buffer.from(discarded),
   }
+  if (candidate !== undefined) {
+    result.candidate = Buffer.from(candidate)
+  }
+  return result
 }
 
 export class FrameStreamDecoder {
   private pending = Buffer.alloc(0)
+
+  private discardUntilNextStart(): Buffer {
+    const nextStart = this.pending.indexOf(FRAME_START, 1)
+    const discardLength = nextStart === -1 ? this.pending.length : nextStart
+    const discarded = Buffer.from(this.pending.subarray(0, discardLength))
+    this.pending = this.pending.subarray(discardLength)
+    return discarded
+  }
 
   get bufferedBytes(): number {
     return this.pending.length
@@ -70,10 +88,16 @@ export class FrameStreamDecoder {
 
       const dataLength = this.pending[1]
       if (dataLength < MIN_DATA_LENGTH || dataLength > MAX_DATA_LENGTH) {
+        const candidate = Buffer.from(this.pending.subarray(0, 2))
+        const discarded = this.discardUntilNextStart()
         results.push(
-          invalid('DATA_LENGTH', 'Discarded a frame start with an invalid data length', this.pending.subarray(0, 2)),
+          invalid(
+            'DATA_LENGTH',
+            'Discarded a frame start with an invalid data length',
+            discarded,
+            candidate,
+          ),
         )
-        this.pending = this.pending.subarray(1)
         continue
       }
 
@@ -90,8 +114,12 @@ export class FrameStreamDecoder {
         if (!(error instanceof FrameValidationError)) {
           throw error
         }
-        results.push({ ok: false, error, discarded: wire })
-        this.pending = this.pending.subarray(1)
+        results.push({
+          ok: false,
+          error,
+          candidate: wire,
+          discarded: this.discardUntilNextStart(),
+        })
       }
     }
 

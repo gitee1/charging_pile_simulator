@@ -67,6 +67,13 @@ describe('YKC v1.6 frames', () => {
     })
   })
 
+  it('round-trips the minimum data length with an empty body', () => {
+    const wire = encodeFrame({ sequence: 0, encryption: 0, type: 0, body: Buffer.alloc(0) })
+
+    expect(wire[1]).toBe(4)
+    expect(decodeFrame(wire).body).toEqual(Buffer.alloc(0))
+  })
+
   it('rejects malformed wire data with stable error codes', () => {
     expectFrameError(() => decodeFrame(Buffer.from('6704000000010000', 'hex')), 'BAD_START')
     expectFrameError(() => decodeFrame(Buffer.from('68040000000100', 'hex')), 'TOTAL_LENGTH')

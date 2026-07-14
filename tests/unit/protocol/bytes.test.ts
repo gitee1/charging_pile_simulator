@@ -34,6 +34,10 @@ describe('BCD fields', () => {
   it('supports fixed BCD fields wider than integer fields', () => {
     expect(encodeBcd('123456789012345678', 9).toString('hex')).toBe('123456789012345678')
   })
+
+  it('rejects a zero-width field', () => {
+    expect(() => encodeBcd('', 0)).toThrow()
+  })
 })
 
 describe('little-endian unsigned integers', () => {
@@ -56,6 +60,12 @@ describe('little-endian unsigned integers', () => {
     expect(() => readUIntLE(Buffer.alloc(2), -1, 2)).toThrow()
     expect(() => writeUIntLE(-1n, 2)).toThrow()
     expect(() => writeUIntLE(0x1_0000n, 2)).toThrow()
+  })
+
+  it('round-trips the uint64 maximum', () => {
+    const maximum = 0xffff_ffff_ffff_ffffn
+
+    expect(readUIntLE(writeUIntLE(maximum, 8), 0, 8)).toBe(maximum)
   })
 })
 
@@ -82,9 +92,15 @@ describe('fixed-width ASCII fields', () => {
   it('supports ASCII fields wider than integer fields', () => {
     expect(decodeAscii(encodeAscii('YKC-CHARGER', 16))).toBe('YKC-CHARGER')
   })
+
+  it('rejects a zero-width field', () => {
+    expect(() => encodeAscii('', 0)).toThrow()
+  })
 })
 
 describe('CP56Time2a timestamps', () => {
+  const protocolExample = (): Buffer => Buffer.from('98b70e11300314', 'hex')
+
   it('round-trips the protocol example using local calendar components', () => {
     const date = new Date(2020, 2, 16, 17, 14, 47, 0)
     const encoded = encodeCp56Time2a(date)
@@ -101,11 +117,99 @@ describe('CP56Time2a timestamps', () => {
     expect(decodeCp56Time2a(encoded).getTime()).toBe(date.getTime())
   })
 
-  it('rejects invalid widths, reserved bits, ranges and impossible dates', () => {
+  it('decodes the SU flag without changing the local hour', () => {
+    const encoded = protocolExample()
+    encoded[3] |= 0x80
+
+    expect(decodeCp56Time2a(encoded).getTime()).toBe(new Date(2020, 2, 16, 17, 14, 47).getTime())
+  })
+
+  it('encodes SU and all reserved bits as zero', () => {
+    const encoded = encodeCp56Time2a(new Date(2020, 2, 16, 17, 14, 47))
+
+    expect(encoded[2] & 0xc0).toBe(0)
+    expect(encoded[3] & 0xe0).toBe(0)
+    expect(encoded[5] & 0xf0).toBe(0)
+    expect(encoded[6] & 0x80).toBe(0)
+  })
+
+  it('rejects an invalid width', () => {
     expect(() => decodeCp56Time2a(Buffer.alloc(6))).toThrow()
-    expect(() => decodeCp56Time2a(Buffer.from('00008000010120', 'hex'))).toThrow()
-    expect(() => decodeCp56Time2a(Buffer.from('00000000110120', 'hex'))).toThrow()
-    expect(() => decodeCp56Time2a(Buffer.from('000000001f0220', 'hex'))).toThrow()
+  })
+
+  it('rejects the reserved minute bit', () => {
+    const encoded = protocolExample()
+    encoded[2] |= 0x40
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it.each([
+    ['20', 0x20],
+    ['40', 0x40],
+  ])('rejects reserved hour bit 0x%s', (_hex, reservedBit) => {
+    const encoded = protocolExample()
+    encoded[3] |= reservedBit
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects an invalid day field', () => {
+    const encoded = protocolExample()
+    encoded[4] &= 0xe0
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects zero weekday bits in the day field', () => {
+    const encoded = protocolExample()
+    encoded[4] = 16
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it.each([
+    ['10', 0x10],
+    ['20', 0x20],
+    ['40', 0x40],
+    ['80', 0x80],
+  ])('rejects reserved month bit 0x%s', (_hex, reservedBit) => {
+    const encoded = protocolExample()
+    encoded[5] |= reservedBit
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects the reserved year bit', () => {
+    const encoded = protocolExample()
+    encoded[6] |= 0x80
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects milliseconds beyond the minute', () => {
+    const encoded = protocolExample()
+    encoded.writeUInt16LE(60_000, 0)
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects February 31 even with a valid weekday field', () => {
+    const encoded = protocolExample()
+    encoded[4] = (1 << 5) | 31
+    encoded[5] = 2
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects a valid date with an incorrect nonzero weekday', () => {
+    const encoded = protocolExample()
+    encoded[4] = (2 << 5) | 16
+
+    expect(() => decodeCp56Time2a(encoded)).toThrow()
+  })
+
+  it('rejects invalid dates on encode', () => {
     expect(() => encodeCp56Time2a(new Date(Number.NaN))).toThrow()
     expect(() => encodeCp56Time2a(new Date(1999, 0, 1))).toThrow()
   })

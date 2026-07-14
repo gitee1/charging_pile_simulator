@@ -19,6 +19,10 @@ function errors(results: FrameStreamResult[]): string[] {
   return results.filter((result) => !result.ok).map((result) => result.error.code)
 }
 
+function resultCodes(results: FrameStreamResult[]): Array<string | number> {
+  return results.map((result) => (result.ok ? result.frame.sequence : result.error.code))
+}
+
 describe('FrameStreamDecoder', () => {
   it('assembles a frame received one byte at a time', () => {
     const decoder = new FrameStreamDecoder()
@@ -44,6 +48,7 @@ describe('FrameStreamDecoder', () => {
       'BAD_START',
       3,
     ])
+    expect(results[0]).not.toHaveProperty('candidate')
   })
 
   it('retains an incomplete frame and ignores empty chunks', () => {
@@ -63,8 +68,8 @@ describe('FrameStreamDecoder', () => {
 
     const results = decoder.push(Buffer.concat([bad, frame(6)]))
 
-    expect(errors(results)).toContain('CRC_MISMATCH')
-    expect(valid(results)).toEqual([6])
+    expect(resultCodes(results)).toEqual(['CRC_MISMATCH', 6])
+    expect(results[0]).toMatchObject({ ok: false, candidate: bad, discarded: bad })
   })
 
   it('recovers from a declared data length over 200', () => {
@@ -73,18 +78,28 @@ describe('FrameStreamDecoder', () => {
 
     const results = decoder.push(Buffer.concat([oversizedHeaderAndGarbage, frame(7)]))
 
-    expect(errors(results)).toContain('DATA_LENGTH')
-    expect(valid(results)).toEqual([7])
+    expect(resultCodes(results)).toEqual(['DATA_LENGTH', 7])
+    expect(results[0]).toMatchObject({
+      ok: false,
+      candidate: oversizedHeaderAndGarbage.subarray(0, 2),
+      discarded: oversizedHeaderAndGarbage,
+    })
   })
 
   it('does not skip a valid frame nested after a malformed candidate start', () => {
     const decoder = new FrameStreamDecoder()
-    const misleadingPrefix = Buffer.from([0x68, 12, 0x01, 0x02, 0x00, 0x03])
+    const misleadingPrefix = Buffer.from([0x68, 11, 0x01, 0x02, 0x00, 0x03])
+    const nested = frame(9)
+    const malformedCandidate = Buffer.concat([misleadingPrefix, nested])
 
-    const results = decoder.push(Buffer.concat([misleadingPrefix, frame(9), Buffer.alloc(1)]))
+    const results = decoder.push(malformedCandidate)
 
-    expect(errors(results)).toContain('CRC_MISMATCH')
-    expect(valid(results)).toEqual([9])
+    expect(resultCodes(results)).toEqual(['CRC_MISMATCH', 9])
+    expect(results[0]).toMatchObject({
+      ok: false,
+      candidate: malformedCandidate,
+      discarded: misleadingPrefix,
+    })
   })
 
   it('never retains unbounded garbage', () => {
