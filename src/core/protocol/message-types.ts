@@ -19,6 +19,8 @@ export const MessageType = {
   BILLING_MODEL_SETTING: 0x58,
 } as const
 
+export type MessageTypeValue = (typeof MessageType)[keyof typeof MessageType]
+
 export interface MessageCodec<T> {
   readonly type: number
   decode(body: Buffer): T
@@ -99,9 +101,9 @@ export function createModelCode(value: string): ModelCode {
   return value as ModelCode
 }
 
-export function createRawRate(value: bigint): RawRate {
+export function createRawRate(value: bigint, field = 'rate'): RawRate {
   if (typeof value !== 'bigint' || value < 0n || value > 0xffff_ffffn) {
-    invalidField('rate', value)
+    invalidField(field, value)
   }
   return value as RawRate
 }

@@ -272,6 +272,26 @@ describe('billing model messages', () => {
     )
   })
 
+  it('reports the concrete invalid rate field and value', () => {
+    const valid = billingModelResponseCodec.decode(body('billingModelResponse'))
+
+    try {
+      Reflect.apply(
+        billingModelResponseCodec.encode,
+        billingModelResponseCodec,
+        [{ ...valid, sharpElectricityRate: -1n }],
+      )
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toMatchObject({
+        category: 'message',
+        code: 'INVALID_FIELD',
+        field: 'sharpElectricityRate',
+        actual: -1n,
+      })
+    }
+  })
+
   it('rejects an invalid period byte on decode', () => {
     const malformed = body('billingModelResponse')
     malformed[89] = 4

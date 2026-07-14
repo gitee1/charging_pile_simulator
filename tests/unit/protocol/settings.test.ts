@@ -20,6 +20,7 @@ import {
   workSettingCodec,
   type MessageErrorCode,
   type MessageCodec,
+  type MessageTypeValue,
 } from '../../../src/core/protocol/messages'
 import {
   DISTINCT_RATES,
@@ -34,6 +35,9 @@ import {
 const SAMPLE_PILE_CODE = createPileCode(RAW_SAMPLE_PILE_CODE)
 const SAMPLE_GUN_CODE = createGunCode(RAW_SAMPLE_GUN_CODE)
 const SAMPLE_MODEL_CODE = createModelCode(RAW_SAMPLE_MODEL_CODE)
+
+const exhaustiveRegistry: Record<MessageTypeValue, unknown> = codecMap
+void exhaustiveRegistry
 
 function body(name: keyof typeof PROTOCOL_SAMPLES): Buffer {
   return Buffer.from(PROTOCOL_SAMPLES[name].bodyHex, 'hex')
@@ -88,6 +92,29 @@ describe('balance messages', () => {
     ).toEqual(message)
   })
 
+  it('decodes every field from the fixed 0x41 and 0x42 full-frame samples', () => {
+    const pileFrame = decodeFrame(
+      Buffer.from(EXACT_SAMPLE_FRAMES.pileBalanceResponse, 'hex'),
+    )
+    const pileResponse = pileBalanceResponseCodec.decode(pileFrame.body)
+    expect(pileResponse.pileCode).toBe(SAMPLE_PILE_CODE)
+    expect(pileResponse.physicalCard).toEqual(
+      Buffer.from('0123456789abcdef', 'hex'),
+    )
+    expect(pileResponse.result).toBe(2)
+
+    const platformFrame = decodeFrame(
+      Buffer.from(EXACT_SAMPLE_FRAMES.platformBalanceUpdate, 'hex'),
+    )
+    const platformUpdate = platformBalanceUpdateCodec.decode(platformFrame.body)
+    expect(platformUpdate.pileCode).toBe(SAMPLE_PILE_CODE)
+    expect(platformUpdate.gunCode).toBe(SAMPLE_GUN_CODE)
+    expect(platformUpdate.physicalCard).toEqual(
+      Buffer.from('0123456789abcdef', 'hex'),
+    )
+    expect(platformUpdate.balance).toBe(4_000_000_001n)
+  })
+
   it('rejects invalid card length, balance bounds, result enum, and body lengths', () => {
     expectMessageError(
       () =>
@@ -137,6 +164,16 @@ describe('balance messages', () => {
 })
 
 describe('work, time, and model settings', () => {
+  it('decodes every field from the fixed 0x51 full-frame sample', () => {
+    const frame = decodeFrame(
+      Buffer.from(EXACT_SAMPLE_FRAMES.workResponse, 'hex'),
+    )
+    const response = workResponseCodec.decode(frame.body)
+
+    expect(response.pileCode).toBe(SAMPLE_PILE_CODE)
+    expect(response.result).toBe(1)
+  })
+
   it.each([30, 100])('accepts power boundary %i', (powerPercent) => {
     const encoded = workSettingCodec.encode({
       pileCode: SAMPLE_PILE_CODE,

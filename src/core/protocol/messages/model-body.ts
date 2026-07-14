@@ -39,7 +39,9 @@ export function decodeBillingModelBody(body: Buffer): BillingModelBody {
   }
 
   const rates = RATE_FIELDS.map((field, index) =>
-    decodeField(field, () => createRawRate(readUIntLE(body, 9 + index * 4, 4))),
+    decodeField(field, () =>
+      createRawRate(readUIntLE(body, 9 + index * 4, 4), field),
+    ),
   )
 
   return {
@@ -65,7 +67,9 @@ export function encodeBillingModelBody(message: BillingModelBody): Buffer {
 
   const lossPercent = createLossPercent(message.lossPercent)
   const rates = RATE_FIELDS.map((field) =>
-    decodeField(field, () => writeUIntLE(createRawRate(message[field]), 4)),
+    decodeField(field, () =>
+      writeUIntLE(createRawRate(message[field], field), 4),
+    ),
   )
   return Buffer.concat([
     encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),

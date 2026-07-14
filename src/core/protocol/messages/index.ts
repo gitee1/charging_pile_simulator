@@ -1,6 +1,10 @@
 import { Buffer } from 'node:buffer'
 
-import { invalidField, MessageType } from '../message-types'
+import {
+  invalidField,
+  MessageType,
+  type MessageTypeValue,
+} from '../message-types'
 import {
   billingModelRequestCodec,
   billingModelResponseCodec,
@@ -26,6 +30,11 @@ export * from '../message-types'
 export * from './registration'
 export * from './settings'
 
+type RegistryCodec = {
+  readonly type: number
+  decode(body: Buffer): unknown
+}
+
 export const codecMap = {
   [MessageType.LOGIN_REQUEST]: loginRequestCodec,
   [MessageType.LOGIN_RESPONSE]: loginResponseCodec,
@@ -44,7 +53,7 @@ export const codecMap = {
   [MessageType.BILLING_MODEL_SETTING_RESPONSE]:
     billingModelSettingResponseCodec,
   [MessageType.BILLING_MODEL_SETTING]: billingModelSettingCodec,
-} as const
+} as const satisfies Record<MessageTypeValue, RegistryCodec>
 
 export type KnownMessageType = keyof typeof codecMap
 
