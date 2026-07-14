@@ -8,6 +8,7 @@ import {
   createGunCode,
   createLogicalCard,
   createPileCode,
+  encodeOperationResponseFrame,
   MessageValidationError,
   MessageType,
   pileStartRequestCodec,
@@ -50,6 +51,30 @@ const ZERO_VIN_PILE_START_BODY = Buffer.from(
   '5503141278230501010000000000d14b0a54000000000000000000000000000000000000000000000000000000000000000000',
   'hex',
 )
+
+const FULL_FRAME = {
+  pileStartRequest: Buffer.from(
+    '6837238100315503141278230501030000000000d14b0a5400000000000000000000000000000000454443424139383736353433323143444c0db9',
+    'hex',
+  ),
+  platformStartResponse: Buffer.from(
+    '682a238100325503141278230501201806191444468055031412782305010000001000000573a0860100010b6f0c',
+    'hex',
+  ),
+  remoteStartResponse: Buffer.from(
+    '681e238100335503141278230501201806191444468055031412782305010100e397',
+    'hex',
+  ),
+  remoteStartRequest: Buffer.from(
+    '683023810034550314127823050120180619144446805503141278230501000000100000057300000000d14b0a54a0860100a634',
+    'hex',
+  ),
+  remoteStopResponse: Buffer.from(
+    '680e23810035550314127823050101003012',
+    'hex',
+  ),
+  remoteStopRequest: Buffer.from('680c23810036550314127823050155c8', 'hex'),
+} as const
 
 function expectFieldError(
   action: () => unknown,
@@ -246,26 +271,72 @@ describe('charging stop operation codecs', () => {
     },
   )
 
-  it('reuses the active request sequence in response frames without body state', () => {
-    const activeSequence = decodeFrame(
-      encodeFrame({
-        sequence: 0x7c00,
-        encryption: 0,
-        type: 0x34,
-        body: BODY.remoteStartRequest,
-      }),
-    ).sequence
-    const responseWire = encodeFrame({
-      sequence: activeSequence,
-      encryption: 0,
-      type: 0x33,
-      body: BODY.remoteStartResponse,
-    })
+  it.each([
+    {
+      title: '0x34 to 0x33',
+      requestWire: FULL_FRAME.remoteStartRequest,
+      responseWire: FULL_FRAME.remoteStartResponse,
+      response: remoteStartResponseCodec.decode(BODY.remoteStartResponse),
+      responseType: 0x33,
+      responseBody: BODY.remoteStartResponse,
+    },
+    {
+      title: '0x36 to 0x35',
+      requestWire: FULL_FRAME.remoteStopRequest,
+      responseWire: FULL_FRAME.remoteStopResponse,
+      response: remoteStopResponseCodec.decode(BODY.remoteStopResponse),
+      responseType: 0x35,
+      responseBody: BODY.remoteStopResponse,
+    },
+  ] as const)(
+    'production response helper reuses the active sequence for $title',
+    ({ requestWire, responseWire, response, responseType, responseBody }) => {
+      const encoded = encodeOperationResponseFrame(
+        decodeFrame(requestWire),
+        response,
+      )
+      const decoded = decodeFrame(encoded)
 
-    expect(decodeFrame(responseWire).sequence).toBe(0x7c00)
-    expect(
-      remoteStartResponseCodec.decode(decodeFrame(responseWire).body),
-    ).toMatchObject({ result: 1, failureReason: 0 })
+      expect(encoded).toEqual(responseWire)
+      expect(decoded).toMatchObject({
+        sequence: 0x8123,
+        type: responseType,
+        body: responseBody,
+      })
+    },
+  )
+
+  it('rejects mismatched operation responses with structured context', () => {
+    const stopResponse = remoteStopResponseCodec.decode(BODY.remoteStopResponse)
+    expectFieldError(
+      () =>
+        encodeOperationResponseFrame(
+          decodeFrame(FULL_FRAME.remoteStartRequest),
+          stopResponse,
+        ),
+      'response',
+      stopResponse,
+    )
+
+    expectFieldError(
+      () =>
+        encodeOperationResponseFrame(
+          decodeFrame(FULL_FRAME.pileStartRequest),
+          stopResponse,
+        ),
+      'request.type',
+      0x31,
+    )
+
+    const encryptedRequest = {
+      ...decodeFrame(FULL_FRAME.remoteStartRequest),
+      encryption: 1 as 0,
+    }
+    expectFieldError(
+      () => encodeOperationResponseFrame(encryptedRequest, stopResponse),
+      'request.encryption',
+      1,
+    )
   })
 })
 
@@ -287,6 +358,7 @@ describe('operation validation and registry dispatch', () => {
         passwordMd5: Buffer.alloc(16),
         vin: VIN,
       },
+      wire: FULL_FRAME.pileStartRequest,
     },
     {
       title: '0x32 platform start response',
@@ -304,6 +376,7 @@ describe('operation validation and registry dispatch', () => {
         result: 1,
         failureReason: 11,
       },
+      wire: FULL_FRAME.platformStartResponse,
     },
     {
       title: '0x33 remote start response',
@@ -319,6 +392,7 @@ describe('operation validation and registry dispatch', () => {
         result: 1,
         failureReason: 0,
       },
+      wire: FULL_FRAME.remoteStartResponse,
     },
     {
       title: '0x34 remote start request',
@@ -335,6 +409,7 @@ describe('operation validation and registry dispatch', () => {
         physicalCard: PHYSICAL_CARD,
         balance: 100_000n,
       },
+      wire: FULL_FRAME.remoteStartRequest,
     },
     {
       title: '0x35 remote stop response',
@@ -349,6 +424,7 @@ describe('operation validation and registry dispatch', () => {
         result: 1,
         failureReason: 0,
       },
+      wire: FULL_FRAME.remoteStopResponse,
     },
     {
       title: '0x36 remote stop request',
@@ -358,10 +434,11 @@ describe('operation validation and registry dispatch', () => {
       bodyLength: 8,
       dataLength: 12,
       expected: { pileCode: PILE, gunCode: GUN },
+      wire: FULL_FRAME.remoteStopRequest,
     },
   ])(
     'accepts the independent $title literal body and frame metadata',
-    ({ type, codec, body, bodyLength, dataLength, expected }) => {
+    ({ type, codec, body, bodyLength, dataLength, expected, wire }) => {
       const mutableBody = Buffer.from(body)
       const decoded = codec.decode(mutableBody)
       mutableBody.fill(0)
@@ -370,18 +447,15 @@ describe('operation validation and registry dispatch', () => {
       expect(decoded).toEqual(expected)
       expect(codec.encode(decoded)).toEqual(body)
 
-      const frame = encodeFrame({
-        sequence: 0x8123,
-        encryption: 0,
-        type,
-        body,
-      })
-      expect(frame[1]).toBe(dataLength)
-      expect(decodeFrame(frame)).toMatchObject({
+      const frame = decodeFrame(wire)
+      expect(wire[1]).toBe(dataLength)
+      expect(frame).toMatchObject({
         sequence: 0x8123,
         type,
         body,
       })
+      expect(codec.decode(frame.body)).toEqual(expected)
+      expect(encodeFrame(frame)).toEqual(wire)
     },
   )
 
@@ -466,6 +540,36 @@ describe('operation validation and registry dispatch', () => {
       'balance',
       0x1_0000_0000n,
     )
+  })
+
+  it('preserves primitive ASCII and uint causes in validation errors', () => {
+    const badVin = Buffer.from(BODY.pileStartRequest)
+    badVin[50] = 0x1f
+    try {
+      pileStartRequestCodec.decode(badVin)
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toBeInstanceOf(MessageValidationError)
+      expect((error as MessageValidationError).cause).toBeInstanceOf(TypeError)
+      expect((error as MessageValidationError).cause).toMatchObject({
+        message: 'ASCII buffer contains invalid data or padding',
+      })
+    }
+
+    const decoded = remoteStartRequestCodec.decode(BODY.remoteStartRequest)
+    try {
+      remoteStartRequestCodec.encode({
+        ...decoded,
+        balance: 0x1_0000_0000n,
+      })
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toBeInstanceOf(MessageValidationError)
+      expect((error as MessageValidationError).cause).toBeInstanceOf(RangeError)
+      expect((error as MessageValidationError).cause).toMatchObject({
+        message: 'Value does not fit in 4 bytes',
+      })
+    }
   })
 
   it('rejects invalid result and failure enums with the actual value', () => {

@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 
+import { encodeFrame, type DecodedFrame } from '../frame'
 import {
   decodeAscii,
   decodeBcd,
@@ -272,6 +273,42 @@ export const remoteStopResponseCodec = exactBodyCodec<RemoteStopResponse>(
     },
   },
 )
+
+export function encodeOperationResponseFrame(
+  request: DecodedFrame,
+  response: RemoteStartResponse | RemoteStopResponse,
+): Buffer {
+  if (request.encryption !== 0) {
+    invalidField('request.encryption', request.encryption)
+  }
+  if (typeof response !== 'object' || response === null) {
+    invalidField('response', response)
+  }
+
+  if (request.type === MessageType.REMOTE_START_REQUEST) {
+    remoteStartRequestCodec.decode(request.body)
+    if (!('transactionId' in response)) invalidField('response', response)
+    return encodeFrame({
+      sequence: request.sequence,
+      encryption: 0,
+      type: MessageType.REMOTE_START_RESPONSE,
+      body: remoteStartResponseCodec.encode(response),
+    })
+  }
+
+  if (request.type === MessageType.REMOTE_STOP_REQUEST) {
+    remoteStopRequestCodec.decode(request.body)
+    if ('transactionId' in response) invalidField('response', response)
+    return encodeFrame({
+      sequence: request.sequence,
+      encryption: 0,
+      type: MessageType.REMOTE_STOP_RESPONSE,
+      body: remoteStopResponseCodec.encode(response),
+    })
+  }
+
+  invalidField('request.type', request.type)
+}
 
 const TARIFF_NAMES = ['sharp', 'peak', 'flat', 'valley'] as const
 const TARIFF_FIELDS = [

@@ -32,6 +32,16 @@ const CONFIRMATION_BODY = Buffer.from(
   'hex',
 )
 
+const TRANSACTION_FRAME = Buffer.from(
+  '68a22381003b55031412782305012018061910262392550314127823050198b70e1130031440e20f12300314a1860100122700001327000014270000410d0300224e0000234e0000244e0000e1930400327500003375000034750000811a0600429c0000439c0000449c000005040302010e0d0c0b0a55c3000056c3000057c300004c4443313233343536373839414243444505000010133003144500000000d14b0a54dd6e',
+  'hex',
+)
+
+const CONFIRMATION_FRAME = Buffer.from(
+  '68152381004055031412782305012018061910262392015e74',
+  'hex',
+)
+
 function expectFieldError(
   action: () => unknown,
   field: string,
@@ -99,18 +109,15 @@ describe('type 0x3b transaction record codec', () => {
     })
     expect(transactionRecordCodec.encode(decoded)).toEqual(TRANSACTION_BODY)
 
-    const frame = encodeFrame({
-      sequence: 0x8123,
-      encryption: 0,
-      type: 0x3b,
-      body: TRANSACTION_BODY,
-    })
-    expect(frame[1]).toBe(162)
-    expect(decodeFrame(frame)).toMatchObject({
+    const frame = decodeFrame(TRANSACTION_FRAME)
+    expect(TRANSACTION_FRAME[1]).toBe(162)
+    expect(frame).toMatchObject({
       sequence: 0x8123,
       type: 0x3b,
       body: TRANSACTION_BODY,
     })
+    expect(transactionRecordCodec.decode(frame.body)).toEqual(decoded)
+    expect(encodeFrame(frame)).toEqual(TRANSACTION_FRAME)
   })
 
   it('round-trips the PDF all-zero type 0x3b VIN as an empty domain VIN', () => {
@@ -275,6 +282,34 @@ describe('type 0x3b transaction record codec', () => {
     )
   })
 
+  it('preserves primitive BCD and CP56 causes in validation errors', () => {
+    const badId = Buffer.from(TRANSACTION_BODY)
+    badId[0] = 0xfa
+    try {
+      transactionRecordCodec.decode(badId)
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toBeInstanceOf(MessageValidationError)
+      expect((error as MessageValidationError).cause).toBeInstanceOf(RangeError)
+      expect((error as MessageValidationError).cause).toMatchObject({
+        message: 'BCD buffer contains an invalid nibble',
+      })
+    }
+
+    const badTime = Buffer.from(TRANSACTION_BODY)
+    badTime[26] = 60
+    try {
+      transactionRecordCodec.decode(badTime)
+      throw new Error('Expected message validation to fail')
+    } catch (error) {
+      expect(error).toBeInstanceOf(MessageValidationError)
+      expect((error as MessageValidationError).cause).toBeInstanceOf(RangeError)
+      expect((error as MessageValidationError).cause).toMatchObject({
+        message: 'CP56Time2a minute contains reserved bits or is out of range',
+      })
+    }
+  })
+
   it('rejects short and extra bodies and out-of-range raw integers', () => {
     for (const length of [157, 159]) {
       try {
@@ -323,19 +358,16 @@ describe('type 0x40 transaction confirmation codec', () => {
       CONFIRMATION_BODY,
     )
 
-    const frame = encodeFrame({
-      sequence: 0x8123,
-      encryption: 0,
-      type: 0x40,
-      body: CONFIRMATION_BODY,
-    })
+    const frame = decodeFrame(CONFIRMATION_FRAME)
     expect(CONFIRMATION_BODY).toHaveLength(17)
-    expect(frame[1]).toBe(21)
-    expect(decodeFrame(frame)).toMatchObject({
+    expect(CONFIRMATION_FRAME[1]).toBe(21)
+    expect(frame).toMatchObject({
       sequence: 0x8123,
       type: 0x40,
       body: CONFIRMATION_BODY,
     })
+    expect(transactionConfirmationCodec.decode(frame.body)).toEqual(decoded)
+    expect(encodeFrame(frame)).toEqual(CONFIRMATION_FRAME)
   })
 
   it.each([{ result: 0 }, { result: 1 }] as const)(
