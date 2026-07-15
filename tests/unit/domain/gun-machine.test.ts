@@ -11,6 +11,7 @@ import {
   createModelCode,
   createPileCode,
   createRawRate,
+  codecMap,
   MessageType,
   type PileStartRequest,
   type PlatformStartResponse,
@@ -50,37 +51,6 @@ const MODEL: BillingModel = {
   valleyServiceRate: createRawRate(10_000n),
   lossPercent: createLossPercent(5),
   periods: Array.from({ length: 48 }, (_, index) => (index % 4) as 0 | 1 | 2 | 3),
-}
-const ZERO_SNAPSHOT: BillingSnapshot = {
-  startTime: new Date('2026-07-15T04:00:00.000Z'),
-  endTime: new Date('2026-07-15T04:00:00.000Z'),
-  meterStart4: 12_000n,
-  meterEnd4: 12_000n,
-  totalEnergy4: 0n,
-  totalLossEnergy4: 0n,
-  totalAmount4: 0n,
-  socPercent: 20,
-  buckets: {
-    sharp: { price5: 120_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-    peak: { price5: 100_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-    flat: { price5: 80_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-    valley: { price5: 60_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-  },
-}
-const CHARGED_SNAPSHOT: BillingSnapshot = {
-  ...ZERO_SNAPSHOT,
-  endTime: new Date('2026-07-15T04:15:00.000Z'),
-  meterEnd4: 22_000n,
-  totalEnergy4: 10_000n,
-  totalLossEnergy4: 10_500n,
-  totalAmount4: 12_600n,
-  socPercent: 75,
-  buckets: {
-    sharp: { price5: 120_000n, energy4: 10_000n, lossEnergy4: 10_500n, amount4: 12_600n },
-    peak: { price5: 100_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-    flat: { price5: 80_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-    valley: { price5: 60_000n, energy4: 0n, lossEnergy4: 0n, amount4: 0n },
-  },
 }
 const DC_PROFILE: DcProtocolProfile = {
   handshake: {
@@ -187,6 +157,42 @@ function messages(effects: readonly GunEffect[]) {
   return effects.filter((effect) => effect.type === 'send').map((effect) => effect.message)
 }
 
+function scheduled(
+  effects: readonly GunEffect[],
+  timer: 'auth-deadline' | 'unplugged-window' | 'startup-deadline',
+) {
+  const effect = effects.find(
+    (candidate) => candidate.type === 'schedule' && candidate.timer === timer,
+  )
+  if (!effect || effect.type !== 'schedule')
+    throw new Error(`missing ${timer} schedule`)
+  return effect
+}
+
+function fireTimer(
+  current: GunState,
+  timer: 'auth-deadline' | 'unplugged-window' | 'startup-deadline',
+  now?: number,
+): GunCommand {
+  const registration = current.timers[timer]
+  if (!registration) throw new Error(`missing ${timer} registration`)
+  return {
+    type: 'timerFired',
+    ...registration,
+    now: now ?? registration.dueAt,
+  }
+}
+
+function authorizationCommand(
+  current: GunState,
+  now: number,
+  response: PlatformStartResponse,
+): GunCommand {
+  const generation = current.authAttempt?.generation
+  if (generation === undefined) throw new Error('missing auth generation')
+  return { type: 'authorizationResponse', now, generation, response }
+}
+
 function startCharging(initial: GunState, pileType: 'AC' | 'DC' = 'AC'): GunState {
   let current = pileType === initial.pileType ? initial : state({ pileType })
   current = reduceGun(current, { type: 'plugIn', now: at(1_000) }).state
@@ -196,6 +202,40 @@ function startCharging(initial: GunState, pileType: 'AC' | 'DC' = 'AC'): GunStat
     request: remoteRequest(),
   }).state
   return reduceGun(current, { type: 'enterCharging', now: at(3_000) }).state
+}
+
+function meteredSnapshot(
+  current: GunState,
+  now: number,
+  overrides: Partial<BillingSnapshot> = {},
+): BillingSnapshot {
+  const previous = current.startAttempt?.snapshot
+  if (!previous || !current.startAttempt) throw new Error('missing active snapshot')
+  const totalEnergy4 = 10_000n
+  const totalLossEnergy4 = 10_500n
+  const totalAmount4 = 12_600n
+  return {
+    startTime: new Date(previous.startTime),
+    endTime: new Date(now + current.startAttempt.clockOffsetMs),
+    meterStart4: previous.meterStart4,
+    meterEnd4: previous.meterStart4 + totalEnergy4,
+    totalEnergy4,
+    totalLossEnergy4,
+    totalAmount4,
+    socPercent: 75,
+    buckets: {
+      sharp: {
+        price5: previous.buckets.sharp.price5,
+        energy4: totalEnergy4,
+        lossEnergy4: totalLossEnergy4,
+        amount4: totalAmount4,
+      },
+      peak: { ...previous.buckets.peak },
+      flat: { ...previous.buckets.flat },
+      valley: { ...previous.buckets.valley },
+    },
+    ...overrides,
+  }
 }
 
 describe('physical gun state', () => {
@@ -233,7 +273,8 @@ describe('physical gun state', () => {
   ] as const)('rejects unavailable command with reason', (command, reason) => {
     const transition = reduceGun(state(), command)
     expect(transition).toMatchObject({ accepted: false, reason })
-    expect(transition.state).toBe(transition.previousState)
+    expect(transition.state).toEqual(transition.previousState)
+    expect(transition.state).not.toBe(transition.previousState)
   })
 
   it('requires explicit clear and reset after fault and emergency stop', () => {
@@ -269,11 +310,11 @@ describe('remote start policies', () => {
       type: MessageType.REMOTE_START_RESPONSE,
       body: expect.objectContaining({ result: 1, failureReason: 0 }),
     })
-    expect(transition.effects).toContainEqual({
+    expect(transition.effects).toContainEqual(expect.objectContaining({
       type: 'schedule',
       timer: 'startup-deadline',
       dueAt: at(91_000),
-    })
+    }))
   })
 
   it.each([
@@ -304,11 +345,11 @@ describe('remote start policies', () => {
       type: MessageType.REMOTE_START_RESPONSE,
       body: { result: 0, failureReason: 5 },
     })
-    expect(first.effects).toContainEqual({
+    expect(first.effects).toContainEqual(expect.objectContaining({
       type: 'schedule',
       timer: 'unplugged-window',
       dueAt: at(61_000),
-    })
+    }))
     const plugged = reduceGun(first.state, { type: 'plugIn', now: at(60_999) })
     expect(plugged.state.phase).toBe('starting')
     expect(messages(plugged.effects)[0]).toMatchObject({
@@ -331,12 +372,12 @@ describe('remote start policies', () => {
         request: remoteRequest(),
       }).state
       const failed = reduceGun(waiting, { ...unsafe, now: at(2_000) })
-      expect(failed.previousState).toBe(waiting)
+      expect(failed.previousState).toEqual(waiting)
       expect(failed.state.phase).toBe('idle')
-      expect(failed.effects).toContainEqual({
+      expect(failed.effects).toContainEqual(expect.objectContaining({
         type: 'cancel',
         timer: 'unplugged-window',
-      })
+      }))
       expect(failed.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
         stopReason,
         totalEnergyTenThousandths: 0n,
@@ -360,12 +401,12 @@ describe('remote start policies', () => {
         request: remoteRequest(),
       }).state
       const failed = reduceGun(starting, { ...unsafe, now: at(2_000) })
-      expect(failed.previousState).toBe(starting)
+      expect(failed.previousState).toEqual(starting)
       expect(failed.state.phase).toBe('idle')
-      expect(failed.effects).toContainEqual({
+      expect(failed.effects).toContainEqual(expect.objectContaining({
         type: 'cancel',
         timer: 'startup-deadline',
-      })
+      }))
       expect(failed.effects.find((effect) => effect.type === 'persistBill')?.bill.record.stopReason).toBe(stopReason)
       expect(reduceGun(failed.state, { type: 'enterCharging', now: at(3_000) }).accepted).toBe(false)
     },
@@ -382,12 +423,13 @@ describe('remote start policies', () => {
       request: remoteRequest(),
     })
     const final = finalizer === 'timerFired'
-      ? reduceGun(first.state, { type: 'timerFired', timer: 'unplugged-window', now: at(61_000) })
+      ? reduceGun(first.state, fireTimer(first.state, 'unplugged-window'))
       : first
     const bill = final.effects.find((effect) => effect.type === 'persistBill')
     expect(final.state.phase).toBe('idle')
     if (policy === 'STRICT_IMMEDIATE_FAILURE') {
-      expect(first.previousState).toBe(initial)
+      expect(first.previousState).toMatchObject(initial)
+      expect(first.previousState).not.toBe(initial)
     }
     expect(bill?.bill.record).toMatchObject({
       transactionId: TRANSACTION,
@@ -411,11 +453,10 @@ describe('remote start policies', () => {
       now: at(1_000),
       request: remoteRequest(),
     })
-    const timeout = reduceGun(start.state, {
-      type: 'timerFired',
-      timer: 'startup-deadline',
-      now: at(91_000),
-    })
+    const timeout = reduceGun(
+      start.state,
+      fireTimer(start.state, 'startup-deadline'),
+    )
     expect(timeout.state.phase).toBe('idle')
     expect(timeout.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
       stopReason: 0x65,
@@ -437,10 +478,11 @@ describe('remote start policies', () => {
   })
 
   it('bills a second 0x34 as failed without replacing the active order', () => {
-    const charging = reduceGun(startCharging(state()), {
+    const initialCharging = startCharging(state())
+    const charging = reduceGun(initialCharging, {
       type: 'meterSnapshot',
       now: at(3_500),
-      snapshot: CHARGED_SNAPSHOT,
+      snapshot: meteredSnapshot(initialCharging, at(3_500)),
     }).state
     const transition = reduceGun(charging, {
       type: 'remoteStart',
@@ -465,6 +507,48 @@ describe('remote start policies', () => {
       totalEnergyTenThousandths: 0n,
     })
   })
+
+  it.each(['waiting-for-plug', 'starting', 'charging'] as const)(
+    'treats the same active transaction as idempotent in %s',
+    (phase) => {
+      let current = state()
+      if (phase !== 'waiting-for-plug') {
+        current = reduceGun(current, { type: 'plugIn', now: at(100) }).state
+      }
+      current = reduceGun(current, {
+        type: 'remoteStart',
+        now: at(1_000),
+        request: remoteRequest(),
+      }).state
+      if (phase === 'charging') {
+        current = reduceGun(current, {
+          type: 'enterCharging',
+          now: at(2_000),
+        }).state
+      }
+      const timersBefore = current.timers
+      const duplicate = reduceGun(current, {
+        type: 'remoteStart',
+        now: at(3_000),
+        request: remoteRequest(),
+      })
+      expect(duplicate.state.phase).toBe(phase)
+      expect(duplicate.state.startAttempt?.transactionId).toEqual(TRANSACTION)
+      expect(duplicate.state.timers).toEqual(timersBefore)
+      expect(duplicate.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+      expect(duplicate.effects.some((effect) => effect.type === 'schedule')).toBe(false)
+      expect(messages(duplicate.effects)).toEqual([
+        {
+          type: MessageType.REMOTE_START_RESPONSE,
+          body: expect.objectContaining({
+            transactionId: TRANSACTION,
+            result: phase === 'waiting-for-plug' ? 0 : 1,
+            failureReason: phase === 'waiting-for-plug' ? 5 : 0,
+          }),
+        },
+      ])
+    },
+  )
 })
 
 describe('card and VIN authorization', () => {
@@ -482,11 +566,11 @@ describe('card and VIN authorization', () => {
     expect(messages(transition.effects)).toEqual([
       { type: MessageType.PILE_START_REQUEST, body: authRequest(method) },
     ])
-    expect(transition.effects).toContainEqual({
+    expect(transition.effects).toContainEqual(expect.objectContaining({
       type: 'schedule',
       timer: 'auth-deadline',
       dueAt: at(31_000),
-    })
+    }))
   })
 
   it('locks model/clock and platform transaction at successful 0x32 response time', () => {
@@ -494,11 +578,10 @@ describe('card and VIN authorization', () => {
       reduceGun(state(), { type: 'plugIn', now: at(100) }).state,
       { type: 'beginAuthorization', now: at(1_000), method: 'card', request: authRequest('card') },
     ).state
-    const transition = reduceGun(waiting, {
-      type: 'authorizationResponse',
-      now: at(5_000),
-      response: authResponse(),
-    })
+    const transition = reduceGun(
+      waiting,
+      authorizationCommand(waiting, at(5_000), authResponse()),
+    )
     expect(transition.state.phase).toBe('starting')
     expect(transition.state.startAttempt).toMatchObject({
       createdAt: at(5_000),
@@ -506,18 +589,15 @@ describe('card and VIN authorization', () => {
       source: 'card',
       transactionId: TRANSACTION,
     })
-    expect(transition.effects).toContainEqual({ type: 'cancel', timer: 'auth-deadline' })
-    expect(transition.effects).toContainEqual({
+    expect(transition.effects).toContainEqual(expect.objectContaining({ type: 'cancel', timer: 'auth-deadline' }))
+    expect(transition.effects).toContainEqual(expect.objectContaining({
       type: 'schedule',
       timer: 'startup-deadline',
       dueAt: at(95_000),
-    })
+    }))
   })
 
-  it.each([
-    ['explicit failure', { type: 'authorizationResponse', now: at(2_000), response: authResponse({ result: 0 }) }],
-    ['timeout', { type: 'timerFired', now: at(31_000), timer: 'auth-deadline' }],
-  ] as const)('%s ends waiting with an event and no bill', (_title, command) => {
+  it.each(['explicit failure', 'timeout'] as const)('%s ends waiting with an event and no bill', (kind) => {
     const waiting = reduceGun(
       reduceGun(state(), { type: 'plugIn', now: at(100) }).state,
       {
@@ -527,7 +607,16 @@ describe('card and VIN authorization', () => {
         request: authRequest('vin'),
       },
     ).state
-    const transition = reduceGun(waiting, command)
+    const transition = reduceGun(
+      waiting,
+      kind === 'timeout'
+        ? fireTimer(waiting, 'auth-deadline')
+        : authorizationCommand(
+            waiting,
+            at(2_000),
+            authResponse({ result: 0 }),
+          ),
+    )
     expect(transition.state.phase).toBe('idle')
     expect(transition.state.authAttempt).toBeUndefined()
     expect(transition.effects.some((effect) => effect.type === 'event')).toBe(true)
@@ -544,11 +633,14 @@ describe('card and VIN authorization', () => {
         request: authRequest('vin'),
       },
     ).state
-    const authorized = reduceGun(waiting, {
-      type: 'authorizationResponse',
-      now: at(5_000),
-      response: authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
-    }).state
+    const authorized = reduceGun(
+      waiting,
+      authorizationCommand(
+        waiting,
+        at(5_000),
+        authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+      ),
+    ).state
     const failed = reduceGun(authorized, {
       type: 'startupFailed',
       now: at(6_000),
@@ -580,14 +672,17 @@ describe('card and VIN authorization', () => {
         request: authRequest('vin'),
       }).state
       const unsafeState = reduceGun(waiting, { ...unsafe, now: at(2_000) }).state
-      const response = reduceGun(unsafeState, {
-        type: 'authorizationResponse',
-        now: at(3_000),
-        response: authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
-      })
-      expect(response.previousState).toBe(unsafeState)
+      const response = reduceGun(
+        unsafeState,
+        authorizationCommand(
+          unsafeState,
+          at(3_000),
+          authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+        ),
+      )
+      expect(response.previousState).toEqual(unsafeState)
       expect(response.state.phase).toBe('idle')
-      expect(response.effects).toContainEqual({ type: 'cancel', timer: 'auth-deadline' })
+      expect(response.effects).toContainEqual(expect.objectContaining({ type: 'cancel', timer: 'auth-deadline' }))
       expect(response.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
         transactionId: OTHER_TRANSACTION,
         startTime: new Date(at(3_000) + 28_800_000),
@@ -595,6 +690,251 @@ describe('card and VIN authorization', () => {
         totalEnergyTenThousandths: 0n,
       })
       expect(messages(response.effects).some((message) => message.type === 0x33)).toBe(false)
+    },
+  )
+})
+
+describe('timer generations and authorization correlation', () => {
+  it.each([
+    ['unplugged-window', false],
+    ['startup-deadline', true],
+  ] as const)('rejects an early and repeated %s callback', (timer, plugFirst) => {
+    let current = state()
+    if (plugFirst) {
+      current = reduceGun(current, { type: 'plugIn', now: at(100) }).state
+    }
+    const started = reduceGun(current, {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    })
+    const registration = scheduled(started.effects, timer)
+    const early = reduceGun(started.state, {
+      type: 'timerFired',
+      timer,
+      token: registration.token,
+      dueAt: registration.dueAt,
+      now: registration.dueAt - 1,
+    })
+    expect(early.accepted).toBe(false)
+    expect(early.state.phase).toBe(started.state.phase)
+    const fired = reduceGun(started.state, {
+      type: 'timerFired',
+      timer,
+      token: registration.token,
+      dueAt: registration.dueAt,
+      now: registration.dueAt,
+    })
+    expect(fired.accepted).toBe(true)
+    expect(
+      reduceGun(fired.state, {
+        type: 'timerFired',
+        timer,
+        token: registration.token,
+        dueAt: registration.dueAt,
+        now: registration.dueAt + 1,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it('rejects a cancelled unplugged-window callback after plug success', () => {
+    const waiting = reduceGun(state(), {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    })
+    const registration = scheduled(waiting.effects, 'unplugged-window')
+    const plugged = reduceGun(waiting.state, {
+      type: 'plugIn',
+      now: at(2_000),
+    })
+    expect(
+      reduceGun(plugged.state, {
+        type: 'timerFired',
+        timer: 'unplugged-window',
+        token: registration.token,
+        dueAt: registration.dueAt,
+        now: registration.dueAt,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it('does not let an old unplugged callback terminate a new attempt', () => {
+    const first = reduceGun(state(), {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    })
+    const oldRegistration = scheduled(first.effects, 'unplugged-window')
+    const timedOut = reduceGun(first.state, {
+      type: 'timerFired',
+      timer: 'unplugged-window',
+      token: oldRegistration.token,
+      dueAt: oldRegistration.dueAt,
+      now: oldRegistration.dueAt,
+    })
+    const second = reduceGun(timedOut.state, {
+      type: 'remoteStart',
+      now: oldRegistration.dueAt + 1,
+      request: remoteRequest({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+    })
+    const stale = reduceGun(second.state, {
+      type: 'timerFired',
+      timer: 'unplugged-window',
+      token: oldRegistration.token,
+      dueAt: oldRegistration.dueAt,
+      now: oldRegistration.dueAt + 2,
+    })
+    expect(stale.accepted).toBe(false)
+    expect(stale.state.startAttempt?.transactionId).toEqual(OTHER_TRANSACTION)
+  })
+
+  it('rejects early, repeated, cancelled, and stale auth callbacks', () => {
+    const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+    const first = reduceGun(plugged, {
+      type: 'beginAuthorization',
+      now: at(1_000),
+      method: 'card',
+      request: authRequest('card'),
+    })
+    const oldTimer = scheduled(first.effects, 'auth-deadline')
+    expect(
+      reduceGun(first.state, {
+        type: 'timerFired',
+        timer: oldTimer.timer,
+        token: oldTimer.token,
+        dueAt: oldTimer.dueAt,
+        now: oldTimer.dueAt - 1,
+      }).accepted,
+    ).toBe(false)
+    const timedOut = reduceGun(
+      first.state,
+      fireTimer(first.state, 'auth-deadline'),
+    )
+    expect(
+      reduceGun(timedOut.state, {
+        type: 'timerFired',
+        timer: oldTimer.timer,
+        token: oldTimer.token,
+        dueAt: oldTimer.dueAt,
+        now: oldTimer.dueAt + 1,
+      }).accepted,
+    ).toBe(false)
+    const second = reduceGun(timedOut.state, {
+      type: 'beginAuthorization',
+      now: oldTimer.dueAt + 2,
+      method: 'card',
+      request: authRequest('card'),
+    })
+    expect(
+      reduceGun(second.state, {
+        type: 'timerFired',
+        timer: oldTimer.timer,
+        token: oldTimer.token,
+        dueAt: oldTimer.dueAt,
+        now: oldTimer.dueAt + 3,
+      }).accepted,
+    ).toBe(false)
+    const cancelled = reduceGun(
+      second.state,
+      authorizationCommand(
+        second.state,
+        oldTimer.dueAt + 4,
+        authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+      ),
+    )
+    const secondTimer = scheduled(second.effects, 'auth-deadline')
+    expect(
+      reduceGun(cancelled.state, {
+        type: 'timerFired',
+        timer: secondTimer.timer,
+        token: secondTimer.token,
+        dueAt: secondTimer.dueAt,
+        now: secondTimer.dueAt,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it('rejects a cancelled or stale startup callback', () => {
+    const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+    const first = reduceGun(plugged, {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    })
+    const oldTimer = scheduled(first.effects, 'startup-deadline')
+    const entered = reduceGun(first.state, {
+      type: 'enterCharging',
+      now: at(2_000),
+    })
+    expect(
+      reduceGun(entered.state, {
+        type: 'timerFired',
+        timer: oldTimer.timer,
+        token: oldTimer.token,
+        dueAt: oldTimer.dueAt,
+        now: oldTimer.dueAt,
+      }).accepted,
+    ).toBe(false)
+
+    const stopNow = at(3_000)
+    const stopped = reduceGun(entered.state, {
+      type: 'localStop',
+      now: stopNow,
+      snapshot: meteredSnapshot(entered.state, stopNow),
+    })
+    const second = reduceGun(stopped.state, {
+      type: 'remoteStart',
+      now: at(4_000),
+      request: remoteRequest({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+    })
+    expect(second.state.phase).toBe('starting')
+    expect(
+      reduceGun(second.state, {
+        type: 'timerFired',
+        timer: oldTimer.timer,
+        token: oldTimer.token,
+        dueAt: oldTimer.dueAt,
+        now: oldTimer.dueAt + 1,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it.each([0, 1] as const)(
+    'does not apply a late generation-A auth result %s to generation B',
+    (result) => {
+      const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+      const first = reduceGun(plugged, {
+        type: 'beginAuthorization',
+        now: at(1_000),
+        method: 'card',
+        request: authRequest('card'),
+      })
+      const firstTimer = scheduled(first.effects, 'auth-deadline')
+      const timedOut = reduceGun(first.state, {
+        type: 'timerFired',
+        timer: 'auth-deadline',
+        token: firstTimer.token,
+        dueAt: firstTimer.dueAt,
+        now: firstTimer.dueAt,
+      })
+      const second = reduceGun(timedOut.state, {
+        type: 'beginAuthorization',
+        now: firstTimer.dueAt + 1,
+        method: 'card',
+        request: authRequest('card'),
+      })
+      const late = reduceGun(second.state, {
+        type: 'authorizationResponse',
+        now: firstTimer.dueAt + 2,
+        generation: first.state.authAttempt?.generation ?? -1,
+        response: authResponse({ result }),
+      })
+      expect(late.accepted).toBe(false)
+      expect(late.state.authAttempt?.generation).toBe(
+        second.state.authAttempt?.generation,
+      )
+      expect(late.state.phase).toBe('waiting-for-auth')
     },
   )
 })
@@ -658,19 +998,24 @@ describe('charging and stop settlement', () => {
     'electronic-lock': 'chargingConnectorFault',
   } as const
 
-  function stopCommand(cause: StopCause, now: number): GunCommand {
-    if (cause === 'local-stop') return { type: 'localStop', now }
-    if (cause === 'unplugged') return { type: 'unplug', now }
-    if (cause === 'emergency-stop') return { type: 'emergencyStop', now }
+  function stopCommand(
+    cause: StopCause,
+    now: number,
+    snapshot: BillingSnapshot,
+  ): GunCommand {
+    if (cause === 'local-stop') return { type: 'localStop', now, snapshot }
+    if (cause === 'unplugged') return { type: 'unplug', now, snapshot }
+    if (cause === 'emergency-stop')
+      return { type: 'emergencyStop', now, snapshot }
     if (
       cause === 'module-fault' ||
       cause === 'device-fault' ||
       cause === 'temperature' ||
       cause === 'electronic-lock'
     ) {
-      return { type: 'setFault', now, fault: cause }
+      return { type: 'setFault', now, fault: cause, snapshot }
     }
-    return { type: 'stopCharging', now, cause }
+    return { type: 'stopCharging', now, cause, snapshot }
   }
 
   const STOP_CASES = (['AC', 'DC'] as const).flatMap((pileType) =>
@@ -683,17 +1028,16 @@ describe('charging and stop settlement', () => {
   )
 
   it.each(STOP_CASES)('%s stops for %s with exact reason %#', (pileType, cause, reason, abnormal) => {
-    let current = startCharging(state({ pileType }), pileType)
-    current = reduceGun(current, {
-      type: 'meterSnapshot',
-      now: at(900_000),
-      snapshot: CHARGED_SNAPSHOT,
-    }).state
-    const transition = reduceGun(current, stopCommand(cause, at(901_000)))
+    const current = startCharging(state({ pileType }), pileType)
+    const stopNow = at(901_000)
+    const finalSnapshot = meteredSnapshot(current, stopNow)
+    const transition = reduceGun(
+      current,
+      stopCommand(cause, stopNow, finalSnapshot),
+    )
     const sent = messages(transition.effects)
     const record = transition.effects.find((effect) => effect.type === 'persistBill')?.bill.record
     expect(transition.state.phase).toBe('idle')
-    expect(transition.effects).toContainEqual({ type: 'cancel', timer: 'charging-tick' })
     expect(sent.map((message) => message.type)).toEqual(
       pileType === 'DC'
         ? abnormal
@@ -739,21 +1083,17 @@ describe('charging and stop settlement', () => {
   })
 
   it('rounds 0x19 energy half up from four decimals to tenths', () => {
-    let current = startCharging(state({ pileType: 'DC' }), 'DC')
-    current = reduceGun(current, {
-      type: 'meterSnapshot',
-      now: at(10_000),
-      snapshot: {
-        ...CHARGED_SNAPSHOT,
-        endTime: new Date(CHARGED_SNAPSHOT.startTime.getTime() + 30_000),
-        totalEnergy4: 1_500n,
-        meterEnd4: 13_500n,
-      },
-    }).state
+    const current = startCharging(state({ pileType: 'DC' }), 'DC')
+    const now = at(32_000)
+    const snapshot = meteredSnapshot(current, now)
+    snapshot.totalEnergy4 = 1_500n
+    snapshot.meterEnd4 = snapshot.meterStart4 + 1_500n
+    snapshot.buckets.sharp.energy4 = 1_500n
     const stopped = reduceGun(current, {
       type: 'stopCharging',
-      now: at(11_000),
+      now,
       cause: 'local-stop',
+      snapshot,
     })
     expect(messages(stopped.effects).find((message) => message.type === 0x19)?.body).toMatchObject({
       chargedMinutes: 1,
@@ -765,9 +1105,12 @@ describe('charging and stop settlement', () => {
   })
 
   it('isolates the persisted bill from the mutable 0x3B send payload', () => {
-    const stopped = reduceGun(startCharging(state()), {
+    const charging = startCharging(state())
+    const now = at(4_000)
+    const stopped = reduceGun(charging, {
       type: 'localStop',
-      now: at(4_000),
+      now,
+      snapshot: meteredSnapshot(charging, now),
     })
     const persisted = stopped.effects.find(
       (effect) => effect.type === 'persistBill',
@@ -787,7 +1130,7 @@ describe('charging and stop settlement', () => {
     outbound.sharp.energyTenThousandths = 999n
     outbound.transactionId[0] = 0xff
     outbound.startTime.setTime(0)
-    expect(persisted.sharp.energyTenThousandths).toBe(0n)
+    expect(persisted.sharp.energyTenThousandths).toBe(10_000n)
     expect(persisted.transactionId[0]).toBe(TRANSACTION[0])
     expect(persisted.startTime.getTime()).toBe(persistedStartTime)
 
@@ -803,17 +1146,24 @@ describe('charging and stop settlement', () => {
     const charging = startCharging(
       reduceGun(state(), { type: 'takeGun', now: at(1) }).state,
     )
-    const transition = reduceGun(charging, { type: 'unplug', now: at(4_000) })
+    const now = at(4_000)
+    const transition = reduceGun(charging, {
+      type: 'unplug',
+      now,
+      snapshot: meteredSnapshot(charging, now),
+    })
     expect(transition.state).toMatchObject({ atHome: false, pluggedIn: false, phase: 'idle' })
     expect(transition.effects.find((effect) => effect.type === 'persistBill')?.bill.record.stopReason).toBe(0x6b)
   })
 
   it('module fault command stops the active order and remains until cleared', () => {
     const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const now = at(4_000)
     const transition = reduceGun(charging, {
       type: 'setFault',
-      now: at(4_000),
+      now,
       fault: 'module-fault',
+      snapshot: meteredSnapshot(charging, now),
     })
     expect(transition.state).toMatchObject({
       phase: 'idle',
@@ -861,10 +1211,12 @@ describe('charging and stop settlement', () => {
 
   it('answers successful 0x35 before platform stop settlement', () => {
     const charging = startCharging(state())
+    const now = at(4_000)
     const transition = reduceGun(charging, {
       type: 'remoteStop',
-      now: at(4_000),
+      now,
       request: { pileCode: PILE, gunCode: GUN },
+      snapshot: meteredSnapshot(charging, now),
     })
     expect(messages(transition.effects).map((message) => message.type)).toEqual([
       MessageType.REMOTE_STOP_RESPONSE,
@@ -876,5 +1228,260 @@ describe('charging and stop settlement', () => {
       failureReason: 0,
     })
     expect(transition.effects.find((effect) => effect.type === 'persistBill')?.bill.record.stopReason).toBe(0x40)
+  })
+})
+
+describe('billing snapshot invariants', () => {
+  it.each([
+    'start-time',
+    'meter-start',
+    'bucket-price',
+    'negative-bucket',
+    'bucket-total',
+    'meter-equation',
+    'soc-regression',
+    'wrong-now',
+  ] as const)('rejects an invalid meter snapshot: %s', (kind) => {
+    const charging = startCharging(state())
+    const now = at(10_000)
+    const valid = meteredSnapshot(charging, now)
+    const snapshot: BillingSnapshot = {
+      ...valid,
+      startTime: new Date(valid.startTime),
+      endTime: new Date(valid.endTime),
+      buckets: {
+        sharp: { ...valid.buckets.sharp },
+        peak: { ...valid.buckets.peak },
+        flat: { ...valid.buckets.flat },
+        valley: { ...valid.buckets.valley },
+      },
+    }
+    if (kind === 'start-time') snapshot.startTime.setTime(snapshot.startTime.getTime() + 1)
+    if (kind === 'meter-start') snapshot.meterStart4 += 1n
+    if (kind === 'bucket-price') snapshot.buckets.sharp.price5 += 1n
+    if (kind === 'negative-bucket') snapshot.buckets.sharp.energy4 = -1n
+    if (kind === 'bucket-total') snapshot.totalAmount4 += 1n
+    if (kind === 'meter-equation') snapshot.meterEnd4 += 1n
+    if (kind === 'soc-regression') snapshot.socPercent = 19
+    if (kind === 'wrong-now') snapshot.endTime.setTime(snapshot.endTime.getTime() - 1)
+
+    const transition = reduceGun(charging, {
+      type: 'meterSnapshot',
+      now,
+      snapshot,
+    })
+    expect(transition.accepted).toBe(false)
+    expect(transition.state.startAttempt?.snapshot.totalEnergy4).toBe(0n)
+  })
+
+  it('rejects a snapshot that rolls cumulative values backward', () => {
+    const charging = startCharging(state())
+    const firstNow = at(10_000)
+    const first = reduceGun(charging, {
+      type: 'meterSnapshot',
+      now: firstNow,
+      snapshot: meteredSnapshot(charging, firstNow),
+    }).state
+    const secondNow = at(11_000)
+    const regressed = meteredSnapshot(first, secondNow)
+    regressed.buckets.sharp.energy4 -= 1n
+    regressed.totalEnergy4 -= 1n
+    regressed.meterEnd4 -= 1n
+    expect(
+      reduceGun(first, {
+        type: 'meterSnapshot',
+        now: secondNow,
+        snapshot: regressed,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it('requires a same-now final snapshot for settlement', () => {
+    const charging = startCharging(state())
+    expect(
+      reduceGun(charging, { type: 'localStop', now: at(10_000) }).accepted,
+    ).toBe(false)
+    const now = at(10_000)
+    const snapshot = meteredSnapshot(charging, now)
+    const stopped = reduceGun(charging, {
+      type: 'localStop',
+      now,
+      snapshot,
+    })
+    expect(stopped.accepted).toBe(true)
+    expect(stopped.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
+      endTime: snapshot.endTime,
+      totalEnergyTenThousandths: snapshot.totalEnergy4,
+    })
+  })
+})
+
+describe('transition ownership', () => {
+  it('owns the auth command, state, and 0x31 effect independently', () => {
+    const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+    const request = authRequest('card')
+    const transition = reduceGun(plugged, {
+      type: 'beginAuthorization',
+      now: at(1_000),
+      method: 'card',
+      request,
+    })
+    const stored = transition.state.authAttempt?.request
+    const outbound = messages(transition.effects).find(
+      (message) => message.type === MessageType.PILE_START_REQUEST,
+    )?.body
+    expect(stored).toBeDefined()
+    expect(outbound).toBeDefined()
+    expect(stored).not.toBe(outbound)
+    expect(stored?.physicalCard).not.toBe(outbound?.physicalCard)
+
+    request.physicalCard[0] = 0xaa
+    expect(stored?.physicalCard[0]).toBe(PHYSICAL_CARD[0])
+    if (!stored || !outbound) throw new Error('missing auth ownership values')
+    stored.physicalCard[1] = 0xbb
+    expect(outbound.physicalCard[1]).toBe(PHYSICAL_CARD[1])
+    outbound.passwordMd5[0] = 0xcc
+    expect(stored.passwordMd5[0]).toBe(0)
+  })
+
+  it('does not share mutable DC profile or active attempt across transition states', () => {
+    const initial = state({ pileType: 'DC' })
+    const physical = reduceGun(initial, { type: 'takeGun', now: at(1) })
+    expect(physical.previousState).not.toBe(initial)
+    expect(physical.previousState.dcProfile).not.toBe(physical.state.dcProfile)
+    if (!physical.state.dcProfile || !physical.previousState.dcProfile)
+      throw new Error('missing DC profile')
+    physical.state.dcProfile.handshake.bmsProtocolVersion[0] = 0xff
+    expect(physical.previousState.dcProfile.handshake.bmsProtocolVersion[0]).toBe(1)
+    expect(initial.dcProfile?.handshake.bmsProtocolVersion[0]).toBe(1)
+
+    const charging = startCharging(state())
+    const transition = reduceGun(charging, { type: 'takeGun', now: at(4_000) })
+    expect(transition.previousState.startAttempt).not.toBe(
+      transition.state.startAttempt,
+    )
+    const nextAttempt = transition.state.startAttempt
+    const oldAttempt = transition.previousState.startAttempt
+    if (!nextAttempt || !oldAttempt) throw new Error('missing attempts')
+    nextAttempt.transactionId[0] = 0xee
+    nextAttempt.snapshot.startTime.setTime(0)
+    nextAttempt.snapshot.buckets.sharp.energy4 = 999n
+    expect(oldAttempt.transactionId[0]).toBe(TRANSACTION[0])
+    expect(oldAttempt.snapshot.startTime.getTime()).not.toBe(0)
+    expect(oldAttempt.snapshot.buckets.sharp.energy4).toBe(0n)
+    expect(charging.startAttempt?.transactionId[0]).toBe(TRANSACTION[0])
+  })
+
+  it('does not share transaction buffers between DC send effects', () => {
+    let current = state({ pileType: 'DC' })
+    current = reduceGun(current, { type: 'plugIn', now: at(100) }).state
+    current = reduceGun(current, {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    }).state
+    const entered = reduceGun(current, {
+      type: 'enterCharging',
+      now: at(2_000),
+    })
+    const handshake = messages(entered.effects).find(
+      (message) => message.type === MessageType.BMS_HANDSHAKE,
+    )?.body
+    const parameters = messages(entered.effects).find(
+      (message) => message.type === MessageType.BMS_PARAMETERS,
+    )?.body
+    if (!handshake || !parameters) throw new Error('missing DC start effects')
+    expect(handshake.transactionId).not.toBe(parameters.transactionId)
+    handshake.transactionId[0] = 0xdd
+    expect(parameters.transactionId[0]).toBe(TRANSACTION[0])
+    expect(entered.state.startAttempt?.transactionId[0]).toBe(TRANSACTION[0])
+  })
+})
+
+describe('DC protocol boundaries', () => {
+  it('rejects a DC profile that existing codecs cannot encode', () => {
+    expect(() =>
+      state({
+        pileType: 'DC',
+        dcProfile: {
+          ...DC_PROFILE,
+          handshake: { ...DC_PROFILE.handshake, manufacturer: '中文' },
+        },
+      }),
+    ).toThrow()
+  })
+
+  it.each([
+    [600, 10_000_000n],
+    [601, 10_000_500n],
+  ] as const)('saturates DC duration %i and energy %s at protocol maxima', (minutes, energy4) => {
+    const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const startSystemTime = charging.startAttempt?.createdAt
+    if (startSystemTime === undefined) throw new Error('missing start time')
+    const now = startSystemTime + minutes * 60_000
+    const snapshot = meteredSnapshot(charging, now)
+    snapshot.totalEnergy4 = energy4
+    snapshot.meterEnd4 = snapshot.meterStart4 + snapshot.totalEnergy4
+    snapshot.buckets.sharp.energy4 = energy4
+    const stopped = reduceGun(charging, {
+      type: 'localStop',
+      now,
+      snapshot,
+    })
+    const end = messages(stopped.effects).find(
+      (message) => message.type === MessageType.BMS_CHARGING_END,
+    )?.body
+    const realtime = messages(stopped.effects).find(
+      (message) => message.type === MessageType.REALTIME_DATA,
+    )?.body
+    expect(end).toMatchObject({ chargedMinutes: 600, outputEnergyTenths: 10_000 })
+    expect(realtime).toMatchObject({ chargedMinutes: 600 })
+  })
+
+  it('rejects an extreme bigint snapshot instead of emitting invalid messages', () => {
+    const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const now = at(10_000)
+    const snapshot = meteredSnapshot(charging, now)
+    const extreme = BigInt(Number.MAX_SAFE_INTEGER) + 1n
+    snapshot.totalEnergy4 = extreme
+    snapshot.meterEnd4 = snapshot.meterStart4 + extreme
+    snapshot.buckets.sharp.energy4 = extreme
+    const stopped = reduceGun(charging, {
+      type: 'localStop',
+      now,
+      snapshot,
+    })
+    expect(stopped.accepted).toBe(false)
+    expect(messages(stopped.effects)).toEqual([])
+  })
+
+  it('encodes every produced send effect with the registered real codec', () => {
+    let current = state({ pileType: 'DC' })
+    current = reduceGun(current, { type: 'plugIn', now: at(100) }).state
+    const remote = reduceGun(current, {
+      type: 'remoteStart',
+      now: at(1_000),
+      request: remoteRequest(),
+    })
+    const entered = reduceGun(remote.state, {
+      type: 'enterCharging',
+      now: at(2_000),
+    })
+    const stopNow = at(10_000)
+    const stopped = reduceGun(entered.state, {
+      type: 'localStop',
+      now: stopNow,
+      snapshot: meteredSnapshot(entered.state, stopNow),
+    })
+    for (const message of messages([
+      ...remote.effects,
+      ...entered.effects,
+      ...stopped.effects,
+    ])) {
+      const codec = codecMap[message.type] as {
+        encode(value: unknown): Buffer
+      }
+      expect(() => codec.encode(message.body)).not.toThrow()
+    }
   })
 })
