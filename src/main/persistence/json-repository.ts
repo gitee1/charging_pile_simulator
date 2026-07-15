@@ -1,8 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, realpath as realpathCallback } from "node:fs";
+import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import path from "node:path";
+import { promisify } from "node:util";
 
+import properLockfile from "proper-lockfile";
+import type { LockOptions } from "proper-lockfile";
 import type { z } from "zod";
 
 export class PersistenceError extends Error {
@@ -14,11 +18,20 @@ export class PersistenceError extends Error {
 
 export const MAX_REPOSITORY_BYTES = 5 * 1024 * 1024;
 const TEMP_OPEN_ATTEMPTS = 8;
-const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
-const DEFAULT_LOCK_POLL_MS = 25;
-const DEFAULT_STALE_LOCK_MS = 30_000;
-const MAX_LOCK_BYTES = 64 * 1024;
+const LOCK_STALE_MS = 5_000;
+const LOCK_UPDATE_MS = 2_000;
+const ACQUISITION_GATE_TIMEOUT_MS = 30_000;
+const ACQUISITION_GATE_RETRY_MS = 25;
+const ORPHAN_TEMP_AGE_MS = 4_000;
 const READ_CHUNK_BYTES = 64 * 1024;
+const realpathNative = promisify(realpathCallback.native);
+
+type Release = () => Promise<void>;
+type CrossProcessLock = (
+  target: string,
+  options: LockOptions,
+) => Promise<Release>;
+type AcquisitionGate = (target: string) => Promise<Release>;
 
 interface FileStats {
   readonly dev?: number | bigint;
@@ -27,11 +40,6 @@ interface FileStats {
   readonly mtimeMs?: number;
   isFile?(): boolean;
   isSymbolicLink(): boolean;
-}
-
-interface LockOwner {
-  readonly lock: string;
-  readonly token: string;
 }
 
 interface RepositoryFileSystem {
@@ -75,6 +83,54 @@ function enqueueTarget(key: string, task: () => Promise<void>): Promise<void> {
   return operation;
 }
 
+function acquisitionGateName(target: string): string {
+  const normalized = normalizeTargetKey(target, "win32");
+  const digest = createHash("sha256").update(normalized, "utf8").digest("hex");
+  return `\\\\.\\pipe\\ykc-json-repository-${digest}`;
+}
+
+async function acquireWindowsAcquisitionGate(target: string): Promise<Release> {
+  const gate = acquisitionGateName(target);
+  const deadline = Date.now() + ACQUISITION_GATE_TIMEOUT_MS;
+  for (;;) {
+    const server = createServer((socket) => socket.destroy());
+    const acquired = await new Promise<boolean>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.off("listening", onListening);
+        if (isNodeError(error) && error.code === "EADDRINUSE") resolve(false);
+        else reject(error);
+      };
+      const onListening = (): void => {
+        server.off("error", onError);
+        resolve(true);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen({ path: gate, exclusive: true });
+    });
+    if (acquired)
+      return () =>
+        new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+    if (Date.now() >= deadline)
+      throw Object.assign(new Error(`等待跨进程锁获取门超时 ${gate}`), {
+        code: "GATE_TIMEOUT",
+        gate,
+      });
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, ACQUISITION_GATE_RETRY_MS),
+    );
+  }
+}
+
+function noAcquisitionGate(): Promise<Release> {
+  return Promise.resolve(async () => undefined);
+}
+
 export interface JsonRepositoryOptions<S extends z.ZodType> {
   dataRoot: string;
   fileName: string;
@@ -82,15 +138,12 @@ export interface JsonRepositoryOptions<S extends z.ZodType> {
   migrations?: Record<number, (input: Record<string, unknown>) => unknown>;
   hooks?: {
     beforeRename?: (temporary: string, target: string) => void | Promise<void>;
-    lockContended?: (lock: string) => void | Promise<void>;
   };
   platform?: NodeJS.Platform;
   parentDirectorySync?: () => Promise<void>;
   temporaryTokenFactory?: () => string;
-  lockTokenFactory?: () => string;
-  lockTimeoutMs?: number;
-  lockPollMs?: number;
-  staleLockMs?: number;
+  crossProcessLock?: CrossProcessLock;
+  acquisitionGate?: AcquisitionGate;
   fileSystem?: Partial<RepositoryFileSystem>;
 }
 
@@ -110,14 +163,11 @@ export class JsonRepository<S extends z.ZodType> {
     temporary: string,
     target: string,
   ) => void | Promise<void>;
-  readonly #lockContended?: (lock: string) => void | Promise<void>;
   readonly #platform: NodeJS.Platform;
   readonly #parentDirectorySync?: () => Promise<void>;
   readonly #temporaryTokenFactory: () => string;
-  readonly #lockTokenFactory: () => string;
-  readonly #lockTimeoutMs: number;
-  readonly #lockPollMs: number;
-  readonly #staleLockMs: number;
+  readonly #crossProcessLock: CrossProcessLock;
+  readonly #acquisitionGate: AcquisitionGate;
   readonly #fileSystem: RepositoryFileSystem;
 
   constructor(options: JsonRepositoryOptions<S>) {
@@ -159,21 +209,15 @@ export class JsonRepository<S extends z.ZodType> {
     this.#schema = options.schema;
     this.#migrations = options.migrations ?? {};
     this.#beforeRename = options.hooks?.beforeRename;
-    this.#lockContended = options.hooks?.lockContended;
     this.#platform = options.platform ?? process.platform;
     this.#parentDirectorySync = options.parentDirectorySync;
     this.#temporaryTokenFactory = options.temporaryTokenFactory ?? randomUUID;
-    this.#lockTokenFactory = options.lockTokenFactory ?? randomUUID;
-    this.#lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-    this.#lockPollMs = options.lockPollMs ?? DEFAULT_LOCK_POLL_MS;
-    this.#staleLockMs = options.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
-    for (const [name, value] of [
-      ["lockTimeoutMs", this.#lockTimeoutMs],
-      ["lockPollMs", this.#lockPollMs],
-      ["staleLockMs", this.#staleLockMs],
-    ] as const)
-      if (!Number.isFinite(value) || value < 0)
-        throw new TypeError(`${name} 必须是非负有限数`);
+    this.#crossProcessLock = options.crossProcessLock ?? properLockfile.lock;
+    this.#acquisitionGate =
+      options.acquisitionGate ??
+      (this.#platform === "win32"
+        ? acquireWindowsAcquisitionGate
+        : noAcquisitionGate);
     this.#fileSystem = { ...defaultFileSystem, ...options.fileSystem };
   }
 
@@ -211,11 +255,111 @@ export class JsonRepository<S extends z.ZodType> {
       throw this.#failure("创建数据目录", error);
     }
 
-    const owner = await this.#acquireTransactionLock();
+    let canonicalRoot: string;
     try {
+      canonicalRoot = await realpathNative(this.#dataRoot);
+    } catch (error) {
+      throw this.#failure("解析数据目录真实路径", error);
+    }
+
+    let compromised: unknown;
+    const { releaseGate, releaseLock } = await this.#acquireTransactionLock(
+      path.join(canonicalRoot, path.basename(this.#target)),
+      {
+        realpath: false,
+        stale: LOCK_STALE_MS,
+        update: LOCK_UPDATE_MS,
+        retries: {
+          retries: 100,
+          factor: 1,
+          minTimeout: 100,
+          maxTimeout: 250,
+          randomize: false,
+        },
+        onCompromised: (error) => {
+          compromised = error;
+        },
+      },
+    );
+
+    let transactionFailure: unknown;
+    try {
+      await this.#cleanupOrphanTemps();
+      if (compromised) throw this.#failure("维持跨进程锁", compromised);
       await this.#saveTransaction(serialized);
-    } finally {
-      await this.#releaseTransactionLock(owner);
+      if (compromised) throw this.#failure("维持跨进程锁", compromised);
+    } catch (error) {
+      transactionFailure = error;
+    }
+    let lockReleaseFailure: unknown;
+    try {
+      await releaseLock();
+    } catch (error) {
+      lockReleaseFailure = error;
+    }
+    let gateReleaseFailure: unknown;
+    try {
+      await releaseGate();
+    } catch (error) {
+      gateReleaseFailure = error;
+    }
+
+    const releaseFailures = [lockReleaseFailure, gateReleaseFailure].filter(
+      (failure) => failure !== undefined,
+    );
+    if (releaseFailures.length === 0) {
+      if (transactionFailure !== undefined) throw transactionFailure;
+      return;
+    }
+    const action =
+      lockReleaseFailure !== undefined && gateReleaseFailure !== undefined
+        ? "释放跨进程锁和获取门"
+        : lockReleaseFailure !== undefined
+          ? "释放跨进程锁"
+          : "释放跨进程锁获取门";
+    if (transactionFailure === undefined && releaseFailures.length === 1)
+      throw this.#failure(action, releaseFailures[0]);
+    throw this.#failure(
+      action,
+      new AggregateError(
+        [transactionFailure, ...releaseFailures].filter(
+          (failure) => failure !== undefined,
+        ),
+        "保存或释放跨进程锁资源失败",
+      ),
+    );
+  }
+
+  async #acquireTransactionLock(
+    gateTarget: string,
+    options: LockOptions,
+  ): Promise<{ releaseGate: Release; releaseLock: Release }> {
+    let releaseGate: Release;
+    try {
+      releaseGate = await this.#acquisitionGate(gateTarget);
+    } catch (error) {
+      throw this.#failure("获取跨进程锁获取门", error);
+    }
+
+    try {
+      const releaseLock = await this.#crossProcessLock(this.#target, options);
+      return { releaseGate, releaseLock };
+    } catch (lockFailure) {
+      let gateFailure: unknown;
+      try {
+        await releaseGate();
+      } catch (error) {
+        gateFailure = error;
+      }
+      if (gateFailure !== undefined)
+        throw this.#failure(
+          "获取跨进程锁",
+          new AggregateError(
+            [lockFailure, gateFailure],
+            "获取跨进程锁和释放获取门均失败",
+          ),
+        );
+      throw this.#failure("获取跨进程锁", lockFailure);
     }
   }
 
@@ -230,174 +374,43 @@ export class JsonRepository<S extends z.ZodType> {
     await this.#atomicWrite(this.#target, serialized);
   }
 
-  async #acquireTransactionLock(): Promise<LockOwner> {
-    const lock = `${this.#target}.lock`;
-    const token = this.#safeLockToken(this.#lockTokenFactory());
-    const deadline = Date.now() + this.#lockTimeoutMs;
-    let notified = false;
-    for (;;) {
-      let stats: FileStats | null = null;
+  async #cleanupOrphanTemps(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(this.#dataRoot);
+    } catch (error) {
+      throw this.#failure("扫描遗留临时文件", error);
+    }
+    const base = path
+      .basename(this.#target)
+      .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const owned = new RegExp(
+      `^(?:${base}|${base}\\.bak)\\.\\d+\\.[A-Za-z0-9-]+\\.tmp$`,
+      "u",
+    );
+    const now = Date.now();
+    for (const name of names) {
+      if (!owned.test(name)) continue;
+      const temporary = path.join(this.#dataRoot, name);
+      let stats: FileStats;
       try {
-        stats = await this.#fileSystem.lstat(lock);
+        stats = await this.#fileSystem.lstat(temporary);
       } catch (error) {
-        if (!(isNodeError(error) && error.code === "ENOENT"))
-          throw this.#failure("检查跨进程锁", error);
+        if (isNodeError(error) && error.code === "ENOENT") continue;
+        throw this.#failure("检查遗留临时文件", error);
       }
-      if (stats) {
-        if (stats.isSymbolicLink())
-          throw this.#failure(
-            "检查跨进程锁",
-            Object.assign(new Error(`拒绝跟随锁符号链接 ${lock}`), {
-              code: "SYMLINK_REJECTED",
-            }),
-          );
-        if (
-          stats.mtimeMs !== undefined &&
-          Date.now() - stats.mtimeMs > this.#staleLockMs &&
-          !(await this.#lockOwnerIsAlive(lock))
-        ) {
-          await this.#recoverStaleLock(lock);
-          continue;
-        }
-        if (!notified) {
-          try {
-            await this.#lockContended?.(lock);
-          } catch (error) {
-            throw this.#failure("报告跨进程锁竞争", error);
-          }
-          notified = true;
-        }
-        if (Date.now() >= deadline)
-          throw this.#failure(
-            "获取跨进程锁",
-            Object.assign(new Error(`等待锁超时 ${lock}`), {
-              code: "LOCK_TIMEOUT",
-              lock,
-            }),
-          );
-        await new Promise<void>((resolve) =>
-          setTimeout(resolve, this.#lockPollMs),
-        );
+      if (
+        stats.isSymbolicLink() ||
+        stats.isFile?.() !== true ||
+        stats.mtimeMs === undefined ||
+        now - stats.mtimeMs < ORPHAN_TEMP_AGE_MS
+      )
         continue;
-      }
-
-      let handle: Awaited<ReturnType<typeof open>> | undefined;
       try {
-        handle = await this.#fileSystem.open(lock, "wx");
+        await this.#fileSystem.rm(temporary, { force: true });
       } catch (error) {
-        if (isNodeError(error) && error.code === "EEXIST") continue;
-        throw this.#failure("创建跨进程锁", error);
+        throw this.#failure("清理遗留临时文件", error);
       }
-      try {
-        await handle.writeFile(
-          `${JSON.stringify({ token, pid: process.pid, createdAt: Date.now() })}\n`,
-          "utf8",
-        );
-        await handle.sync();
-        await handle.close();
-        handle = undefined;
-        return { lock, token };
-      } catch (error) {
-        await handle?.close().catch(() => undefined);
-        await this.#fileSystem.rm(lock, { force: true }).catch(() => undefined);
-        throw this.#failure("写入跨进程锁", error);
-      }
-    }
-  }
-
-  async #recoverStaleLock(lock: string): Promise<void> {
-    const stale = `${lock}.${process.pid}.${this.#safeLockToken(
-      this.#lockTokenFactory(),
-    )}.stale`;
-    try {
-      await this.#fileSystem.rename(lock, stale);
-    } catch (error) {
-      if (isNodeError(error) && ["ENOENT", "EEXIST"].includes(error.code ?? ""))
-        return;
-      throw this.#failure("接管过期跨进程锁", error);
-    }
-    try {
-      await this.#fileSystem.rm(stale, { force: true });
-    } catch (error) {
-      throw this.#failure("清理已接管的过期跨进程锁", error);
-    }
-  }
-
-  async #releaseTransactionLock(owner: LockOwner): Promise<void> {
-    const current = await this.#readBoundedFile(
-      owner.lock,
-      "读取跨进程锁",
-      MAX_LOCK_BYTES,
-    );
-    if (this.#lockToken(current) !== owner.token) return;
-
-    const released = `${owner.lock}.${process.pid}.${this.#safeLockToken(
-      this.#lockTokenFactory(),
-    )}.release`;
-    try {
-      await this.#fileSystem.rename(owner.lock, released);
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") return;
-      throw this.#failure("释放跨进程锁", error);
-    }
-    const moved = await this.#readBoundedFile(
-      released,
-      "复核跨进程锁",
-      MAX_LOCK_BYTES,
-    );
-    if (this.#lockToken(moved) === owner.token) {
-      try {
-        await this.#fileSystem.rm(released, { force: true });
-      } catch (error) {
-        throw this.#failure("删除已释放跨进程锁", error);
-      }
-      return;
-    }
-    try {
-      await this.#fileSystem.rename(released, owner.lock);
-    } catch (error) {
-      throw this.#failure("恢复非本进程跨进程锁", error);
-    }
-  }
-
-  #safeLockToken(token: string): string {
-    if (!/^[A-Za-z0-9-]+$/u.test(token))
-      throw this.#failure(
-        "生成跨进程锁 token",
-        new TypeError("锁 token 只能包含 ASCII 字母、数字和连字符"),
-      );
-    return token;
-  }
-
-  #lockToken(content: string | null): string | undefined {
-    if (content === null) return undefined;
-    try {
-      const parsed = JSON.parse(content) as { token?: unknown };
-      return typeof parsed.token === "string" ? parsed.token : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  async #lockOwnerIsAlive(lock: string): Promise<boolean> {
-    const content = await this.#readBoundedFile(
-      lock,
-      "检查跨进程锁所有者",
-      MAX_LOCK_BYTES,
-    );
-    if (content === null) return false;
-    try {
-      const parsed = JSON.parse(content) as { pid?: unknown };
-      if (!Number.isInteger(parsed.pid) || (parsed.pid as number) <= 0)
-        return false;
-      try {
-        process.kill(parsed.pid as number, 0);
-        return true;
-      } catch (error) {
-        return !(isNodeError(error) && error.code === "ESRCH");
-      }
-    } catch {
-      return false;
     }
   }
 

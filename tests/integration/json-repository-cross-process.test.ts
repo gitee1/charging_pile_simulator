@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
 import {
   access,
+  lstat,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -11,9 +14,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { z } from "zod";
-
-import { JsonRepository } from "../../src/main/persistence/json-repository";
 
 const roots: string[] = [];
 const fixture = path.resolve("tests/fixtures/json-repository-writer.ts");
@@ -61,72 +61,131 @@ async function waitForFile(file: string): Promise<void> {
   throw new Error(`timed out waiting for marker ${file}`);
 }
 
-describe("JsonRepository cross-process transaction lock", () => {
-  it("serializes current-read, backup, and target replacement across processes", async () => {
+describe("JsonRepository proper-lockfile transaction lock", () => {
+  it("waits through a fresh crash, recovers in one save call, and cleans only old owned temps", async () => {
     const root = await temporaryRoot();
-    const schema = z.object({ schemaVersion: z.literal(1), value: z.string() });
-    await new JsonRepository({
-      dataRoot: root,
-      fileName: "config.json",
-      schema,
-    }).save({ schemaVersion: 1, value: "seed" });
-    const firstMarker = path.join(root, "first-before-rename");
-    const firstRelease = path.join(root, "release-first");
-    const secondWaiting = path.join(root, "second-lock-wait");
-    const first = startWriter([
-      root,
-      "first",
-      firstMarker,
-      firstRelease,
-      "-",
-      "normal",
-    ]);
-    let second: ReturnType<typeof startWriter> | undefined;
-    try {
-      await waitForFile(firstMarker);
-      second = startWriter([root, "second", "-", "-", secondWaiting, "normal"]);
-      const outcome = await Promise.race([
-        waitForFile(secondWaiting).then(() => "waiting" as const),
-        second.completion.then(() => "exited" as const),
-      ]);
-      expect(outcome).toBe("waiting");
-      await writeFile(firstRelease, "release");
-      expect(await first.completion).toBe(0);
-      expect(await second.completion).toBe(0);
-      expect(
-        JSON.parse(await readFile(path.join(root, "config.json"), "utf8")),
-      ).toEqual({ schemaVersion: 1, value: "second" });
-      expect(
-        JSON.parse(await readFile(path.join(root, "config.json.bak"), "utf8")),
-      ).toEqual({ schemaVersion: 1, value: "first" });
-    } finally {
-      await writeFile(firstRelease, "release").catch(() => undefined);
-      first.child.kill();
-      second?.child.kill();
-    }
-  });
-
-  it("recovers a stale lock left by a crashed writer", async () => {
-    const root = await temporaryRoot();
+    const target = path.join(root, "config.json");
     const crashMarker = path.join(root, "crash-before-rename");
+    const legacy = `${target}.tmp`;
+    const young = `${target}.999.young.tmp`;
+    const unknown = `${target}.unknown`;
+    const linked = `${target}.888.linked.tmp`;
+    const linkedTarget = path.join(root, "linked-target");
+    await Promise.all([
+      writeFile(legacy, "legacy-evidence"),
+      writeFile(young, "young-unrelated"),
+      writeFile(unknown, "unknown-unrelated"),
+      mkdir(linkedTarget),
+    ]);
+    await symlink(linkedTarget, linked, "junction");
+    const old = new Date(Date.now() - 60_000);
+    const future = new Date(Date.now() + 60_000);
+    await Promise.all([
+      utimes(legacy, old, old),
+      utimes(young, future, future),
+    ]);
+
     const crashed = startWriter([
       root,
       "crashed",
       crashMarker,
       "-",
-      "-",
       "crash",
+      "-",
+      "-",
     ]);
     await waitForFile(crashMarker);
-    expect(await crashed.completion).toBe(17);
-    const lock = path.join(root, "config.json.lock");
-    const old = new Date(Date.now() - 60_000);
-    await utimes(lock, old, old);
-    const recovered = startWriter([root, "recovered", "-", "-", "-", "normal"]);
+    const orphan = await readFile(crashMarker, "utf8");
+    expect(await crashed.completion).not.toBe(0);
+    expect(await readFile(orphan, "utf8")).toContain('"crashed"');
+
+    const startedAt = Date.now();
+    const recovered = startWriter([
+      root,
+      "recovered",
+      "-",
+      "-",
+      "normal",
+      "-",
+      "-",
+    ]);
     expect(await recovered.completion).toBe(0);
-    expect(
-      JSON.parse(await readFile(path.join(root, "config.json"), "utf8")),
-    ).toEqual({ schemaVersion: 1, value: "recovered" });
-    await expect(access(lock)).rejects.toMatchObject({ code: "ENOENT" });
-  });
+    const elapsed = Date.now() - startedAt;
+    expect(elapsed).toBeGreaterThanOrEqual(4_500);
+    expect(elapsed).toBeLessThan(15_000);
+    expect(JSON.parse(await readFile(target, "utf8"))).toEqual({
+      schemaVersion: 1,
+      value: "recovered",
+    });
+    await expect(access(orphan)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(legacy, "utf8")).toBe("legacy-evidence");
+    expect(await readFile(young, "utf8")).toBe("young-unrelated");
+    expect(await readFile(unknown, "utf8")).toBe("unknown-unrelated");
+    expect((await lstat(linked)).isSymbolicLink()).toBe(true);
+    await expect(access(`${target}.lock`)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  }, 20_000);
+
+  it("serializes two simultaneous stale-lock recoverers without losing a value", async () => {
+    for (let round = 0; round < 3; round += 1) {
+      const root = path.join(await temporaryRoot(), `round-${round}`);
+      await mkdir(root);
+      const target = path.join(root, "config.json");
+      const lock = `${target}.lock`;
+      await mkdir(lock);
+      const old = new Date(Date.now() - 60_000);
+      await utimes(lock, old, old);
+      const release = path.join(root, "start-release");
+      const firstReady = path.join(root, "first-ready");
+      const secondReady = path.join(root, "second-ready");
+      const firstObservation = path.join(root, "first-observation");
+      const secondObservation = path.join(root, "second-observation");
+      const firstValue = `first-${round}`;
+      const secondValue = `second-${round}`;
+      const first = startWriter([
+        root,
+        firstValue,
+        firstObservation,
+        "-",
+        "normal",
+        firstReady,
+        release,
+      ]);
+      const second = startWriter([
+        root,
+        secondValue,
+        secondObservation,
+        "-",
+        "normal",
+        secondReady,
+        release,
+      ]);
+      await Promise.all([waitForFile(firstReady), waitForFile(secondReady)]);
+      await writeFile(release, "start");
+      const [firstExit, secondExit] = await Promise.all([
+        first.completion,
+        second.completion,
+      ]);
+      expect(firstExit, first.stderr()).toBe(0);
+      expect(secondExit, second.stderr()).toBe(0);
+      const observations = await Promise.all(
+        [firstObservation, secondObservation].map(async (file) =>
+          JSON.parse(await readFile(file, "utf8")),
+        ),
+      );
+      expect(observations).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ targetValue: null }),
+          expect.objectContaining({ targetValue: expect.any(String) }),
+        ]),
+      );
+      const current = JSON.parse(await readFile(target, "utf8")).value;
+      const backup = JSON.parse(await readFile(`${target}.bak`, "utf8")).value;
+      expect(new Set([current, backup])).toEqual(
+        new Set([firstValue, secondValue]),
+      );
+      await expect(access(lock)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  }, 20_000);
 });

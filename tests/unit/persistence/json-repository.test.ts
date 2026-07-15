@@ -5,7 +5,6 @@ import {
   open,
   readFile,
   rm,
-  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -547,91 +546,6 @@ describe("JsonRepository", () => {
     expect(requestedBytes).toBeLessThanOrEqual(MAX_REPOSITORY_BYTES + 1);
   });
 
-  it("times out on an active cross-process lock without deleting it", async () => {
-    const root = await temporaryRoot();
-    const lock = path.join(root, "config.json.lock");
-    const owner = JSON.stringify({
-      token: "active-owner",
-      pid: process.pid,
-      createdAt: Date.now(),
-    });
-    await writeFile(lock, owner);
-    const repository = new JsonRepository({
-      dataRoot: root,
-      fileName: "config.json",
-      schema: v1Schema,
-      lockTimeoutMs: 25,
-      lockPollMs: 5,
-    });
-    await expect(
-      repository.save({ schemaVersion: 1, value: "blocked" }),
-    ).rejects.toMatchObject({
-      name: "PersistenceError",
-      message: expect.stringContaining("config.json"),
-      cause: expect.objectContaining({ code: "LOCK_TIMEOUT" }),
-    });
-    expect(await readFile(lock, "utf8")).toBe(owner);
-  });
-
-  it("does not recover an old lock while its owner process is alive", async () => {
-    const root = await temporaryRoot();
-    const lock = path.join(root, "config.json.lock");
-    const owner = JSON.stringify({
-      token: "live-owner",
-      pid: process.pid,
-      createdAt: Date.now() - 60_000,
-    });
-    await writeFile(lock, owner);
-    const old = new Date(Date.now() - 60_000);
-    await utimes(lock, old, old);
-    const repository = new JsonRepository({
-      dataRoot: root,
-      fileName: "config.json",
-      schema: v1Schema,
-      lockTimeoutMs: 25,
-      lockPollMs: 5,
-      staleLockMs: 10,
-    });
-    await expect(
-      repository.save({ schemaVersion: 1, value: "blocked" }),
-    ).rejects.toMatchObject({
-      cause: expect.objectContaining({ code: "LOCK_TIMEOUT" }),
-    });
-    expect(await readFile(lock, "utf8")).toBe(owner);
-  });
-
-  it("rejects a lock symlink without following or deleting it", async () => {
-    const root = await temporaryRoot();
-    const lock = path.join(root, "config.json.lock");
-    let followed = false;
-    const repository = new JsonRepository({
-      dataRoot: root,
-      fileName: "config.json",
-      schema: v1Schema,
-      fileSystem: {
-        lstat: async (file) =>
-          file === lock
-            ? {
-                dev: 1,
-                ino: 1,
-                size: 10,
-                mtimeMs: Date.now(),
-                isFile: () => false,
-                isSymbolicLink: () => true,
-              }
-            : lstat(file),
-        open: async (file, flags) => {
-          if (file === lock) followed = true;
-          return open(file, flags);
-        },
-      },
-    });
-    await expect(
-      repository.save({ schemaVersion: 1, value: "blocked" }),
-    ).rejects.toBeInstanceOf(PersistenceError);
-    expect(followed).toBe(false);
-  });
-
   it("continues the process-wide queue after a failed save", async () => {
     const root = await temporaryRoot();
     const failing = new JsonRepository({
@@ -657,6 +571,191 @@ describe("JsonRepository", () => {
       schemaVersion: 1,
       value: "recovered",
     });
+  });
+
+  it("reports a lock release failure after a successful transaction", async () => {
+    const root = await temporaryRoot();
+    const releaseFailure = new Error("release failed");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      crossProcessLock: async () => async () => {
+        throw releaseFailure;
+      },
+    });
+
+    await expect(
+      repository.save({ schemaVersion: 1, value: "saved" }),
+    ).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/释放跨进程锁/u),
+      cause: releaseFailure,
+    });
+    expect(await repository.load()).toEqual({
+      schemaVersion: 1,
+      value: "saved",
+    });
+  });
+
+  it("preserves transaction and lock release failures together", async () => {
+    const root = await temporaryRoot();
+    const transactionFailure = new Error("transaction failed");
+    const releaseFailure = new Error("release failed");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: () => {
+          throw transactionFailure;
+        },
+      },
+      crossProcessLock: async () => async () => {
+        throw releaseFailure;
+      },
+    });
+
+    const failure = await repository
+      .save({ schemaVersion: 1, value: "not-saved" })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PersistenceError);
+    expect(failure).toMatchObject({
+      message: expect.stringMatching(/释放跨进程锁/u),
+      cause: expect.any(AggregateError),
+    });
+    const causes = (failure as PersistenceError).cause as AggregateError;
+    expect(causes.errors).toEqual([
+      expect.objectContaining({ cause: transactionFailure }),
+      releaseFailure,
+    ]);
+  });
+
+  it("preserves transaction, lock, and gate release failures together", async () => {
+    const root = await temporaryRoot();
+    const transactionFailure = new Error("transaction failed");
+    const lockReleaseFailure = new Error("lock release failed");
+    const gateReleaseFailure = new Error("gate release failed");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: () => {
+          throw transactionFailure;
+        },
+      },
+      crossProcessLock: async () => async () => {
+        throw lockReleaseFailure;
+      },
+      acquisitionGate: async () => async () => {
+        throw gateReleaseFailure;
+      },
+    });
+
+    const failure = await repository
+      .save({ schemaVersion: 1, value: "not-saved" })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/释放跨进程锁和获取门/u),
+      cause: expect.any(AggregateError),
+    });
+    expect(
+      ((failure as PersistenceError).cause as AggregateError).errors,
+    ).toEqual([
+      expect.objectContaining({ cause: transactionFailure }),
+      lockReleaseFailure,
+      gateReleaseFailure,
+    ]);
+  });
+
+  it("releases the acquisition gate when transaction lock acquisition fails", async () => {
+    const root = await temporaryRoot();
+    const lockFailure = new Error("lock failed");
+    let gateReleases = 0;
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      acquisitionGate: async () => async () => {
+        gateReleases += 1;
+      },
+      crossProcessLock: async () => {
+        throw lockFailure;
+      },
+    });
+
+    await expect(
+      repository.save({ schemaVersion: 1, value: "not-saved" }),
+    ).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/获取跨进程锁/u),
+      cause: lockFailure,
+    });
+    expect(gateReleases).toBe(1);
+  });
+
+  it("releases an acquired transaction lock when acquisition gate release fails", async () => {
+    const root = await temporaryRoot();
+    const gateFailure = new Error("gate release failed");
+    let lockReleases = 0;
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      acquisitionGate: async () => async () => {
+        throw gateFailure;
+      },
+      crossProcessLock: async () => async () => {
+        lockReleases += 1;
+      },
+    });
+
+    await expect(
+      repository.save({ schemaVersion: 1, value: "not-saved" }),
+    ).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/释放跨进程锁获取门/u),
+      cause: gateFailure,
+    });
+    expect(lockReleases).toBe(1);
+  });
+
+  it("holds the acquisition gate until the transaction lock is released", async () => {
+    const root = await temporaryRoot();
+    const events: string[] = [];
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      acquisitionGate: async () => {
+        events.push("gate acquired");
+        return async () => {
+          events.push("gate released");
+        };
+      },
+      crossProcessLock: async () => {
+        events.push("lock acquired");
+        return async () => {
+          events.push("lock released");
+        };
+      },
+      hooks: {
+        beforeRename: (_temporary, target) => {
+          if (target.endsWith("config.json")) events.push("transaction");
+        },
+      },
+    });
+
+    await repository.save({ schemaVersion: 1, value: "saved" });
+    expect(events).toEqual([
+      "gate acquired",
+      "lock acquired",
+      "transaction",
+      "lock released",
+      "gate released",
+    ]);
   });
 
   it("wraps serialization failures with a Chinese action, path, and cause", async () => {
