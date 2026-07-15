@@ -1,5 +1,5 @@
 import { invalidBillingField } from "./fraction";
-import { validateBillingModel, type BillingModel } from "./engine";
+import { copyBillingModel, type BillingModel } from "./model";
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
@@ -11,18 +11,19 @@ function timestamp(value: number | Date, field: string): number {
   return milliseconds;
 }
 
-function dateWithOffset(systemTimeMs: number, offsetMs: number): Date {
+export function protocolDate(
+  systemTimeMs: number,
+  offsetMs: number,
+  field = "effectiveTime",
+): Date {
   const effective = systemTimeMs + offsetMs;
-  timestamp(effective, "effectiveTimeMs");
-  return new Date(effective);
-}
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
-    for (const nested of Object.values(value)) deepFreeze(nested);
-    Object.freeze(value);
+  timestamp(effective, field);
+  const date = new Date(effective);
+  const year = date.getFullYear();
+  if (year < 2000 || year > 2099) {
+    invalidBillingField(field, effective);
   }
-  return value;
+  return date;
 }
 
 export interface FrozenStartAttempt<T> {
@@ -47,18 +48,18 @@ export class ProtocolClock {
   }
 
   now(): Date {
-    return dateWithOffset(this.systemTimeMs(), this.effectiveOffsetMs());
+    return protocolDate(this.systemTimeMs(), this.effectiveOffsetMs());
   }
 
   updatePlatformOffset(offsetMs: number): void {
     timestamp(offsetMs, "platformOffsetMs");
-    dateWithOffset(this.systemTimeMs(), offsetMs);
+    protocolDate(this.systemTimeMs(), offsetMs);
     this.platformOffsetMs = offsetMs;
   }
 
   enableTestOffset(offsetMs: number): void {
     timestamp(offsetMs, "testOffsetMs");
-    dateWithOffset(this.systemTimeMs(), offsetMs);
+    protocolDate(this.systemTimeMs(), offsetMs);
     this.testOffsetMs = offsetMs;
   }
 
@@ -67,16 +68,16 @@ export class ProtocolClock {
   }
 
   createStartAttempt(model: BillingModel): FrozenStartAttempt<BillingModel> {
-    validateBillingModel(model);
     const offsetMs = this.effectiveOffsetMs();
-    const ownedModel = deepFreeze(structuredClone(model));
+    protocolDate(this.systemTimeMs(), offsetMs);
+    const ownedModel = copyBillingModel(model);
     const source = this.source;
     return Object.freeze({
       offsetMs,
       model: ownedModel,
-      now: () => dateWithOffset(timestamp(source(), "systemTimeMs"), offsetMs),
+      now: () => protocolDate(timestamp(source(), "systemTimeMs"), offsetMs),
       toOrderTime: (systemTimeMs: number) =>
-        dateWithOffset(timestamp(systemTimeMs, "systemTimeMs"), offsetMs),
+        protocolDate(timestamp(systemTimeMs, "systemTimeMs"), offsetMs),
     });
   }
 }

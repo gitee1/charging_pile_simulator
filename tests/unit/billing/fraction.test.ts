@@ -36,6 +36,16 @@ describe("Fraction", () => {
     expect(new Fraction(0n, -999n)).toEqual(new Fraction(0n, 1n));
   });
 
+  it("freezes the reduced fraction so runtime writes cannot corrupt it", () => {
+    const fraction = new Fraction(6n, 8n);
+
+    expect(Object.isFrozen(fraction)).toBe(true);
+    expect(Reflect.set(fraction, "numerator", 999n)).toBe(false);
+    expect(fraction).toEqual(
+      expect.objectContaining({ numerator: 3n, denominator: 4n }),
+    );
+  });
+
   it.each([
     [-1n, 2n, "numerator"],
     [1n, -2n, "numerator"],

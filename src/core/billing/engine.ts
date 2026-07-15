@@ -1,34 +1,13 @@
-import type {
-  LossPercent,
-  ModelCode,
-  PeriodValue,
-  RawRate,
-} from "../protocol/messages";
-import {
-  createLossPercent,
-  createModelCode,
-  createRawRate,
-} from "../protocol/messages";
-import type { FrozenStartAttempt } from "./clock";
+import type { PeriodValue, RawRate } from "../protocol/messages";
+import { protocolDate, type FrozenStartAttempt } from "./clock";
 import {
   Fraction,
   invalidBillingField,
   parseDecimalToScaledInteger,
 } from "./fraction";
+import { copyBillingModel, type BillingModel } from "./model";
 
-export interface BillingModel {
-  modelCode: ModelCode;
-  sharpElectricityRate: RawRate;
-  sharpServiceRate: RawRate;
-  peakElectricityRate: RawRate;
-  peakServiceRate: RawRate;
-  flatElectricityRate: RawRate;
-  flatServiceRate: RawRate;
-  valleyElectricityRate: RawRate;
-  valleyServiceRate: RawRate;
-  lossPercent: LossPercent;
-  periods: readonly PeriodValue[];
-}
+export type { BillingModel } from "./model";
 
 export type OutputMode =
   | { kind: "power"; kilowatts: string; outputVoltage: string }
@@ -78,28 +57,6 @@ const RATE_FIELDS = {
   readonly [keyof BillingModel, keyof BillingModel]
 >;
 
-export function validateBillingModel(model: BillingModel): void {
-  if (model === null || typeof model !== "object" || Array.isArray(model)) {
-    invalidBillingField("model", model);
-  }
-  createModelCode(model.modelCode);
-  for (const category of CATEGORIES) {
-    for (const field of RATE_FIELDS[category]) {
-      createRawRate(model[field] as RawRate, field);
-    }
-  }
-  createLossPercent(model.lossPercent);
-  if (
-    !Array.isArray(model.periods) ||
-    model.periods.length !== 48 ||
-    !model.periods.every(
-      (value) => Number.isInteger(value) && value >= 0 && value <= 3,
-    )
-  ) {
-    invalidBillingField("periods", model.periods);
-  }
-}
-
 function validateNonnegativeBigint(value: bigint, field: string): void {
   if (typeof value !== "bigint" || value < 0n)
     invalidBillingField(field, value);
@@ -125,13 +82,21 @@ function categoryAt(
 }
 
 function nextHalfHourBoundary(orderTimeMs: number): number {
-  const boundary = new Date(orderTimeMs);
-  if (boundary.getMinutes() < 30) {
-    boundary.setMinutes(30, 0, 0);
-  } else {
-    boundary.setHours(boundary.getHours() + 1, 0, 0, 0);
+  const minuteMs = 60_000;
+  let candidate = orderTimeMs - (orderTimeMs % minuteMs) + minuteMs;
+  const guard = 3 * 24 * 60;
+  for (let checked = 0; checked < guard; checked += 1) {
+    const local = new Date(candidate);
+    if (
+      (local.getMinutes() === 0 || local.getMinutes() === 30) &&
+      local.getSeconds() === 0 &&
+      local.getMilliseconds() === 0
+    ) {
+      return candidate;
+    }
+    candidate += minuteMs;
   }
-  return boundary.getTime();
+  invalidBillingField("orderTimeBoundary", orderTimeMs);
 }
 
 export function parsePowerKilowatts(text: string): bigint {
@@ -200,7 +165,8 @@ export function calculateOutput(input: {
 }
 
 export class BillingEngine {
-  private readonly attempt: FrozenStartAttempt<BillingModel>;
+  private readonly orderOffsetMs: number;
+  private readonly model: Readonly<BillingModel>;
   private readonly startSystemTimeMs: number;
   private readonly meterStart4: bigint;
   private readonly batteryCapacityWh: bigint;
@@ -216,7 +182,23 @@ export class BillingEngine {
     initialSocPercent: number;
   }) {
     validateSystemTime(input.startSystemTimeMs, "startSystemTimeMs");
-    input.attempt.toOrderTime(input.startSystemTimeMs);
+    const expectedStartTime = protocolDate(
+      input.startSystemTimeMs,
+      input.attempt.offsetMs,
+      "orderTime",
+    );
+    const claimedStartTime = input.attempt.toOrderTime(input.startSystemTimeMs);
+    if (
+      !(claimedStartTime instanceof Date) ||
+      claimedStartTime.getTime() !== expectedStartTime.getTime()
+    ) {
+      invalidBillingField(
+        "orderTime",
+        claimedStartTime instanceof Date
+          ? claimedStartTime.getTime()
+          : claimedStartTime,
+      );
+    }
     validateNonnegativeBigint(input.meterStart4, "meterStart4");
     if (
       typeof input.batteryCapacityWh !== "bigint" ||
@@ -231,14 +213,19 @@ export class BillingEngine {
     ) {
       invalidBillingField("initialSocPercent", input.initialSocPercent);
     }
-    validateBillingModel(input.attempt.model);
+    const ownedModel = copyBillingModel(input.attempt.model);
 
-    this.attempt = input.attempt;
+    this.orderOffsetMs = input.attempt.offsetMs;
+    this.model = ownedModel;
     this.startSystemTimeMs = input.startSystemTimeMs;
     this.previousSystemTimeMs = input.startSystemTimeMs;
     this.meterStart4 = input.meterStart4;
     this.batteryCapacityWh = input.batteryCapacityWh;
     this.initialSocPercent = input.initialSocPercent;
+  }
+
+  private orderTime(systemTimeMs: number): Date {
+    return protocolDate(systemTimeMs, this.orderOffsetMs, "orderTime");
   }
 
   advance(input: {
@@ -263,12 +250,10 @@ export class BillingEngine {
       invalidBillingField("paused", input.paused);
     }
 
-    const previousOrderTimeMs = this.attempt
-      .toOrderTime(this.previousSystemTimeMs)
-      .getTime();
-    const currentOrderTimeMs = this.attempt
-      .toOrderTime(input.systemTimeMs)
-      .getTime();
+    const previousOrderTimeMs = this.orderTime(
+      this.previousSystemTimeMs,
+    ).getTime();
+    const currentOrderTimeMs = this.orderTime(input.systemTimeMs).getTime();
     if (currentOrderTimeMs < previousOrderTimeMs) {
       invalidBillingField("orderTimeMs", currentOrderTimeMs);
     }
@@ -280,7 +265,7 @@ export class BillingEngine {
         const boundary = nextHalfHourBoundary(cursor);
         const sliceEnd = Math.min(currentOrderTimeMs, boundary);
         const elapsedMs = BigInt(sliceEnd - cursor);
-        const category = categoryAt(cursor, this.attempt.model.periods);
+        const category = categoryAt(cursor, this.model.periods);
         increments[category] +=
           input.powerWatts * elapsedMs * BigInt(input.speed);
         cursor = sliceEnd;
@@ -299,9 +284,9 @@ export class BillingEngine {
       const wattMilliseconds = this.wattMilliseconds[category];
       const [electricityField, serviceField] = RATE_FIELDS[category];
       const price5 =
-        (this.attempt.model[electricityField] as RawRate) +
-        (this.attempt.model[serviceField] as RawRate);
-      const lossMultiplier = BigInt(100 + this.attempt.model.lossPercent);
+        (this.model[electricityField] as RawRate) +
+        (this.model[serviceField] as RawRate);
+      const lossMultiplier = BigInt(100 + this.model.lossPercent);
       buckets[category] = {
         price5,
         energy4: new Fraction(wattMilliseconds, ENERGY_DENOMINATOR).roundHalfUp(
@@ -344,8 +329,8 @@ export class BillingEngine {
     );
 
     return {
-      startTime: this.attempt.toOrderTime(this.startSystemTimeMs),
-      endTime: this.attempt.toOrderTime(this.previousSystemTimeMs),
+      startTime: this.orderTime(this.startSystemTimeMs),
+      endTime: this.orderTime(this.previousSystemTimeMs),
       meterStart4: this.meterStart4,
       meterEnd4: this.meterStart4 + totalEnergy4,
       totalEnergy4,

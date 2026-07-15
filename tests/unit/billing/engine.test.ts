@@ -388,6 +388,66 @@ describe("billing fixed vectors", () => {
 });
 
 describe("interval, clock, and state invariants", () => {
+  it("owns only the frozen attempt fields needed for later billing", () => {
+    const periods = Array<PeriodValue>(48).fill(2);
+    periods[18] = 0;
+    periods[19] = 1;
+    const mutableModel = billingModel({
+      periods,
+      rates: [150_000n, 0n, 120_000n, 0n, 0n, 0n, 10_000n, 0n],
+    });
+    const start = localTime(9, 29, 59, 500);
+    const attempt = {
+      offsetMs: 0,
+      model: mutableModel,
+      now: () => new Date(start),
+      toOrderTime: (systemTimeMs: number) => new Date(systemTimeMs),
+      extra: {} as { self?: unknown },
+    };
+    attempt.extra.self = attempt.extra;
+    const engine = createEngineFromAttempt(attempt, start);
+
+    attempt.offsetMs = 60 * 60 * 1_000;
+    attempt.toOrderTime = (systemTimeMs) =>
+      new Date(systemTimeMs + attempt.offsetMs);
+    periods[18] = 3;
+    periods[19] = 3;
+    mutableModel.sharpElectricityRate = createRawRate(1n);
+    mutableModel.peakElectricityRate = createRawRate(1n);
+
+    engine.advance({
+      systemTimeMs: start + 1_000,
+      powerWatts: 60_000n,
+      speed: 1,
+    });
+    const snapshot = engine.snapshot();
+
+    expect(snapshot.startTime.getTime()).toBe(start);
+    expect(snapshot.endTime.getTime()).toBe(start + 1_000);
+    expect(snapshot.buckets.sharp.energy4).toBe(83n);
+    expect(snapshot.buckets.peak.energy4).toBe(83n);
+    expect(snapshot.buckets.valley.energy4).toBe(0n);
+    expect(snapshot.buckets.sharp.amount4).toBe(125n);
+    expect(snapshot.buckets.peak.amount4).toBe(100n);
+  });
+
+  it.each([1999, 2100])(
+    "rejects a forged attempt that produces non-CP56 order year %i",
+    (year) => {
+      const start = new Date(2026, 0, 1).getTime();
+      const forgedAttempt = {
+        offsetMs: 0,
+        model: billingModel(),
+        now: () => new Date(year, 0, 1),
+        toOrderTime: () => new Date(year, 0, 1),
+      };
+
+      expect(() => createEngineFromAttempt(forgedAttempt, start)).toThrowError(
+        expect.objectContaining({ field: "orderTime" }),
+      );
+    },
+  );
+
   it("keeps active billing on its frozen offset and applies a platform change to the next attempt", () => {
     const periods = Array(48).fill(3) as PeriodValue[];
     periods[18] = 0;

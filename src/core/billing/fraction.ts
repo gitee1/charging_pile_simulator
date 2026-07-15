@@ -68,6 +68,7 @@ export class Fraction {
     );
     this.numerator = normalizedNumerator / divisor;
     this.denominator = normalizedDenominator / divisor;
+    Object.freeze(this);
   }
 
   add(other: Fraction): Fraction {
