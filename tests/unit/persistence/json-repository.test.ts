@@ -87,6 +87,32 @@ describe("JsonRepository", () => {
     ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("skips unsupported parent directory fsync on Windows but performs it elsewhere", async () => {
+    const root = await temporaryRoot();
+    let windowsCalls = 0;
+    let posixCalls = 0;
+    await new JsonRepository({
+      dataRoot: root,
+      fileName: "windows.json",
+      schema: v1Schema,
+      platform: "win32",
+      parentDirectorySync: async () => {
+        windowsCalls += 1;
+      },
+    }).save({ schemaVersion: 1, value: "windows" });
+    await new JsonRepository({
+      dataRoot: root,
+      fileName: "posix.json",
+      schema: v1Schema,
+      platform: "linux",
+      parentDirectorySync: async () => {
+        posixCalls += 1;
+      },
+    }).save({ schemaVersion: 1, value: "posix" });
+    expect(windowsCalls).toBe(0);
+    expect(posixCalls).toBe(1);
+  });
+
   it("does not replace the last valid target when writing is interrupted before rename", async () => {
     const root = await temporaryRoot();
     const first = new JsonRepository({
@@ -239,5 +265,24 @@ describe("JsonRepository", () => {
     ).rejects.toBeInstanceOf(PersistenceError);
     await mkdir(path.join(root, "sub"), { recursive: true });
     expect(await repository.load()).toBeNull();
+  });
+
+  it.each([
+    "",
+    ".",
+    "..",
+    "CON",
+    "con.json",
+    "NUL.txt",
+    "COM1.json",
+    "LPT9 ",
+    "name/child.json",
+    "name\\child.json",
+    "C:\\escape.json",
+  ])("rejects unsafe repository filename %j", async (fileName) => {
+    const root = await temporaryRoot();
+    expect(
+      () => new JsonRepository({ dataRoot: root, fileName, schema: v1Schema }),
+    ).toThrow();
   });
 });

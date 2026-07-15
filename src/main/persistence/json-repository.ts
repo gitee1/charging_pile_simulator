@@ -18,6 +18,8 @@ export interface JsonRepositoryOptions<S extends z.ZodType> {
   hooks?: {
     beforeRename?: (temporary: string, target: string) => void | Promise<void>;
   };
+  platform?: NodeJS.Platform;
+  parentDirectorySync?: () => Promise<void>;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -36,13 +38,25 @@ export class JsonRepository<S extends z.ZodType> {
     temporary: string,
     target: string,
   ) => void | Promise<void>;
+  readonly #platform: NodeJS.Platform;
+  readonly #parentDirectorySync?: () => Promise<void>;
   #saveQueue: Promise<void> = Promise.resolve();
 
   constructor(options: JsonRepositoryOptions<S>) {
     if (!path.isAbsolute(options.dataRoot))
       throw new TypeError("dataRoot 必须是绝对路径");
+    const trimmedName = options.fileName.replace(/[. ]+$/u, "");
+    const reservedStem = trimmedName.split(".")[0]?.toUpperCase();
+    const reserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(
+      reservedStem,
+    );
     if (
       !options.fileName ||
+      options.fileName === "." ||
+      options.fileName === ".." ||
+      reserved ||
+      path.isAbsolute(options.fileName) ||
+      path.win32.isAbsolute(options.fileName) ||
       path.basename(options.fileName) !== options.fileName ||
       options.fileName.includes("/") ||
       options.fileName.includes("\\")
@@ -50,10 +64,21 @@ export class JsonRepository<S extends z.ZodType> {
       throw new TypeError("fileName 只能是数据目录内的文件名");
     }
     this.#dataRoot = path.normalize(path.resolve(options.dataRoot));
-    this.#target = path.join(this.#dataRoot, options.fileName);
+    this.#target = path.resolve(this.#dataRoot, options.fileName);
+    const relative = path.relative(this.#dataRoot, this.#target);
+    if (
+      !relative ||
+      path.isAbsolute(relative) ||
+      relative.startsWith(`..${path.sep}`) ||
+      relative === ".." ||
+      path.dirname(this.#target) !== this.#dataRoot
+    )
+      throw new TypeError("fileName 必须是数据目录内的直接子文件");
     this.#schema = options.schema;
     this.#migrations = options.migrations ?? {};
     this.#beforeRename = options.hooks?.beforeRename;
+    this.#platform = options.platform ?? process.platform;
+    this.#parentDirectorySync = options.parentDirectorySync;
   }
 
   async load(): Promise<z.output<S> | null> {
@@ -147,6 +172,11 @@ export class JsonRepository<S extends z.ZodType> {
   }
 
   async #syncParentDirectory(): Promise<void> {
+    if (this.#platform === "win32") return;
+    if (this.#parentDirectorySync) {
+      await this.#parentDirectorySync();
+      return;
+    }
     let directory: Awaited<ReturnType<typeof open>> | undefined;
     try {
       directory = await open(this.#dataRoot, "r");
@@ -154,9 +184,7 @@ export class JsonRepository<S extends z.ZodType> {
     } catch (error) {
       const unsupported =
         isNodeError(error) &&
-        ["EINVAL", "EPERM", "EISDIR", "ENOTSUP", "EBADF"].includes(
-          error.code ?? "",
-        );
+        ["EINVAL", "EISDIR", "ENOTSUP", "EBADF"].includes(error.code ?? "");
       if (!unsupported) throw error;
     } finally {
       await directory?.close().catch(() => undefined);

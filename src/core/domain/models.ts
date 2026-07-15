@@ -2,6 +2,18 @@ import { isIP } from "node:net";
 
 import { z } from "zod";
 
+export class CsvFormatError extends Error {
+  readonly row: number;
+  readonly column: number;
+
+  constructor(message: string, row = 1, column = 1) {
+    super(message);
+    this.name = "CsvFormatError";
+    this.row = row;
+    this.column = column;
+  }
+}
+
 export const PILE_DEFAULTS = {
   pileType: "DC",
   gunCount: 2,
@@ -35,7 +47,7 @@ interface PileFieldDescriptor {
   options?: readonly string[];
 }
 
-export const PILE_FIELD_DESCRIPTORS = [
+const PILE_DESCRIPTOR_METADATA = [
   { key: "pileCode", label: "桩号", control: "text" },
   {
     key: "pileType",
@@ -194,8 +206,12 @@ const printableAscii = z
 
 function validHost(host: string): boolean {
   if (isIP(host) !== 0) return true;
-  if (host.length === 0 || host.length > 253) return false;
-  return host
+  const rooted = host.endsWith(".");
+  const candidate = rooted ? host.slice(0, -1) : host;
+  if (!candidate || candidate.endsWith(".") || candidate.length > 253)
+    return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(candidate)) return isIP(candidate) === 4;
+  return candidate
     .split(".")
     .every(
       (label) =>
@@ -206,65 +222,135 @@ function validHost(host: string): boolean {
 }
 
 const reconnectSchema = z.array(integerRange(1, 300)).min(1).max(10);
+function pileFieldSchema(key: string): z.ZodType {
+  switch (key) {
+    case "pileCode":
+      return z.string().regex(/^\d{14}$/);
+    case "pileType":
+      return z.enum(["AC", "DC"]).default(PILE_DEFAULTS.pileType);
+    case "gunCount":
+      return integerRange(1, 8).default(PILE_DEFAULTS.gunCount);
+    case "protocolVersion":
+      return integerRange(10, 99).default(PILE_DEFAULTS.protocolVersion);
+    case "programVersion":
+      return printableAscii.default(PILE_DEFAULTS.programVersion);
+    case "networkType":
+      return z
+        .enum(["SIM", "LAN", "WAN", "OTHER"])
+        .default(PILE_DEFAULTS.networkType);
+    case "simNumber":
+      return z
+        .string()
+        .regex(/^\d{0,20}$/)
+        .default(PILE_DEFAULTS.simNumber);
+    case "carrier":
+      return z
+        .enum(["MOBILE", "TELECOM", "UNICOM", "OTHER"])
+        .default(PILE_DEFAULTS.carrier);
+    case "host":
+      return z
+        .string()
+        .refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名")
+        .default(PILE_DEFAULTS.host);
+    case "port":
+      return integerRange(1, 65535).default(PILE_DEFAULTS.port);
+    case "loginTimeout":
+      return integerRange(1, 60).default(PILE_DEFAULTS.loginTimeout);
+    case "authTimeout":
+      return integerRange(1, 120).default(PILE_DEFAULTS.authTimeout);
+    case "heartbeatInterval":
+      return integerRange(1, 300).default(PILE_DEFAULTS.heartbeatInterval);
+    case "idleRealtimeInterval":
+      return integerRange(1, 3600).default(PILE_DEFAULTS.idleRealtimeInterval);
+    case "chargingRealtimeInterval":
+      return integerRange(1, 300).default(
+        PILE_DEFAULTS.chargingRealtimeInterval,
+      );
+    case "bmsInterval":
+      return integerRange(1, 300).default(PILE_DEFAULTS.bmsInterval);
+    case "reconnectDelays":
+      return reconnectSchema.default([...PILE_DEFAULTS.reconnectDelays]);
+    case "disconnectPolicy":
+      return z
+        .enum(["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"])
+        .default(PILE_DEFAULTS.disconnectPolicy);
+    case "unpluggedStartPolicy":
+      return z
+        .enum(["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"])
+        .default(PILE_DEFAULTS.unpluggedStartPolicy);
+    case "billRetryPolicy":
+      return z
+        .enum([
+          "THIRTY_SECOND_THREE_RETRIES",
+          "FIVE_MINUTE_ONCE",
+          "COMBINED_COMPATIBLE",
+        ])
+        .default(PILE_DEFAULTS.billRetryPolicy);
+    case "defaultScenarioId":
+      return z
+        .string()
+        .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
+        .default(PILE_DEFAULTS.defaultScenarioId);
+    default:
+      throw new Error(`未知桩配置字段 ${key}`);
+  }
+}
+
+const PILE_FIELD_DEFINITIONS = PILE_DESCRIPTOR_METADATA.map((metadata) => ({
+  ...metadata,
+  schema: pileFieldSchema(metadata.key),
+}));
+export const PILE_FIELD_DESCRIPTORS: readonly PileFieldDescriptor[] =
+  PILE_FIELD_DEFINITIONS.map((field) => {
+    const metadata: PileFieldDescriptor = field;
+    return {
+      key: metadata.key,
+      label: metadata.label,
+      control: metadata.control,
+      ...(metadata.defaultValue === undefined
+        ? {}
+        : { defaultValue: metadata.defaultValue }),
+      ...(metadata.range === undefined ? {} : { range: metadata.range }),
+      ...(metadata.options === undefined ? {} : { options: metadata.options }),
+    };
+  });
+export const DEFAULT_PILE_CONFIG = Object.fromEntries(
+  PILE_FIELD_DEFINITIONS.filter((field) => "defaultValue" in field).map(
+    (field) => [field.key, field.defaultValue],
+  ),
+);
+
+interface PileInput {
+  pileCode: string;
+  pileType: "AC" | "DC";
+  gunCount: number;
+  protocolVersion: number;
+  programVersion: string;
+  networkType: "SIM" | "LAN" | "WAN" | "OTHER";
+  simNumber: string;
+  carrier: "MOBILE" | "TELECOM" | "UNICOM" | "OTHER";
+  host: string;
+  port: number;
+  loginTimeout: number;
+  authTimeout: number;
+  heartbeatInterval: number;
+  idleRealtimeInterval: number;
+  chargingRealtimeInterval: number;
+  bmsInterval: number;
+  reconnectDelays: number[];
+  disconnectPolicy: "CONTINUE_LOCAL_CHARGING" | "STOP_IMMEDIATELY";
+  unpluggedStartPolicy: "V16_WAIT_60_SECONDS" | "STRICT_IMMEDIATE_FAILURE";
+  billRetryPolicy:
+    "THIRTY_SECOND_THREE_RETRIES" | "FIVE_MINUTE_ONCE" | "COMBINED_COMPATIBLE";
+  defaultScenarioId: string;
+  nonstandardTest?: boolean;
+}
+const pileShape = Object.fromEntries(
+  PILE_FIELD_DEFINITIONS.map((field) => [field.key, field.schema]),
+);
 const pileInputSchema = z
-  .object({
-    pileCode: z.string().regex(/^\d{14}$/),
-    pileType: z.enum(["AC", "DC"]).default(PILE_DEFAULTS.pileType),
-    gunCount: integerRange(1, 8).default(PILE_DEFAULTS.gunCount),
-    protocolVersion: integerRange(10, 99).default(
-      PILE_DEFAULTS.protocolVersion,
-    ),
-    programVersion: printableAscii.default(PILE_DEFAULTS.programVersion),
-    networkType: z
-      .enum(["SIM", "LAN", "WAN", "OTHER"])
-      .default(PILE_DEFAULTS.networkType),
-    simNumber: z
-      .string()
-      .regex(/^\d{0,20}$/)
-      .default(PILE_DEFAULTS.simNumber),
-    carrier: z
-      .enum(["MOBILE", "TELECOM", "UNICOM", "OTHER"])
-      .default(PILE_DEFAULTS.carrier),
-    host: z
-      .string()
-      .refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名")
-      .default(PILE_DEFAULTS.host),
-    port: integerRange(1, 65535).default(PILE_DEFAULTS.port),
-    loginTimeout: integerRange(1, 60).default(PILE_DEFAULTS.loginTimeout),
-    authTimeout: integerRange(1, 120).default(PILE_DEFAULTS.authTimeout),
-    heartbeatInterval: integerRange(1, 300).default(
-      PILE_DEFAULTS.heartbeatInterval,
-    ),
-    idleRealtimeInterval: integerRange(1, 3600).default(
-      PILE_DEFAULTS.idleRealtimeInterval,
-    ),
-    chargingRealtimeInterval: integerRange(1, 300).default(
-      PILE_DEFAULTS.chargingRealtimeInterval,
-    ),
-    bmsInterval: integerRange(1, 300).default(PILE_DEFAULTS.bmsInterval),
-    reconnectDelays: reconnectSchema.default([
-      ...PILE_DEFAULTS.reconnectDelays,
-    ]),
-    disconnectPolicy: z
-      .enum(["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"])
-      .default(PILE_DEFAULTS.disconnectPolicy),
-    unpluggedStartPolicy: z
-      .enum(["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"])
-      .default(PILE_DEFAULTS.unpluggedStartPolicy),
-    billRetryPolicy: z
-      .enum([
-        "THIRTY_SECOND_THREE_RETRIES",
-        "FIVE_MINUTE_ONCE",
-        "COMBINED_COMPATIBLE",
-      ])
-      .default(PILE_DEFAULTS.billRetryPolicy),
-    defaultScenarioId: z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
-      .default(PILE_DEFAULTS.defaultScenarioId),
-    nonstandardTest: z.boolean().optional(),
-  })
-  .strict();
+  .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
+  .strict() as unknown as z.ZodType<PileInput>;
 
 export const pileConfigSchema = pileInputSchema.transform((pile) => ({
   ...pile,
@@ -293,6 +379,22 @@ export const pileListSchema = z
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 const decimalText = z.string().regex(/^\d+(?:\.\d+)?$/);
+const protocolUintText = (maximum: bigint) =>
+  z
+    .string()
+    .regex(/^\d+$/)
+    .refine((text) => BigInt(text) <= maximum);
+const bmsScenarioSchema = z
+  .object({
+    ratedCapacityTenthsAmpHours: protocolUintText(65535n),
+    ratedTotalVoltageTenths: protocolUintText(65535n),
+    maxChargeVoltageTenths: protocolUintText(65535n),
+    maxChargeCurrentTenths: protocolUintText(61535n),
+    targetVoltageTenths: protocolUintText(65535n),
+    targetCurrentTenths: protocolUintText(61535n),
+    bmsReportIntervalSeconds: integerRange(1, 300),
+  })
+  .strict();
 export const scenarioSchema = z
   .object({
     id: identifier,
@@ -304,6 +406,9 @@ export const scenarioSchema = z
     voltageV: decimalText,
     currentA: decimalText,
     batteryCapacityKwh: decimalText,
+    batteryTemperatureCelsius: integerRange(-50, 200),
+    realtimeReportIntervalSeconds: integerRange(1, 300),
+    bms: bmsScenarioSchema.nullable(),
     initialSoc: integerRange(0, 100),
     targetSoc: integerRange(0, 100),
     speed: integerRange(1, 3600),
@@ -312,18 +417,45 @@ export const scenarioSchema = z
   })
   .strict()
   .superRefine((scenario, context) => {
-    const hasTarget = decimalText.safeParse(scenario.endTarget).success;
+    const invalid = (message: string) =>
+      context.addIssue({ code: "custom", path: ["endTarget"], message });
     if (
-      scenario.endCondition === "NONE" ? scenario.endTarget !== "" : !hasTarget
+      scenario.pileType === "AC" ? scenario.bms !== null : scenario.bms === null
     ) {
       context.addIssue({
         code: "custom",
-        path: ["endTarget"],
-        message:
-          scenario.endCondition === "NONE"
-            ? "无结束条件时目标必须为空"
-            : "结束目标必须是非负十进制文本",
+        path: ["bms"],
+        message: "交流场景必须为 null，直流或混合场景必须提供完整 BMS 参数",
       });
+    }
+    if (scenario.endCondition === "NONE" && scenario.endTarget !== "")
+      invalid("无结束条件时目标必须为空");
+    if (scenario.endCondition === "SOC") {
+      if (
+        !/^\d+$/.test(scenario.endTarget) ||
+        BigInt(scenario.endTarget) > 100n ||
+        BigInt(scenario.endTarget) !== BigInt(scenario.targetSoc) ||
+        scenario.initialSoc > scenario.targetSoc
+      )
+        invalid("SOC 目标必须等于 targetSoc 且在 0 到 100 之间");
+    }
+    if (scenario.endCondition === "DURATION") {
+      if (
+        !/^\d+$/.test(scenario.endTarget) ||
+        BigInt(scenario.endTarget) < 1n ||
+        BigInt(scenario.endTarget) > BigInt(Number.MAX_SAFE_INTEGER)
+      )
+        invalid("时长必须是正整数秒");
+    }
+    if (
+      scenario.endCondition === "ENERGY" ||
+      scenario.endCondition === "AMOUNT"
+    ) {
+      if (
+        !/^\d+(?:\.\d{1,4})?$/.test(scenario.endTarget) ||
+        !/[1-9]/.test(scenario.endTarget)
+      )
+        invalid("目标必须是最多四位小数的正数");
     }
   });
 
@@ -390,48 +522,65 @@ const NUMERIC_FIELDS = new Set([
   "chargingRealtimeInterval",
   "bmsInterval",
 ]);
-const FORMULA_PREFIX = /^[=+\-@\t\r]/;
+const FORMULA_PREFIX = /^[=+\-@]/;
 
 function csvCell(value: string): string {
-  const protectedValue = FORMULA_PREFIX.test(value) ? `'${value}` : value;
+  const protectedValue =
+    FORMULA_PREFIX.test(value) || value.startsWith("'") ? `'${value}` : value;
   return /[",\r\n]/.test(protectedValue)
     ? `"${protectedValue.replaceAll('"', '""')}"`
     : protectedValue;
 }
 
 function parseCsv(text: string): string[][] {
+  if (text === "") throw new CsvFormatError("CSV 不能为空", 1, 1);
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
-  let quoted = false;
+  let state: "unquoted" | "quoted" | "afterQuote" = "unquoted";
+  const error = (message: string) => {
+    throw new CsvFormatError(message, rows.length + 1, row.length + 1);
+  };
+  const finishField = () => {
+    row.push(cell);
+    cell = "";
+    state = "unquoted";
+  };
+  const finishRecord = () => {
+    finishField();
+    if (row.length === 1 && row[0] === "") error("不允许空记录");
+    rows.push(row);
+    row = [];
+  };
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
-    if (quoted) {
+    if (state === "quoted") {
       if (character === '"' && text[index + 1] === '"') {
         cell += '"';
         index += 1;
-      } else if (character === '"') quoted = false;
+      } else if (character === '"') state = "afterQuote";
       else cell += character;
-    } else if (character === '"' && cell.length === 0) quoted = true;
-    else if (character === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (character === "\r" && text[index + 1] === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
+      continue;
+    }
+    if (state === "afterQuote" && character !== "," && character !== "\r")
+      error("结束引号后只能是逗号、CRLF 或文件结尾");
+    if (character === '"') {
+      if (state === "unquoted" && cell === "") state = "quoted";
+      else error("未加引号字段中不能出现双引号");
+    } else if (character === ",") finishField();
+    else if (character === "\r") {
+      if (text[index + 1] !== "\n") error("CR 必须与 LF 成对");
+      finishRecord();
       index += 1;
-    } else if (character === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else cell += character;
+      if (index === text.length - 1) return rows;
+    } else if (character === "\n") error("LF 必须由 CR 引导");
+    else {
+      if (state === "afterQuote") error("结束引号后存在非法字符");
+      cell += character;
+    }
   }
-  if (quoted) throw new Error("CSV 引号未闭合");
-  row.push(cell);
-  rows.push(row);
+  if (state === "quoted") error("CSV 引号未闭合");
+  finishRecord();
   return rows;
 }
 
@@ -470,7 +619,10 @@ export function importPilesCsv(value: string): PileConfig[] {
       const result: Record<string, unknown> = {};
       headers.forEach((header, index) => {
         let content = row[index];
-        if (content.startsWith("'") && FORMULA_PREFIX.test(content.slice(1)))
+        if (
+          content.startsWith("''") ||
+          (content.startsWith("'") && FORMULA_PREFIX.test(content.slice(1)))
+        )
           content = content.slice(1);
         result[header] =
           header === "reconnectDelays"

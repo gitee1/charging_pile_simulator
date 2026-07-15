@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CsvFormatError,
   PILE_DEFAULTS,
   PILE_FIELD_DESCRIPTORS,
   configurationSchema,
@@ -48,6 +49,17 @@ const validScenario = () => ({
   voltageV: "750.0",
   currentA: "080.0",
   batteryCapacityKwh: "100.00",
+  batteryTemperatureCelsius: 25,
+  realtimeReportIntervalSeconds: 15,
+  bms: {
+    ratedCapacityTenthsAmpHours: "001000",
+    ratedTotalVoltageTenths: "7500",
+    maxChargeVoltageTenths: "7500",
+    maxChargeCurrentTenths: "0800",
+    targetVoltageTenths: "7000",
+    targetCurrentTenths: "0750",
+    bmsReportIntervalSeconds: 15,
+  },
   initialSoc: 20,
   targetSoc: 90,
   speed: 10,
@@ -133,11 +145,17 @@ describe("pile configuration schema", () => {
     ["2001:db8::1", true],
     ["localhost", true],
     ["a-b.example", true],
+    ["station.123", true],
+    ["station.example.", true],
+    ["127.0.0.1.", true],
+    ["999.999.999.999", false],
     ["", false],
     ["http://host", false],
     ["host:9000", false],
     ["bad..host", false],
+    ["bad.example..", false],
     ["-bad.example", false],
+    ["测试.example", false],
   ])("validates endpoint host %s", (host, accepted) => {
     expect(pileConfigSchema.safeParse({ ...validPile(), host }).success).toBe(
       accepted,
@@ -208,6 +226,42 @@ describe("pile configuration schema", () => {
     );
   });
 
+  it("keeps canonical descriptor keys, numeric ranges and options aligned with Zod", () => {
+    const base = validPile() as Record<string, unknown>;
+    expect(PILE_FIELD_DESCRIPTORS.map(({ key }) => key)).toEqual(
+      Object.keys(validPile()),
+    );
+    for (const descriptor of PILE_FIELD_DESCRIPTORS) {
+      if (descriptor.control === "number" && descriptor.range) {
+        const [minimum, maximum] = descriptor.range;
+        expect(
+          pileConfigSchema.safeParse({ ...base, [descriptor.key]: minimum })
+            .success,
+        ).toBe(true);
+        expect(
+          pileConfigSchema.safeParse({ ...base, [descriptor.key]: maximum })
+            .success,
+        ).toBe(true);
+        expect(
+          pileConfigSchema.safeParse({ ...base, [descriptor.key]: minimum - 1 })
+            .success,
+        ).toBe(false);
+        expect(
+          pileConfigSchema.safeParse({ ...base, [descriptor.key]: maximum + 1 })
+            .success,
+        ).toBe(false);
+      }
+      if (descriptor.options) {
+        for (const option of descriptor.options) {
+          expect(
+            pileConfigSchema.safeParse({ ...base, [descriptor.key]: option })
+              .success,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
   it.each([
     ["disconnectPolicy", "LATER"],
     ["unpluggedStartPolicy", "WAIT"],
@@ -256,6 +310,85 @@ describe("scenario and rate settings", () => {
         endTarget: "90",
       }),
     ).toThrow();
+  });
+
+  it.each([
+    ["SOC", "999"],
+    ["SOC", "89"],
+    ["DURATION", "0"],
+    ["DURATION", "1.5"],
+    ["ENERGY", "0"],
+    ["ENERGY", "1.00001"],
+    ["AMOUNT", "000.0000"],
+    ["AMOUNT", "1e2"],
+  ])("rejects invalid %s end target %s", (endCondition, endTarget) => {
+    expect(() =>
+      scenarioSchema.parse({ ...validScenario(), endCondition, endTarget }),
+    ).toThrow();
+  });
+
+  it.each([
+    ["SOC", "090"],
+    ["DURATION", "00060"],
+    ["ENERGY", "0001.2500"],
+    ["AMOUNT", "0000.0001"],
+  ])("preserves valid %s end target %s", (endCondition, endTarget) => {
+    expect(
+      scenarioSchema.parse({ ...validScenario(), endCondition, endTarget })
+        .endTarget,
+    ).toBe(endTarget);
+  });
+
+  it("validates complete BMS settings by pile type and protocol ranges", () => {
+    expect(
+      scenarioSchema.parse({ ...validScenario(), pileType: "AC", bms: null })
+        .bms,
+    ).toBeNull();
+    expect(() =>
+      scenarioSchema.parse({ ...validScenario(), pileType: "AC" }),
+    ).toThrow();
+    expect(() =>
+      scenarioSchema.parse({ ...validScenario(), pileType: "DC", bms: null }),
+    ).toThrow();
+    expect(
+      scenarioSchema.parse({ ...validScenario(), pileType: "BOTH" }).bms,
+    ).not.toBeNull();
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        batteryTemperatureCelsius: -50,
+      }).success,
+    ).toBe(true);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        batteryTemperatureCelsius: 200,
+      }).success,
+    ).toBe(true);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        batteryTemperatureCelsius: 201,
+      }).success,
+    ).toBe(false);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        realtimeReportIntervalSeconds: 301,
+      }).success,
+    ).toBe(false);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        bms: { ...validScenario().bms, targetVoltageTenths: "65536" },
+      }).success,
+    ).toBe(false);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        bms: { ...validScenario().bms, targetCurrentTenths: "61536" },
+      }).success,
+    ).toBe(false);
   });
 
   it.each([
@@ -331,6 +464,49 @@ describe("configuration import and export", () => {
     const csv = exportPilesCsv([pileConfigSchema.parse(pile)]);
     expect(csv).toContain("'=V,1\"");
     expect(importPilesCsv(csv)).toEqual([pileConfigSchema.parse(pile)]);
+  });
+
+  it.each(["'=V1", "'abc", "''=x", "+V1", "-V1", "@V1"])(
+    "reversibly protects CSV cell prefix %s",
+    (programVersion) => {
+      const pile = pileConfigSchema.parse({ ...validPile(), programVersion });
+      expect(importPilesCsv(exportPilesCsv([pile]))[0].programVersion).toBe(
+        programVersion,
+      );
+    },
+  );
+
+  it.each([
+    'a"b',
+    '"a"x',
+    "a\rb",
+    "\r\nheader",
+    "header\r\n\r\nrow",
+    "header\r\nrow\r\n\r\n",
+  ])("rejects malformed RFC4180 input with row and column: %j", (csv) => {
+    expect(() => importPilesCsv(csv)).toThrowError(
+      expect.objectContaining({
+        name: "CsvFormatError",
+        row: expect.any(Number),
+        column: expect.any(Number),
+      }),
+    );
+  });
+
+  it("allows quoted CRLF to reach header validation", () => {
+    expect(() => importPilesCsv('"header\r\ncontinued"')).not.toThrow(
+      CsvFormatError,
+    );
+  });
+
+  it("rejects an empty file, allows one terminal CRLF, and parses a quoted empty field", () => {
+    expect(() => importPilesCsv("")).toThrow(CsvFormatError);
+    const pile = pileConfigSchema.parse({ ...validPile(), simNumber: "" });
+    const csv = exportPilesCsv([pile]);
+    expect(importPilesCsv(`${csv}\r\n`)).toEqual([pile]);
+    expect(importPilesCsv(csv.replace("SIM,,MOBILE", 'SIM,"",MOBILE'))).toEqual(
+      [pile],
+    );
   });
 
   it("rejects CSV missing, duplicate, unknown headers and duplicate pile codes", () => {
