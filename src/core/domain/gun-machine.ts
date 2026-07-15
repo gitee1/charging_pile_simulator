@@ -1,0 +1,984 @@
+import { Buffer } from 'node:buffer'
+
+import type { BillingSnapshot } from '../billing/engine'
+import { protocolDate } from '../billing/clock'
+import { copyBillingModel, type BillingModel } from '../billing/model'
+import {
+  MessageType,
+  type BmsChargingEnd,
+  type BmsHandshake,
+  type BmsParameters,
+  type ChargerStop,
+  type GunCode,
+  type HardwareFaults,
+  type PileCode,
+  type PileStartRequest,
+  type PlatformStartResponse,
+  type RealtimeData,
+  type RemoteStartRequest,
+  type RemoteStartResponse,
+  type RemoteStopRequest,
+  type RemoteStopResponse,
+  type StopReason,
+  type TransactionRecord,
+} from '../protocol/messages'
+import {
+  mapStartupFailureToStopReason,
+  remoteStartFailure,
+  type RemoteStartFailure,
+  type StartupFailure,
+} from './start-policy'
+
+export type GunTimer =
+  | 'auth-deadline'
+  | 'unplugged-window'
+  | 'startup-deadline'
+  | 'charging-tick'
+
+export type GunPhase =
+  | 'idle'
+  | 'waiting-for-auth'
+  | 'waiting-for-plug'
+  | 'starting'
+  | 'charging'
+
+export type StartSource = 'remote' | 'card' | 'vin'
+
+export type StopCause =
+  | 'local-stop'
+  | 'unplugged'
+  | 'emergency-stop'
+  | 'module-fault'
+  | 'device-fault'
+  | 'temperature'
+  | 'electronic-lock'
+  | 'soc-target'
+  | 'energy-target'
+  | 'amount-target'
+  | 'time-target'
+  | 'platform-stop'
+
+export type SupportedMessage =
+  | { type: typeof MessageType.PILE_START_REQUEST; body: PileStartRequest }
+  | { type: typeof MessageType.REMOTE_START_RESPONSE; body: RemoteStartResponse }
+  | { type: typeof MessageType.REMOTE_STOP_RESPONSE; body: RemoteStopResponse }
+  | { type: typeof MessageType.REALTIME_DATA; body: RealtimeData }
+  | { type: typeof MessageType.BMS_HANDSHAKE; body: BmsHandshake }
+  | { type: typeof MessageType.BMS_PARAMETERS; body: BmsParameters }
+  | { type: typeof MessageType.BMS_CHARGING_END; body: BmsChargingEnd }
+  | { type: typeof MessageType.CHARGER_STOP; body: ChargerStop }
+  | { type: typeof MessageType.TRANSACTION_RECORD; body: TransactionRecord }
+
+export interface BillRecord {
+  readonly record: TransactionRecord
+  readonly model: Readonly<BillingModel>
+  readonly clockOffsetMs: number
+  readonly createdAt: number
+}
+
+export interface BusinessEvent {
+  readonly kind: string
+  readonly at: number
+  readonly detail?: string
+}
+
+type TransactionHeaderKeys = 'transactionId' | 'pileCode' | 'gunCode'
+
+export interface DcProtocolProfile {
+  readonly handshake: Omit<BmsHandshake, TransactionHeaderKeys>
+  readonly parameters: Omit<BmsParameters, TransactionHeaderKeys>
+  readonly chargingEnd: Omit<
+    BmsChargingEnd,
+    | TransactionHeaderKeys
+    | 'stopSocPercent'
+    | 'chargedMinutes'
+    | 'outputEnergyTenths'
+  >
+}
+
+export type GunEffect =
+  | { type: 'send'; message: SupportedMessage }
+  | { type: 'schedule'; timer: GunTimer; dueAt: number }
+  | { type: 'cancel'; timer: GunTimer }
+  | { type: 'persistBill'; bill: BillRecord }
+  | { type: 'event'; event: BusinessEvent }
+
+export interface AuthAttempt {
+  readonly method: 'card' | 'vin'
+  readonly createdAt: number
+  readonly request: PileStartRequest
+}
+
+export interface StartAttempt {
+  readonly source: StartSource
+  readonly createdAt: number
+  readonly transactionId: Buffer
+  readonly logicalCard: string
+  readonly physicalCard: Buffer
+  readonly vin: string
+  readonly balance: bigint
+  readonly model: Readonly<BillingModel>
+  readonly clockOffsetMs: number
+  readonly snapshot: BillingSnapshot
+}
+
+export interface GunState {
+  readonly pileCode: PileCode
+  readonly gunCode: GunCode
+  readonly pileType: 'AC' | 'DC'
+  readonly connected: boolean
+  readonly workAllowed: boolean
+  readonly unpluggedStartPolicy:
+    | 'V16_WAIT_60_SECONDS'
+    | 'STRICT_IMMEDIATE_FAILURE'
+  readonly authTimeoutMs: number
+  readonly billingModel?: Readonly<BillingModel>
+  readonly clockOffsetMs: number
+  readonly meterStart4: bigint
+  readonly initialSocPercent: number
+  readonly dcProfile?: DcProtocolProfile
+  readonly phase: GunPhase
+  readonly atHome: boolean
+  readonly pluggedIn: boolean
+  readonly emergencyStopped: boolean
+  readonly fault?: StartupFailure
+  readonly authAttempt?: AuthAttempt
+  readonly startAttempt?: StartAttempt
+  readonly lastStopReason?: StopReason
+}
+
+export interface InitialGunOptions {
+  pileCode: PileCode
+  gunCode: GunCode
+  pileType: 'AC' | 'DC'
+  connected: boolean
+  workAllowed: boolean
+  unpluggedStartPolicy:
+    | 'V16_WAIT_60_SECONDS'
+    | 'STRICT_IMMEDIATE_FAILURE'
+  authTimeoutMs: number
+  billingModel?: BillingModel
+  clockOffsetMs: number
+  meterStart4: bigint
+  initialSocPercent: number
+  dcProfile?: DcProtocolProfile
+}
+
+export type GunCommand =
+  | { type: 'takeGun'; now: number }
+  | { type: 'returnGun'; now: number }
+  | { type: 'plugIn'; now: number }
+  | { type: 'unplug'; now: number }
+  | { type: 'setFault'; now: number; fault: StartupFailure }
+  | { type: 'clearFault'; now: number }
+  | { type: 'emergencyStop'; now: number }
+  | { type: 'resetEmergencyStop'; now: number }
+  | { type: 'localStop'; now: number }
+  | { type: 'remoteStart'; now: number; request: RemoteStartRequest }
+  | { type: 'remoteStop'; now: number; request: RemoteStopRequest }
+  | {
+      type: 'beginAuthorization'
+      now: number
+      method: 'card' | 'vin'
+      request: PileStartRequest
+    }
+  | {
+      type: 'authorizationResponse'
+      now: number
+      response: PlatformStartResponse
+    }
+  | { type: 'timerFired'; now: number; timer: GunTimer }
+  | { type: 'startupFailed'; now: number; failure: StartupFailure }
+  | { type: 'enterCharging'; now: number }
+  | { type: 'meterSnapshot'; now: number; snapshot: BillingSnapshot }
+  | { type: 'stopCharging'; now: number; cause: StopCause }
+
+export interface Transition {
+  readonly previousState: GunState
+  readonly state: GunState
+  readonly effects: readonly GunEffect[]
+  readonly accepted: boolean
+  readonly reason?: string
+}
+
+const EMPTY_TRANSACTION = Buffer.alloc(16)
+const HARDWARE_OK: HardwareFaults = {
+  emergencyStop: false,
+  noRectifierModule: false,
+  outletOvertemperature: false,
+  acSurgeProtection: false,
+  dc20Communication: false,
+  fc08Communication: false,
+  meterCommunication: false,
+  cardReaderCommunication: false,
+  rc10Communication: false,
+  fanControlBoard: false,
+  dcFuse: false,
+  highVoltageContactor: false,
+  doorOpen: false,
+}
+
+// 云快充平台协议 V1.6 13.1，PDF 物理页 42-44。
+export const GUN_STOP_REASON = {
+  'local-stop': 0x45,
+  unplugged: 0x6b,
+  'emergency-stop': 0x72,
+  'module-fault': 0x71,
+  'device-fault': 0x6a,
+  temperature: 0x74,
+  'electronic-lock': 0x77,
+  'soc-target': 0x41,
+  'energy-target': 0x42,
+  'amount-target': 0x43,
+  'time-target': 0x44,
+  'platform-stop': 0x40,
+} as const satisfies Readonly<Record<StopCause, StopReason>>
+
+const ABNORMAL_STOPS = new Set<StopCause>([
+  'unplugged',
+  'emergency-stop',
+  'module-fault',
+  'device-fault',
+  'temperature',
+  'electronic-lock',
+])
+
+function copyBuffer(value: Buffer): Buffer {
+  return Buffer.from(value)
+}
+
+function ownDcProfile(profile: DcProtocolProfile): DcProtocolProfile {
+  return {
+    handshake: {
+      ...profile.handshake,
+      bmsProtocolVersion: copyBuffer(profile.handshake.bmsProtocolVersion),
+      batteryPackSerial: copyBuffer(profile.handshake.batteryPackSerial),
+      softwareVersion: copyBuffer(profile.handshake.softwareVersion),
+    },
+    parameters: { ...profile.parameters },
+    chargingEnd: { ...profile.chargingEnd },
+  }
+}
+
+function snapshotModel(model: BillingModel): Readonly<BillingModel> {
+  return copyBillingModel(model)
+}
+
+function zeroSnapshot(state: GunState, createdAt: number): BillingSnapshot {
+  const model = state.billingModel
+  if (!model) throw new Error('A billing model is required for a start attempt')
+  const startTime = protocolDate(createdAt, state.clockOffsetMs, 'startTime')
+  return {
+    startTime,
+    endTime: new Date(startTime),
+    meterStart4: state.meterStart4,
+    meterEnd4: state.meterStart4,
+    totalEnergy4: 0n,
+    totalLossEnergy4: 0n,
+    totalAmount4: 0n,
+    socPercent: state.initialSocPercent,
+    buckets: {
+      sharp: {
+        price5: model.sharpElectricityRate + model.sharpServiceRate,
+        energy4: 0n,
+        lossEnergy4: 0n,
+        amount4: 0n,
+      },
+      peak: {
+        price5: model.peakElectricityRate + model.peakServiceRate,
+        energy4: 0n,
+        lossEnergy4: 0n,
+        amount4: 0n,
+      },
+      flat: {
+        price5: model.flatElectricityRate + model.flatServiceRate,
+        energy4: 0n,
+        lossEnergy4: 0n,
+        amount4: 0n,
+      },
+      valley: {
+        price5: model.valleyElectricityRate + model.valleyServiceRate,
+        energy4: 0n,
+        lossEnergy4: 0n,
+        amount4: 0n,
+      },
+    },
+  }
+}
+
+function ownSnapshot(snapshot: BillingSnapshot): BillingSnapshot {
+  return {
+    ...snapshot,
+    startTime: new Date(snapshot.startTime),
+    endTime: new Date(snapshot.endTime),
+    buckets: {
+      sharp: { ...snapshot.buckets.sharp },
+      peak: { ...snapshot.buckets.peak },
+      flat: { ...snapshot.buckets.flat },
+      valley: { ...snapshot.buckets.valley },
+    },
+  }
+}
+
+function startAttempt(
+  state: GunState,
+  input: {
+    source: StartSource
+    now: number
+    transactionId: Buffer
+    logicalCard: string
+    physicalCard: Buffer
+    vin: string
+    balance: bigint
+  },
+): StartAttempt {
+  const model = state.billingModel
+  if (!model) throw new Error('A billing model is required for a start attempt')
+  return {
+    source: input.source,
+    createdAt: input.now,
+    transactionId: copyBuffer(input.transactionId),
+    logicalCard: input.logicalCard,
+    physicalCard: copyBuffer(input.physicalCard),
+    vin: input.vin,
+    balance: input.balance,
+    model: snapshotModel(model),
+    clockOffsetMs: state.clockOffsetMs,
+    snapshot: zeroSnapshot(state, input.now),
+  }
+}
+
+function send(message: SupportedMessage): GunEffect {
+  return { type: 'send', message }
+}
+
+function accepted(
+  previousState: GunState,
+  state: GunState,
+  effects: readonly GunEffect[] = [],
+): Transition {
+  return { previousState, state, effects, accepted: true }
+}
+
+function rejected(previousState: GunState, reason: string): Transition {
+  return {
+    previousState,
+    state: previousState,
+    effects: [],
+    accepted: false,
+    reason,
+  }
+}
+
+function remoteResponse(
+  request: RemoteStartRequest,
+  result: 0 | 1,
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5,
+): SupportedMessage {
+  return {
+    type: MessageType.REMOTE_START_RESPONSE,
+    body: {
+      pileCode: request.pileCode,
+      gunCode: request.gunCode,
+      transactionId: copyBuffer(request.transactionId),
+      result,
+      failureReason,
+    },
+  }
+}
+
+function responseForAttempt(
+  state: GunState,
+  result: 0 | 1,
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5,
+): SupportedMessage {
+  const attempt = state.startAttempt
+  if (!attempt) throw new Error('A start attempt is required')
+  return {
+    type: MessageType.REMOTE_START_RESPONSE,
+    body: {
+      pileCode: state.pileCode,
+      gunCode: state.gunCode,
+      transactionId: copyBuffer(attempt.transactionId),
+      result,
+      failureReason,
+    },
+  }
+}
+
+function realtime(state: GunState, status: 1 | 2 | 3): RealtimeData {
+  const attempt = state.startAttempt
+  const snapshot = attempt?.snapshot
+  return {
+    transactionId: copyBuffer(attempt?.transactionId ?? EMPTY_TRANSACTION),
+    pileCode: state.pileCode,
+    gunCode: state.gunCode,
+    status,
+    gunAtHome: state.atHome ? 1 : 0,
+    pluggedIn: state.pluggedIn ? 1 : 0,
+    outputVoltageTenths: 0,
+    outputCurrentTenths: 0,
+    gunTemperatureCelsius: -50,
+    gunCableCode: 0n,
+    socPercent: state.pileType === 'AC' ? 0 : (snapshot?.socPercent ?? 0),
+    batteryMaxTemperatureCelsius: -50,
+    chargedMinutes: 0,
+    remainingMinutes: 0,
+    energyTenThousandths: snapshot?.totalEnergy4 ?? 0n,
+    lossEnergyTenThousandths: snapshot?.totalLossEnergy4 ?? 0n,
+    amountTenThousandths: snapshot?.totalAmount4 ?? 0n,
+    hardwareFaults: {
+      ...HARDWARE_OK,
+      emergencyStop: state.emergencyStopped,
+      noRectifierModule:
+        state.fault === 'device-fault' || state.fault === 'module-fault',
+      outletOvertemperature: state.fault === 'temperature',
+      highVoltageContactor: state.fault === 'electronic-lock',
+    },
+  }
+}
+
+function transactionRecord(
+  state: GunState,
+  now: number,
+  stopReason: StopReason,
+  selectedAttempt = state.startAttempt,
+): TransactionRecord {
+  const attempt = selectedAttempt
+  if (!attempt) throw new Error('A start attempt is required')
+  const snapshot = attempt.snapshot
+  const endTime = protocolDate(
+    Math.max(now, attempt.createdAt),
+    attempt.clockOffsetMs,
+    'endTime',
+  )
+  const bucket = (name: keyof BillingSnapshot['buckets']) => ({
+    priceHundredThousandths: snapshot.buckets[name].price5,
+    energyTenThousandths: snapshot.buckets[name].energy4,
+    lossEnergyTenThousandths: snapshot.buckets[name].lossEnergy4,
+    amountTenThousandths: snapshot.buckets[name].amount4,
+  })
+  return {
+    transactionId: copyBuffer(attempt.transactionId),
+    pileCode: state.pileCode,
+    gunCode: state.gunCode,
+    startTime: new Date(snapshot.startTime),
+    endTime,
+    sharp: bucket('sharp'),
+    peak: bucket('peak'),
+    flat: bucket('flat'),
+    valley: bucket('valley'),
+    meterStartTenThousandths: snapshot.meterStart4,
+    meterEndTenThousandths: snapshot.meterEnd4,
+    totalEnergyTenThousandths: snapshot.totalEnergy4,
+    totalLossEnergyTenThousandths: snapshot.totalLossEnergy4,
+    totalAmountTenThousandths: snapshot.totalAmount4,
+    vin: attempt.vin,
+    transactionType:
+      attempt.source === 'remote' ? 1 : attempt.source === 'card' ? 2 : 4,
+    transactionTime: endTime,
+    stopReason,
+    physicalCard: copyBuffer(attempt.physicalCard),
+  }
+}
+
+function settleAttempt(
+  state: GunState,
+  now: number,
+  stopReason: StopReason,
+  prefix: readonly GunEffect[] = [],
+): Transition {
+  const attempt = state.startAttempt
+  if (!attempt) return rejected(state, '当前无启动尝试')
+  const record = transactionRecord(state, now, stopReason)
+  const bill: BillRecord = {
+    record,
+    model: attempt.model,
+    clockOffsetMs: attempt.clockOffsetMs,
+    createdAt: now,
+  }
+  const next: GunState = {
+    ...state,
+    phase: 'idle',
+    meterStart4: record.meterEndTenThousandths,
+    startAttempt: undefined,
+    authAttempt: undefined,
+    lastStopReason: stopReason,
+  }
+  return accepted(state, next, [
+    ...prefix,
+    { type: 'persistBill', bill },
+    send({ type: MessageType.TRANSACTION_RECORD, body: record }),
+  ])
+}
+
+function failedAttemptEffects(
+  state: GunState,
+  attempt: StartAttempt,
+  now: number,
+  stopReason: StopReason,
+): GunEffect[] {
+  const record = transactionRecord(state, now, stopReason, attempt)
+  const bill: BillRecord = {
+    record,
+    model: attempt.model,
+    clockOffsetMs: attempt.clockOffsetMs,
+    createdAt: now,
+  }
+  return [
+    { type: 'persistBill', bill },
+    send({ type: MessageType.TRANSACTION_RECORD, body: record }),
+  ]
+}
+
+function dcHeader(state: GunState) {
+  const attempt = state.startAttempt
+  if (!attempt) throw new Error('A start attempt is required')
+  return {
+    transactionId: copyBuffer(attempt.transactionId),
+    pileCode: state.pileCode,
+    gunCode: state.gunCode,
+  }
+}
+
+function dcStartMessages(state: GunState): GunEffect[] {
+  const header = dcHeader(state)
+  const profile = state.dcProfile
+  if (!profile) throw new Error('A DC protocol profile is required')
+  const vin = state.startAttempt?.vin || profile.handshake.vin
+  return [
+    send({
+      type: MessageType.BMS_HANDSHAKE,
+      body: {
+        ...header,
+        ...profile.handshake,
+        bmsProtocolVersion: copyBuffer(profile.handshake.bmsProtocolVersion),
+        batteryPackSerial: copyBuffer(profile.handshake.batteryPackSerial),
+        vin,
+        softwareVersion: copyBuffer(profile.handshake.softwareVersion),
+      },
+    }),
+    send({
+      type: MessageType.BMS_PARAMETERS,
+      body: {
+        ...header,
+        ...profile.parameters,
+      },
+    }),
+  ]
+}
+
+function dcStopMessages(state: GunState, abnormal: boolean): GunEffect[] {
+  const header = dcHeader(state)
+  const profile = state.dcProfile
+  if (!profile) throw new Error('A DC protocol profile is required')
+  const snapshot = state.startAttempt?.snapshot
+  const effects: GunEffect[] = [
+    send({
+      type: MessageType.BMS_CHARGING_END,
+      body: {
+        ...header,
+        ...profile.chargingEnd,
+        stopSocPercent: snapshot?.socPercent ?? 0,
+        chargedMinutes: 0,
+        outputEnergyTenths: Number((snapshot?.totalEnergy4 ?? 0n) / 1000n),
+      },
+    }),
+  ]
+  if (!abnormal) return effects
+  effects.push(
+    send({
+      type: MessageType.CHARGER_STOP,
+      body: {
+        ...header,
+        conditionReached: 0,
+        manualStop: 0,
+        faultStop: 1,
+        bmsInitiatedStop: 0,
+        chargerOvertemperatureFault: 0,
+        chargingConnectorFault: 0,
+        chargerInternalOvertemperatureFault: 0,
+        energyTransferFault: 0,
+        emergencyStopFault: state.emergencyStopped ? 1 : 0,
+        otherFault: 1,
+        currentMismatchError: 0,
+        abnormalVoltageError: 0,
+      },
+    }),
+  )
+  return effects
+}
+
+function startupFailureForState(state: GunState): RemoteStartFailure | undefined {
+  if (!state.billingModel) return 'no-billing-model'
+  if (!state.connected) return 'offline'
+  if (!state.workAllowed || state.fault || state.emergencyStopped)
+    return 'device-fault'
+  if (state.phase !== 'idle') return 'already-charging'
+  if (!state.pluggedIn) return 'unplugged'
+  return undefined
+}
+
+export function createInitialGunState(options: InitialGunOptions): GunState {
+  if (options.pileType === 'DC' && !options.dcProfile) {
+    throw new Error('A DC protocol profile is required for a DC gun')
+  }
+  return {
+    ...options,
+    billingModel: options.billingModel
+      ? snapshotModel(options.billingModel)
+      : undefined,
+    dcProfile: options.dcProfile ? ownDcProfile(options.dcProfile) : undefined,
+    phase: 'idle',
+    atHome: true,
+    pluggedIn: false,
+    emergencyStopped: false,
+  }
+}
+
+export function reduceGun(state: GunState, command: GunCommand): Transition {
+  switch (command.type) {
+    case 'takeGun':
+      if (!state.atHome) return rejected(state, '枪已取出')
+      return accepted(state, { ...state, atHome: false })
+    case 'returnGun':
+      if (state.atHome) return rejected(state, '枪已归位')
+      return accepted(state, { ...state, atHome: true })
+    case 'plugIn': {
+      if (state.pluggedIn) return rejected(state, '车辆已连接')
+      const plugged = { ...state, pluggedIn: true }
+      if (state.phase !== 'waiting-for-plug' || !state.startAttempt)
+        return accepted(state, plugged)
+      const next = { ...plugged, phase: 'starting' as const }
+      return accepted(state, next, [
+        { type: 'cancel', timer: 'unplugged-window' },
+        send(responseForAttempt(next, 1, 0)),
+        {
+          type: 'schedule',
+          timer: 'startup-deadline',
+          dueAt: command.now + 90_000,
+        },
+      ])
+    }
+    case 'unplug': {
+      if (!state.pluggedIn) return rejected(state, '车辆未连接')
+      const unplugged = { ...state, pluggedIn: false }
+      if (state.phase !== 'charging') return accepted(state, unplugged)
+      return stopCharging(unplugged, state, command.now, 'unplugged')
+    }
+    case 'setFault': {
+      if (state.fault) return rejected(state, '故障已存在')
+      const faulted = { ...state, fault: command.fault }
+      if (state.phase !== 'charging') return accepted(state, faulted)
+      const cause: StopCause =
+        command.fault === 'temperature'
+          ? 'temperature'
+          : command.fault === 'electronic-lock'
+            ? 'electronic-lock'
+            : command.fault === 'module-fault'
+              ? 'module-fault'
+              : 'device-fault'
+      return stopCharging(faulted, state, command.now, cause)
+    }
+    case 'clearFault':
+      if (!state.fault) return rejected(state, '当前无故障')
+      return accepted(state, { ...state, fault: undefined })
+    case 'emergencyStop': {
+      if (state.emergencyStopped) return rejected(state, '急停已触发')
+      const stopped = { ...state, emergencyStopped: true }
+      if (state.phase !== 'charging') return accepted(state, stopped)
+      return stopCharging(stopped, state, command.now, 'emergency-stop')
+    }
+    case 'resetEmergencyStop':
+      if (!state.emergencyStopped) return rejected(state, '急停未触发')
+      return accepted(state, { ...state, emergencyStopped: false })
+    case 'localStop':
+      if (state.phase !== 'charging') return rejected(state, '当前未充电')
+      return stopCharging(state, state, command.now, 'local-stop')
+    case 'remoteStart':
+      return beginRemoteStart(state, command.now, command.request)
+    case 'remoteStop':
+      return remoteStop(state, command.now, command.request)
+    case 'beginAuthorization':
+      return beginAuthorization(
+        state,
+        command.now,
+        command.method,
+        command.request,
+      )
+    case 'authorizationResponse':
+      return authorizationResponse(state, command.now, command.response)
+    case 'timerFired':
+      return timerFired(state, command.now, command.timer)
+    case 'startupFailed':
+      if (!state.startAttempt || state.phase !== 'starting')
+        return rejected(state, '当前不在启动流程')
+      return settleAttempt(
+        state,
+        command.now,
+        mapStartupFailureToStopReason(command.failure),
+        [{ type: 'cancel', timer: 'startup-deadline' }],
+      )
+    case 'enterCharging': {
+      if (!state.startAttempt || state.phase !== 'starting')
+        return rejected(state, '当前不在启动流程')
+      const next = { ...state, phase: 'charging' as const }
+      return accepted(state, next, [
+        { type: 'cancel', timer: 'startup-deadline' },
+        ...(state.pileType === 'DC' ? dcStartMessages(next) : []),
+        send({ type: MessageType.REALTIME_DATA, body: realtime(next, 3) }),
+        {
+          type: 'schedule',
+          timer: 'charging-tick',
+          dueAt: command.now + 15_000,
+        },
+      ])
+    }
+    case 'meterSnapshot':
+      if (!state.startAttempt || state.phase !== 'charging')
+        return rejected(state, '当前未充电')
+      return accepted(state, {
+        ...state,
+        startAttempt: {
+          ...state.startAttempt,
+          snapshot: ownSnapshot(command.snapshot),
+        },
+      })
+    case 'stopCharging':
+      if (state.phase !== 'charging') return rejected(state, '当前未充电')
+      return stopCharging(state, state, command.now, command.cause)
+  }
+}
+
+function beginRemoteStart(
+  state: GunState,
+  now: number,
+  request: RemoteStartRequest,
+): Transition {
+  if (request.pileCode !== state.pileCode) {
+    return accepted(state, state, [send(remoteResponse(request, 0, 1))])
+  }
+  if (request.gunCode !== state.gunCode) {
+    return accepted(state, state, [send(remoteResponse(request, 0, 5))])
+  }
+  const failure = startupFailureForState(state)
+  if (failure === 'no-billing-model') {
+    return accepted(state, state, [send(remoteResponse(request, 0, 3))])
+  }
+  const attempt = startAttempt(state, {
+    source: 'remote',
+    now,
+    transactionId: request.transactionId,
+    logicalCard: request.logicalCard,
+    physicalCard: request.physicalCard,
+    vin: '',
+    balance: request.balance,
+  })
+  const withAttempt: GunState = { ...state, startAttempt: attempt }
+  if (!failure) {
+    const next = { ...withAttempt, phase: 'starting' as const }
+    return accepted(state, next, [
+      send(remoteResponse(request, 1, 0)),
+      { type: 'schedule', timer: 'startup-deadline', dueAt: now + 90_000 },
+    ])
+  }
+  const policy = remoteStartFailure(failure)
+  const failureResponse = send(
+    remoteResponse(request, 0, policy.failureReason),
+  )
+  if (
+    policy.canWaitForPlug &&
+    state.unpluggedStartPolicy === 'V16_WAIT_60_SECONDS'
+  ) {
+    return accepted(
+      state,
+      { ...withAttempt, phase: 'waiting-for-plug' },
+      [
+        failureResponse,
+        { type: 'schedule', timer: 'unplugged-window', dueAt: now + 60_000 },
+      ],
+    )
+  }
+  if (failure === 'already-charging') {
+    return accepted(state, state, [
+      failureResponse,
+      ...failedAttemptEffects(state, attempt, now, policy.stopReason),
+    ])
+  }
+  const settled = settleAttempt(withAttempt, now, policy.stopReason, [
+    failureResponse,
+  ])
+  return { ...settled, previousState: state }
+}
+
+function remoteStop(
+  state: GunState,
+  now: number,
+  request: RemoteStopRequest,
+): Transition {
+  const response = (
+    result: 0 | 1,
+    failureReason: 0 | 1 | 2 | 3,
+  ): GunEffect =>
+    send({
+      type: MessageType.REMOTE_STOP_RESPONSE,
+      body: {
+        pileCode: request.pileCode,
+        gunCode: request.gunCode,
+        result,
+        failureReason,
+      },
+    })
+  if (request.pileCode !== state.pileCode)
+    return accepted(state, state, [response(0, 1)])
+  if (request.gunCode !== state.gunCode)
+    return accepted(state, state, [response(0, 2)])
+  if (state.phase !== 'charging')
+    return accepted(state, state, [response(0, 3)])
+  return stopCharging(
+    state,
+    state,
+    now,
+    'platform-stop',
+    [response(1, 0)],
+  )
+}
+
+function beginAuthorization(
+  state: GunState,
+  now: number,
+  method: 'card' | 'vin',
+  request: PileStartRequest,
+): Transition {
+  if (request.pileCode !== state.pileCode || request.gunCode !== state.gunCode)
+    return rejected(state, '桩号或枪号不匹配')
+  const failure = startupFailureForState(state)
+  if (failure) return rejected(state, `当前不可鉴权启动：${failure}`)
+  const authAttempt: AuthAttempt = {
+    method,
+    createdAt: now,
+    request: {
+      ...request,
+      physicalCard: copyBuffer(request.physicalCard),
+      passwordMd5: copyBuffer(request.passwordMd5),
+    },
+  }
+  return accepted(
+    state,
+    { ...state, phase: 'waiting-for-auth', authAttempt },
+    [
+      send({ type: MessageType.PILE_START_REQUEST, body: authAttempt.request }),
+      { type: 'schedule', timer: 'auth-deadline', dueAt: now + state.authTimeoutMs },
+    ],
+  )
+}
+
+function authorizationResponse(
+  state: GunState,
+  now: number,
+  response: PlatformStartResponse,
+): Transition {
+  const auth = state.authAttempt
+  if (!auth || state.phase !== 'waiting-for-auth')
+    return rejected(state, '当前未等待鉴权')
+  if (response.pileCode !== state.pileCode || response.gunCode !== state.gunCode)
+    return rejected(state, '鉴权应答桩号或枪号不匹配')
+  if (response.result === 0) {
+    return accepted(
+      state,
+      { ...state, phase: 'idle', authAttempt: undefined },
+      [
+        { type: 'cancel', timer: 'auth-deadline' },
+        {
+          type: 'event',
+          event: {
+            kind: 'authorization-failed',
+            at: now,
+            detail: String(response.failureReason),
+          },
+        },
+      ],
+    )
+  }
+  if (!state.billingModel) return rejected(state, '当前无有效计费模型')
+  const attempt = startAttempt(state, {
+    source: auth.method,
+    now,
+    transactionId: response.transactionId,
+    logicalCard: response.logicalCard,
+    physicalCard: auth.request.physicalCard,
+    vin: auth.request.vin,
+    balance: response.balance,
+  })
+  return accepted(
+    state,
+    {
+      ...state,
+      phase: 'starting',
+      authAttempt: undefined,
+      startAttempt: attempt,
+    },
+    [
+      { type: 'cancel', timer: 'auth-deadline' },
+      { type: 'schedule', timer: 'startup-deadline', dueAt: now + 90_000 },
+    ],
+  )
+}
+
+function timerFired(
+  state: GunState,
+  now: number,
+  timer: GunTimer,
+): Transition {
+  if (timer === 'auth-deadline' && state.phase === 'waiting-for-auth') {
+    return accepted(
+      state,
+      { ...state, phase: 'idle', authAttempt: undefined },
+      [
+        {
+          type: 'event',
+          event: { kind: 'authorization-timeout', at: now },
+        },
+      ],
+    )
+  }
+  if (timer === 'unplugged-window' && state.phase === 'waiting-for-plug') {
+    return settleAttempt(state, now, 0x4b)
+  }
+  if (timer === 'startup-deadline' && state.phase === 'starting') {
+    return settleAttempt(state, now, 0x65, [
+      {
+        type: 'event',
+        event: { kind: 'startup-timeout', at: now },
+      },
+    ])
+  }
+  return rejected(state, '定时任务与当前状态不匹配')
+}
+
+function stopCharging(
+  effectiveState: GunState,
+  previousState: GunState,
+  now: number,
+  cause: StopCause,
+  leadingEffects: readonly GunEffect[] = [],
+): Transition {
+  const reason = GUN_STOP_REASON[cause]
+  const abnormal = ABNORMAL_STOPS.has(cause)
+  const status = abnormal ? 1 : 2
+  const protocolEffects = [
+    ...(effectiveState.pileType === 'DC'
+      ? dcStopMessages(effectiveState, abnormal)
+      : []),
+    send({
+      type: MessageType.REALTIME_DATA,
+      body: realtime(effectiveState, status),
+    }),
+  ]
+  const settled = settleAttempt(effectiveState, now, reason, [
+    ...leadingEffects,
+    { type: 'cancel', timer: 'charging-tick' },
+    ...protocolEffects,
+  ])
+  return { ...settled, previousState }
+}
