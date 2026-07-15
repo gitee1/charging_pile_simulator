@@ -4,6 +4,11 @@ import type {
   PeriodValue,
   RawRate,
 } from "../protocol/messages";
+import {
+  createLossPercent,
+  createModelCode,
+  createRawRate,
+} from "../protocol/messages";
 import type { FrozenStartAttempt } from "./clock";
 import {
   Fraction,
@@ -72,6 +77,28 @@ const RATE_FIELDS = {
   Category,
   readonly [keyof BillingModel, keyof BillingModel]
 >;
+
+export function validateBillingModel(model: BillingModel): void {
+  if (model === null || typeof model !== "object" || Array.isArray(model)) {
+    invalidBillingField("model", model);
+  }
+  createModelCode(model.modelCode);
+  for (const category of CATEGORIES) {
+    for (const field of RATE_FIELDS[category]) {
+      createRawRate(model[field] as RawRate, field);
+    }
+  }
+  createLossPercent(model.lossPercent);
+  if (
+    !Array.isArray(model.periods) ||
+    model.periods.length !== 48 ||
+    !model.periods.every(
+      (value) => Number.isInteger(value) && value >= 0 && value <= 3,
+    )
+  ) {
+    invalidBillingField("periods", model.periods);
+  }
+}
 
 function validateNonnegativeBigint(value: bigint, field: string): void {
   if (typeof value !== "bigint" || value < 0n)
@@ -204,27 +231,7 @@ export class BillingEngine {
     ) {
       invalidBillingField("initialSocPercent", input.initialSocPercent);
     }
-    const { model } = input.attempt;
-    if (
-      model.periods.length !== 48 ||
-      !model.periods.every(
-        (value) => Number.isInteger(value) && value >= 0 && value <= 3,
-      )
-    ) {
-      invalidBillingField("periods", model.periods);
-    }
-    for (const category of CATEGORIES) {
-      for (const field of RATE_FIELDS[category]) {
-        validateNonnegativeBigint(model[field] as RawRate, field);
-      }
-    }
-    if (
-      !Number.isInteger(model.lossPercent) ||
-      model.lossPercent < 0 ||
-      model.lossPercent > 100
-    ) {
-      invalidBillingField("lossPercent", model.lossPercent);
-    }
+    validateBillingModel(input.attempt.model);
 
     this.attempt = input.attempt;
     this.startSystemTimeMs = input.startSystemTimeMs;

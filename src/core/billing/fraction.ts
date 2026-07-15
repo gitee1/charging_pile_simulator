@@ -51,15 +51,23 @@ export class Fraction {
   readonly denominator: bigint;
 
   constructor(numerator: bigint, denominator: bigint) {
-    if (typeof numerator !== "bigint" || numerator < 0n) {
+    if (typeof numerator !== "bigint") {
       invalidBillingField("numerator", numerator);
     }
-    if (typeof denominator !== "bigint" || denominator <= 0n) {
+    if (typeof denominator !== "bigint" || denominator === 0n) {
       invalidBillingField("denominator", denominator);
     }
-    const divisor = greatestCommonDivisor(numerator, denominator);
-    this.numerator = numerator / divisor;
-    this.denominator = denominator / divisor;
+    const normalizedNumerator = denominator < 0n ? -numerator : numerator;
+    const normalizedDenominator = denominator < 0n ? -denominator : denominator;
+    if (normalizedNumerator < 0n) {
+      invalidBillingField("numerator", normalizedNumerator);
+    }
+    const divisor = greatestCommonDivisor(
+      normalizedNumerator,
+      normalizedDenominator,
+    );
+    this.numerator = normalizedNumerator / divisor;
+    this.denominator = normalizedDenominator / divisor;
   }
 
   add(other: Fraction): Fraction {

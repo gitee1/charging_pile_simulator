@@ -31,12 +31,17 @@ describe("Fraction", () => {
     expect(fraction.multiply(huge).roundHalfUp(1n)).toBe((huge * 3n) / 4n);
   });
 
+  it("normalizes a double-negative denominator sign before reduction", () => {
+    expect(new Fraction(-1n, -2n)).toEqual(new Fraction(1n, 2n));
+    expect(new Fraction(0n, -999n)).toEqual(new Fraction(0n, 1n));
+  });
+
   it.each([
-    [-1n, 1n, "numerator"],
+    [-1n, 2n, "numerator"],
+    [1n, -2n, "numerator"],
     [1n, 0n, "denominator"],
-    [1n, -1n, "denominator"],
   ])(
-    "rejects invalid public fraction input %s/%s",
+    "rejects a fraction that remains invalid after sign normalization: %s/%s",
     (numerator, denominator, field) => {
       expect(() => new Fraction(numerator, denominator)).toThrowError(
         expect.objectContaining({

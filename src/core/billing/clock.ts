@@ -1,4 +1,5 @@
 import { invalidBillingField } from "./fraction";
+import { validateBillingModel, type BillingModel } from "./engine";
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
@@ -65,7 +66,8 @@ export class ProtocolClock {
     this.testOffsetMs = undefined;
   }
 
-  createStartAttempt<T extends object>(model: T): FrozenStartAttempt<T> {
+  createStartAttempt(model: BillingModel): FrozenStartAttempt<BillingModel> {
+    validateBillingModel(model);
     const offsetMs = this.effectiveOffsetMs();
     const ownedModel = deepFreeze(structuredClone(model));
     const source = this.source;

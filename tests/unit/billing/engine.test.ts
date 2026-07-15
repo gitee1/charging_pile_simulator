@@ -100,6 +100,154 @@ function expectSerializedSums(
   expect(snapshot.meterEnd4).toBe(snapshot.meterStart4 + snapshot.totalEnergy4);
 }
 
+function createEngineFromAttempt(
+  attempt: ConstructorParameters<typeof BillingEngine>[0]["attempt"],
+  startSystemTimeMs: number,
+): BillingEngine {
+  return new BillingEngine({
+    attempt,
+    startSystemTimeMs,
+    meterStart4: 0n,
+    batteryCapacityWh: 100_000n,
+    initialSocPercent: 0,
+  });
+}
+
+function dirtyModel(overrides: Record<string, unknown>): BillingModel {
+  return { ...billingModel(), ...overrides } as BillingModel;
+}
+
+describe("billing model runtime validation", () => {
+  it("rejects an invalid model code at both start-attempt and engine boundaries", () => {
+    const start = localTime(9, 0);
+    const clock = new ProtocolClock(() => start);
+    const invalid = dirtyModel({ modelCode: "12x4" });
+
+    expect(() =>
+      Reflect.apply(clock.createStartAttempt, clock, [invalid]),
+    ).toThrowError(
+      expect.objectContaining({ field: "modelCode", actual: "12x4" }),
+    );
+
+    const validAttempt = clock.createStartAttempt(billingModel());
+    const bypassedAttempt = { ...validAttempt, model: invalid };
+    expect(() => createEngineFromAttempt(bypassedAttempt, start)).toThrowError(
+      expect.objectContaining({ field: "modelCode", actual: "12x4" }),
+    );
+  });
+
+  it.each([
+    "sharpElectricityRate",
+    "sharpServiceRate",
+    "peakElectricityRate",
+    "peakServiceRate",
+    "flatElectricityRate",
+    "flatServiceRate",
+    "valleyElectricityRate",
+    "valleyServiceRate",
+  ] as const)("rejects out-of-uint32 model rate field %s", (field) => {
+    const start = localTime(9, 0);
+    const clock = new ProtocolClock(() => start);
+    const actual = 0x1_0000_0000n;
+    const invalid = dirtyModel({ [field]: actual });
+
+    expect(() =>
+      Reflect.apply(clock.createStartAttempt, clock, [invalid]),
+    ).toThrowError(expect.objectContaining({ field, actual }));
+
+    const bypassedAttempt = {
+      ...clock.createStartAttempt(billingModel()),
+      model: invalid,
+    };
+    expect(() => createEngineFromAttempt(bypassedAttempt, start)).toThrowError(
+      expect.objectContaining({ field, actual }),
+    );
+  });
+
+  it.each([
+    [
+      "loss above maximum",
+      dirtyModel({ lossPercent: 101 }),
+      "lossPercent",
+      101,
+    ],
+    [
+      "invalid period category",
+      dirtyModel({ periods: [...Array<PeriodValue>(47).fill(2), 4] }),
+      "periods",
+      expect.any(Array),
+    ],
+  ])(
+    "rejects %s before creating an attempt or engine",
+    (_name, invalid, field, actual) => {
+      const start = localTime(9, 0);
+      const clock = new ProtocolClock(() => start);
+      expect(() =>
+        Reflect.apply(clock.createStartAttempt, clock, [invalid]),
+      ).toThrowError(expect.objectContaining({ field, actual }));
+
+      const bypassedAttempt = {
+        ...clock.createStartAttempt(billingModel()),
+        model: invalid,
+      };
+      expect(() =>
+        createEngineFromAttempt(bypassedAttempt, start),
+      ).toThrowError(expect.objectContaining({ field, actual }));
+    },
+  );
+
+  it.each([
+    ["null model", null, "model", null],
+    [
+      "missing periods",
+      dirtyModel({ periods: undefined }),
+      "periods",
+      undefined,
+    ],
+  ])(
+    "rejects incomplete runtime input: %s",
+    (_name, invalid, field, actual) => {
+      const start = localTime(9, 0);
+      const clock = new ProtocolClock(() => start);
+      expect(() =>
+        Reflect.apply(clock.createStartAttempt, clock, [invalid]),
+      ).toThrowError(expect.objectContaining({ field, actual }));
+
+      const bypassedAttempt = {
+        ...clock.createStartAttempt(billingModel()),
+        model: invalid,
+      };
+      expect(() =>
+        Reflect.apply(createEngineFromAttempt, undefined, [
+          bypassedAttempt,
+          start,
+        ]),
+      ).toThrowError(expect.objectContaining({ field, actual }));
+    },
+  );
+
+  it("does not mutate clock or caller model when start-attempt validation fails", () => {
+    const start = localTime(9, 0);
+    const clock = new ProtocolClock(() => start);
+    clock.updatePlatformOffset(1_000);
+    const periods = Array<PeriodValue>(48).fill(2);
+    const invalid = dirtyModel({ periods });
+    periods[17] = 4 as PeriodValue;
+
+    expect(() =>
+      Reflect.apply(clock.createStartAttempt, clock, [invalid]),
+    ).toThrowError(expect.objectContaining({ field: "periods" }));
+    expect(clock.now().getTime()).toBe(start + 1_000);
+    expect(invalid.periods).toBe(periods);
+    expect(invalid.periods[17]).toBe(4);
+  });
+
+  it("accepts a complete model built through the protocol factories", () => {
+    const start = localTime(9, 0);
+    expect(() => engineAt(start, { model: billingModel() })).not.toThrow();
+  });
+});
+
 describe("billing input and output fixed-point conversion", () => {
   it("parses power kW and voltage/current tenths without Number decimal conversion", () => {
     expect(parsePowerKilowatts("70")).toBe(70_000n);
@@ -284,96 +432,211 @@ describe("interval, clock, and state invariants", () => {
     expect(second.snapshot().buckets.valley.energy4).toBe(167n);
   });
 
-  it("handles zero duration, pause, midnight, multiple boundaries, and a large interval", () => {
-    const periods = Array.from(
-      { length: 48 },
-      (_, index) => (index % 4) as PeriodValue,
-    );
-    const start = localTime(23, 29, 0);
-    const engine = engineAt(start, { model: billingModel({ periods }) });
+  it("leaves every snapshot value unchanged for a zero-duration advance", () => {
+    const start = localTime(9, 0);
+    const engine = engineAt(start, {
+      meterStart4: 123n,
+      initialSocPercent: 42,
+    });
+    const before = engine.snapshot();
 
-    engine.advance({ systemTimeMs: start, powerWatts: 60_000n, speed: 3600 });
     engine.advance({
-      systemTimeMs: start + 60_000,
+      systemTimeMs: start,
       powerWatts: 60_000n,
       speed: 3600,
+    });
+
+    expect(engine.snapshot()).toEqual(before);
+  });
+
+  it("advances paused protocol time without metering and only meters the next active interval", () => {
+    const start = localTime(9, 0);
+    const model = billingModel({
+      rates: [0n, 0n, 0n, 0n, 100_000n, 0n, 0n, 0n],
+      lossPercent: 5,
+    });
+    const engine = engineAt(start, { model, initialSocPercent: 20 });
+
+    engine.advance({
+      systemTimeMs: start + 1_000,
+      powerWatts: 60_000n,
+      speed: 10,
       paused: true,
     });
+    const paused = engine.snapshot();
+    expect(paused.endTime.getTime()).toBe(start + 1_000);
+    expect(paused.totalEnergy4).toBe(0n);
+    expect(paused.totalLossEnergy4).toBe(0n);
+    expect(paused.totalAmount4).toBe(0n);
+    expect(paused.socPercent).toBe(20);
+
     engine.advance({
-      systemTimeMs: start + 3 * 60 * 60 * 1_000,
-      powerWatts: 1n,
+      systemTimeMs: start + 2_000,
+      powerWatts: 60_000n,
+      speed: 1,
+    });
+    const active = engine.snapshot();
+    expect(active.endTime.getTime()).toBe(start + 2_000);
+    expect(active.totalEnergy4).toBe(167n);
+    expect(active.totalLossEnergy4).toBe(175n);
+    expect(active.totalAmount4).toBe(175n);
+  });
+
+  it("splits a hand-calculated midnight interval at every half-hour boundary", () => {
+    const periods = Array<PeriodValue>(48).fill(0);
+    periods[46] = 0;
+    periods[47] = 1;
+    periods[0] = 2;
+    periods[1] = 3;
+    const start = localTime(23, 29, 59, 500);
+    const engine = engineAt(start, { model: billingModel({ periods }) });
+
+    engine.advance({
+      systemTimeMs: start + 60 * 60 * 1_000 + 1_000,
+      powerWatts: 3_600n,
       speed: 1,
     });
     const snapshot = engine.snapshot();
 
-    expect(snapshot.totalEnergy4).toBeGreaterThan(0n);
-    expect(
-      CATEGORIES.filter((key) => snapshot.buckets[key].energy4 > 0n).length,
-    ).toBe(4);
+    expect(snapshot.buckets.sharp.energy4).toBe(5n);
+    expect(snapshot.buckets.peak.energy4).toBe(18_000n);
+    expect(snapshot.buckets.flat.energy4).toBe(18_000n);
+    expect(snapshot.buckets.valley.energy4).toBe(5n);
+    expect(snapshot.totalEnergy4).toBe(36_010n);
     expect(snapshot.endTime.getDate()).not.toBe(snapshot.startTime.getDate());
-    expectSerializedSums(snapshot);
   });
 
-  it.each([
-    [0n, 1, 0n],
-    [60_000n, 1, 167n],
-    [60_000n, 3600, 600_000n],
-  ])(
-    "handles power %s W and speed %i deterministically",
-    (powerWatts, speed, expectedEnergy4) => {
-      const start = localTime(12, 0);
-      const engine = engineAt(start);
-      engine.advance({ systemTimeMs: start + 1_000, powerWatts, speed });
-      expect(engine.snapshot().totalEnergy4).toBe(expectedEnergy4);
-    },
-  );
+  it("keeps all metering values unchanged at zero power while protocol time advances", () => {
+    const start = localTime(12, 0);
+    const engine = engineAt(start, { initialSocPercent: 30 });
+    engine.advance({
+      systemTimeMs: start + 1_000,
+      powerWatts: 0n,
+      speed: 3600,
+    });
+    const snapshot = engine.snapshot();
+    expect(snapshot.endTime.getTime()).toBe(start + 1_000);
+    expect(snapshot.totalEnergy4).toBe(0n);
+    expect(snapshot.totalLossEnergy4).toBe(0n);
+    expect(snapshot.totalAmount4).toBe(0n);
+    expect(snapshot.socPercent).toBe(30);
+  });
 
-  it.each([0, 100])(
-    "preserves serialized sums at loss boundary %i percent",
-    (lossPercent) => {
-      const start = localTime(12, 0);
-      const model = billingModel({
-        lossPercent,
-        rates: [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n],
-      });
-      const engine = engineAt(start, { model, meterStart4: 50_000n });
-      engine.advance({
-        systemTimeMs: start + 1_000,
-        powerWatts: 60_000n,
-        speed: 1,
-      });
-      expectSerializedSums(engine.snapshot());
-    },
-  );
+  it("meters speed 3600 as an exact 3600-fold ratio to speed 1", () => {
+    const start = localTime(12, 0);
+    const speedOne = engineAt(start);
+    const speedMaximum = engineAt(start);
+    speedOne.advance({
+      systemTimeMs: start + 1_000,
+      powerWatts: 3_600n,
+      speed: 1,
+    });
+    speedMaximum.advance({
+      systemTimeMs: start + 1_000,
+      powerWatts: 3_600n,
+      speed: 3600,
+    });
+    expect(speedOne.snapshot().totalEnergy4).toBe(10n);
+    expect(speedMaximum.snapshot().totalEnergy4).toBe(36_000n);
+  });
 
-  it("rejects invalid speed and reverse time atomically without changing the snapshot", () => {
+  it("serializes zero amount for every bucket when all rates are zero", () => {
     const start = localTime(12, 0);
     const engine = engineAt(start);
     engine.advance({
       systemTimeMs: start + 1_000,
-      powerWatts: 1_000n,
+      powerWatts: 60_000n,
       speed: 1,
     });
-    const before = engine.snapshot();
+    const snapshot = engine.snapshot();
+    expect(CATEGORIES.map((key) => snapshot.buckets[key].amount4)).toEqual([
+      0n,
+      0n,
+      0n,
+      0n,
+    ]);
+    expect(snapshot.totalAmount4).toBe(0n);
+  });
 
-    expect(() =>
+  it("makes each serialized loss energy equal raw energy at zero loss", () => {
+    const periods = Array.from(
+      { length: 48 },
+      (_, index) => (index % 4) as PeriodValue,
+    );
+    const start = localTime(0, 0);
+    const engine = engineAt(start, {
+      model: billingModel({ periods, lossPercent: 0 }),
+    });
+    engine.advance({
+      systemTimeMs: start + 2 * 60 * 60 * 1_000,
+      powerWatts: 3_600n,
+      speed: 1,
+    });
+    const snapshot = engine.snapshot();
+    for (const key of CATEGORIES) {
+      expect(snapshot.buckets[key].lossEnergy4).toBe(
+        snapshot.buckets[key].energy4,
+      );
+    }
+  });
+
+  it("serializes exactly twice the raw energy at 100 percent loss", () => {
+    const start = localTime(12, 0);
+    const engine = engineAt(start, {
+      model: billingModel({ lossPercent: 100 }),
+    });
+    engine.advance({
+      systemTimeMs: start + 60_000,
+      powerWatts: 60_000n,
+      speed: 1,
+    });
+    const snapshot = engine.snapshot();
+    expect(snapshot.buckets.flat.energy4).toBe(10_000n);
+    expect(snapshot.buckets.flat.lossEnergy4).toBe(20_000n);
+    expect(snapshot.totalLossEnergy4).toBe(20_000n);
+  });
+
+  it.each([
+    [
+      "speed above maximum",
+      { systemTimeOffset: 2_000, powerWatts: 1_000n, speed: 3601 },
+    ],
+    ["negative power", { systemTimeOffset: 2_000, powerWatts: -1n, speed: 1 }],
+    ["reverse time", { systemTimeOffset: 500, powerWatts: 1_000n, speed: 1 }],
+    [
+      "non-boolean paused",
+      { systemTimeOffset: 2_000, powerWatts: 1_000n, speed: 1, paused: 1 },
+    ],
+  ])(
+    "rejects %s atomically without advancing the last time",
+    (_name, invalid) => {
+      const start = localTime(12, 0);
+      const engine = engineAt(start);
       engine.advance({
-        systemTimeMs: start + 2_000,
-        powerWatts: 1_000n,
-        speed: 0,
-      }),
-    ).toThrowError(expect.objectContaining({ field: "speed", actual: 0 }));
-    expect(() =>
-      engine.advance({
-        systemTimeMs: start + 500,
+        systemTimeMs: start + 1_000,
         powerWatts: 1_000n,
         speed: 1,
-      }),
-    ).toThrowError(
-      expect.objectContaining({ field: "systemTimeMs", actual: start + 500 }),
-    );
-    expect(engine.snapshot()).toEqual(before);
-  });
+      });
+      const before = engine.snapshot();
+
+      expect(() =>
+        Reflect.apply(engine.advance, engine, [
+          {
+            systemTimeMs: start + invalid.systemTimeOffset,
+            powerWatts: invalid.powerWatts,
+            speed: invalid.speed,
+            ...("paused" in invalid ? { paused: invalid.paused } : {}),
+          },
+        ]),
+      ).toThrowError(
+        expect.objectContaining({
+          category: "billing",
+          code: "INVALID_FIELD",
+        }),
+      );
+      expect(engine.snapshot()).toEqual(before);
+    },
+  );
 
   it("keeps SOC and order time monotonic for deterministic generated nonnegative inputs", () => {
     let seed = 0x1234_5678;
