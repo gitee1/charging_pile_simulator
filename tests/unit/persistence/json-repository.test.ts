@@ -7,6 +7,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -384,6 +385,81 @@ describe("JsonRepository", () => {
     ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("preserves a failed atomic-write temp when reporting rename-preparation and cleanup failures", async () => {
+    const root = await temporaryRoot();
+    const writeFailure = new Error("before rename failed");
+    const cleanupFailure = new Error("temp cleanup failed");
+    const temporary = path.join(
+      root,
+      `config.json.${process.pid}.cleanup-proof.tmp`,
+    );
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      temporaryTokenFactory: () => "cleanup-proof",
+      hooks: {
+        beforeRename: () => {
+          throw writeFailure;
+        },
+      },
+      fileSystem: {
+        rm: async () => {
+          throw cleanupFailure;
+        },
+      },
+    });
+
+    const failure = await repository
+      .save({ schemaVersion: 1, value: "not-saved" })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/原子写入/u),
+      cause: expect.any(AggregateError),
+    });
+    expect(
+      ((failure as PersistenceError).cause as AggregateError).errors,
+    ).toEqual([writeFailure, cleanupFailure]);
+    expect(await readFile(temporary, "utf8")).toContain('"not-saved"');
+  });
+
+  it("preserves temp write and handle-close failures together", async () => {
+    const root = await temporaryRoot();
+    const writeFailure = new Error("write failed");
+    const closeFailure = new Error("close failed");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        open: async (file, flags) =>
+          flags === "wx"
+            ? ({
+                writeFile: async () => {
+                  throw writeFailure;
+                },
+                close: async () => {
+                  throw closeFailure;
+                },
+              } as unknown as Awaited<ReturnType<typeof open>>)
+            : open(file, flags),
+      },
+    });
+
+    const failure = await repository
+      .save({ schemaVersion: 1, value: "not-saved" })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/原子写入/u),
+      cause: expect.any(AggregateError),
+    });
+    expect(
+      ((failure as PersistenceError).cause as AggregateError).errors,
+    ).toEqual([writeFailure, closeFailure]);
+  });
+
   it("rejects target and backup symlinks before following them", async () => {
     const root = await temporaryRoot();
     const target = path.join(root, "config.json");
@@ -511,6 +587,94 @@ describe("JsonRepository", () => {
     });
     await expect(repository.load()).rejects.toBeInstanceOf(PersistenceError);
     expect(handleReads).toBe(0);
+  });
+
+  it("preserves identity and read-handle close failures together", async () => {
+    const root = await temporaryRoot();
+    const closeFailure = new Error("close failed");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async () => ({
+          dev: 1,
+          ino: 10,
+          size: 32,
+          isFile: () => true,
+          isSymbolicLink: () => false,
+        }),
+        open: async () =>
+          ({
+            stat: async () => ({
+              dev: 2,
+              ino: 20,
+              size: 32,
+              isFile: () => true,
+              isSymbolicLink: () => false,
+            }),
+            close: async () => {
+              throw closeFailure;
+            },
+          }) as never,
+      },
+    });
+
+    const failure = await repository.load().catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/读取.*关闭读取句柄/u),
+      cause: expect.any(AggregateError),
+    });
+    const causes = (failure as PersistenceError).cause as AggregateError;
+    expect(causes.errors).toEqual([
+      expect.objectContaining({
+        cause: expect.objectContaining({ code: "FILE_IDENTITY_CHANGED" }),
+      }),
+      expect.objectContaining({ cause: closeFailure }),
+    ]);
+  });
+
+  it("reports a read-handle close failure after a successful read", async () => {
+    const root = await temporaryRoot();
+    const closeFailure = new Error("close failed");
+    const content = Buffer.from('{"schemaVersion":1,"value":"valid"}');
+    let offset = 0;
+    const identity = {
+      dev: 1,
+      ino: 10,
+      size: content.length,
+      isFile: () => true,
+      isSymbolicLink: () => false,
+    };
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async () => identity,
+        open: async () =>
+          ({
+            stat: async () => identity,
+            read: async (buffer: Buffer) => {
+              if (offset >= content.length) return { bytesRead: 0, buffer };
+              content.copy(buffer, 0, offset);
+              const bytesRead = content.length - offset;
+              offset = content.length;
+              return { bytesRead, buffer };
+            },
+            close: async () => {
+              throw closeFailure;
+            },
+          }) as never,
+      },
+    });
+
+    await expect(repository.load()).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/关闭读取句柄/u),
+      cause: closeFailure,
+    });
   });
 
   it("bounds handle reads when a file grows after its initial stat", async () => {
@@ -756,6 +920,47 @@ describe("JsonRepository", () => {
       "lock released",
       "gate released",
     ]);
+  });
+
+  it("captures a named-pipe operational error until gate release", async () => {
+    const root = await temporaryRoot();
+    const operationalFailure = new Error("pipe failed while held");
+    let closeCalls = 0;
+    const server = Object.assign(new EventEmitter(), {
+      listen: () => {
+        queueMicrotask(() => server.emit("listening"));
+        return server;
+      },
+      close: (callback: (error?: Error) => void) => {
+        closeCalls += 1;
+        queueMicrotask(() => callback());
+        return server;
+      },
+    });
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      platform: "win32",
+      gateServerFactory: () => server as never,
+      crossProcessLock: async () => async () => undefined,
+      hooks: {
+        beforeRename: (_temporary, target) => {
+          if (target.endsWith("config.json"))
+            server.emit("error", operationalFailure);
+        },
+      },
+    });
+
+    await expect(
+      repository.save({ schemaVersion: 1, value: "saved" }),
+    ).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/释放跨进程锁获取门/u),
+      cause: operationalFailure,
+    });
+    expect(closeCalls).toBe(1);
+    expect(server.listenerCount("error")).toBe(0);
   });
 
   it("wraps serialization failures with a Chinese action, path, and cause", async () => {

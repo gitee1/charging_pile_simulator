@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, realpath as realpathCallback } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import type { Server, Socket } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -32,6 +33,7 @@ type CrossProcessLock = (
   options: LockOptions,
 ) => Promise<Release>;
 type AcquisitionGate = (target: string) => Promise<Release>;
+type GateServerFactory = (listener: (socket: Socket) => void) => Server;
 
 interface FileStats {
   readonly dev?: number | bigint;
@@ -89,33 +91,61 @@ function acquisitionGateName(target: string): string {
   return `\\\\.\\pipe\\ykc-json-repository-${digest}`;
 }
 
-async function acquireWindowsAcquisitionGate(target: string): Promise<Release> {
+async function acquireWindowsAcquisitionGate(
+  target: string,
+  serverFactory: GateServerFactory,
+): Promise<Release> {
   const gate = acquisitionGateName(target);
   const deadline = Date.now() + ACQUISITION_GATE_TIMEOUT_MS;
   for (;;) {
-    const server = createServer((socket) => socket.destroy());
+    const server = serverFactory((socket) => socket.destroy());
+    let operationalFailure: unknown;
+    const onOperationalError = (error: Error): void => {
+      operationalFailure ??= error;
+    };
     const acquired = await new Promise<boolean>((resolve, reject) => {
-      const onError = (error: Error): void => {
+      const onAcquisitionError = (error: Error): void => {
         server.off("listening", onListening);
         if (isNodeError(error) && error.code === "EADDRINUSE") resolve(false);
         else reject(error);
       };
       const onListening = (): void => {
-        server.off("error", onError);
+        server.off("error", onAcquisitionError);
+        server.on("error", onOperationalError);
         resolve(true);
       };
-      server.once("error", onError);
+      server.once("error", onAcquisitionError);
       server.once("listening", onListening);
-      server.listen({ path: gate, exclusive: true });
+      try {
+        server.listen({ path: gate, exclusive: true });
+      } catch (error) {
+        server.off("error", onAcquisitionError);
+        server.off("listening", onListening);
+        reject(error);
+      }
     });
     if (acquired)
-      return () =>
-        new Promise<void>((resolve, reject) => {
-          server.close((error) => {
-            if (error) reject(error);
-            else resolve();
+      return async () => {
+        let closeFailure: unknown;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            server.close((error) => {
+              if (error) reject(error);
+              else resolve();
+            });
           });
-        });
+        } catch (error) {
+          closeFailure = error;
+        }
+        server.off("error", onOperationalError);
+        if (operationalFailure !== undefined && closeFailure !== undefined)
+          throw new AggregateError(
+            [operationalFailure, closeFailure],
+            "命名管道运行和关闭均失败",
+          );
+        if (operationalFailure !== undefined) throw operationalFailure;
+        if (closeFailure !== undefined) throw closeFailure;
+      };
     if (Date.now() >= deadline)
       throw Object.assign(new Error(`等待跨进程锁获取门超时 ${gate}`), {
         code: "GATE_TIMEOUT",
@@ -144,6 +174,7 @@ export interface JsonRepositoryOptions<S extends z.ZodType> {
   temporaryTokenFactory?: () => string;
   crossProcessLock?: CrossProcessLock;
   acquisitionGate?: AcquisitionGate;
+  gateServerFactory?: GateServerFactory;
   fileSystem?: Partial<RepositoryFileSystem>;
 }
 
@@ -216,7 +247,11 @@ export class JsonRepository<S extends z.ZodType> {
     this.#acquisitionGate =
       options.acquisitionGate ??
       (this.#platform === "win32"
-        ? acquireWindowsAcquisitionGate
+        ? (target) =>
+            acquireWindowsAcquisitionGate(
+              target,
+              options.gateServerFactory ?? createServer,
+            )
         : noAcquisitionGate);
     this.#fileSystem = { ...defaultFileSystem, ...options.fileSystem };
   }
@@ -433,6 +468,8 @@ export class JsonRepository<S extends z.ZodType> {
       if (isNodeError(error) && error.code === "ENOENT") return null;
       throw this.#failure(`${action}时打开`, error);
     }
+    let content: string | undefined;
+    let readFailure: unknown;
     try {
       const handleStats = await handle.stat();
       if (!handleStats.isFile())
@@ -475,15 +512,27 @@ export class JsonRepository<S extends z.ZodType> {
           });
         chunks.push(buffer.subarray(0, bytesRead));
       }
-      return Buffer.concat(chunks, total).toString("utf8");
+      content = Buffer.concat(chunks, total).toString("utf8");
     } catch (error) {
-      if (error instanceof PersistenceError) throw error;
-      throw this.#failure(action, error);
-    } finally {
-      await handle
-        .close()
-        .catch((error) => Promise.reject(this.#failure("关闭读取句柄", error)));
+      readFailure =
+        error instanceof PersistenceError
+          ? error
+          : this.#failure(action, error);
     }
+    let closeFailure: unknown;
+    try {
+      await handle.close();
+    } catch (error) {
+      closeFailure = this.#failure("关闭读取句柄", error);
+    }
+    if (readFailure !== undefined && closeFailure !== undefined)
+      throw this.#failure(
+        `${action}并关闭读取句柄`,
+        new AggregateError([readFailure, closeFailure], "读取和关闭句柄均失败"),
+      );
+    if (readFailure !== undefined) throw readFailure;
+    if (closeFailure !== undefined) throw closeFailure;
+    return content ?? "";
   }
 
   #parse(content: string): z.output<S> {
@@ -563,20 +612,37 @@ export class JsonRepository<S extends z.ZodType> {
         });
       await handle.writeFile(content, "utf8");
       await handle.sync();
-      await handle.close();
+      const completedHandle = handle;
       handle = undefined;
+      await completedHandle.close();
       await this.#beforeRename?.(temporary, target);
       await this.#assertWriteTarget(target);
       await this.#fileSystem.rename(temporary, target);
       temporary = undefined;
       await this.#syncParentDirectory();
     } catch (error) {
-      if (handle) await handle.close().catch(() => undefined);
+      const cleanupFailures: unknown[] = [];
+      if (handle)
+        try {
+          await handle.close();
+        } catch (cleanupFailure) {
+          cleanupFailures.push(cleanupFailure);
+        }
       if (temporary)
-        await this.#fileSystem
-          .rm(temporary, { force: true })
-          .catch(() => undefined);
-      throw this.#failure("原子写入", error);
+        try {
+          await this.#fileSystem.rm(temporary, { force: true });
+        } catch (cleanupFailure) {
+          cleanupFailures.push(cleanupFailure);
+        }
+      throw this.#failure(
+        "原子写入",
+        cleanupFailures.length === 0
+          ? error
+          : new AggregateError(
+              [error, ...cleanupFailures],
+              "原子写入和临时资源清理均失败",
+            ),
+      );
     }
   }
 
