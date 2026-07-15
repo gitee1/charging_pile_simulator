@@ -279,6 +279,9 @@ describe("JsonRepository", () => {
     "name/child.json",
     "name\\child.json",
     "C:\\escape.json",
+    "config.json.",
+    "config.json ",
+    "normal. ",
   ])("rejects unsafe repository filename %j", async (fileName) => {
     const root = await temporaryRoot();
     expect(

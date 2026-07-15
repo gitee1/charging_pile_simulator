@@ -14,29 +14,6 @@ export class CsvFormatError extends Error {
   }
 }
 
-export const PILE_DEFAULTS = {
-  pileType: "DC",
-  gunCount: 2,
-  protocolVersion: 16,
-  programVersion: "V1.0",
-  networkType: "SIM",
-  simNumber: "",
-  carrier: "OTHER",
-  host: "127.0.0.1",
-  port: 9000,
-  loginTimeout: 10,
-  authTimeout: 30,
-  heartbeatInterval: 10,
-  idleRealtimeInterval: 300,
-  chargingRealtimeInterval: 15,
-  bmsInterval: 15,
-  reconnectDelays: [1, 2, 5, 10, 30],
-  disconnectPolicy: "CONTINUE_LOCAL_CHARGING",
-  unpluggedStartPolicy: "V16_WAIT_60_SECONDS",
-  billRetryPolicy: "THIRTY_SECOND_THREE_RETRIES",
-  defaultScenarioId: "normal",
-} as const;
-
 type FieldControl = "text" | "number" | "select" | "number-list";
 interface PileFieldDescriptor {
   key: string;
@@ -46,152 +23,6 @@ interface PileFieldDescriptor {
   range?: readonly [number, number];
   options?: readonly string[];
 }
-
-const PILE_DESCRIPTOR_METADATA = [
-  { key: "pileCode", label: "桩号", control: "text" },
-  {
-    key: "pileType",
-    label: "桩类型",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.pileType,
-    options: ["AC", "DC"],
-  },
-  {
-    key: "gunCount",
-    label: "枪数量",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.gunCount,
-    range: [1, 8],
-  },
-  {
-    key: "protocolVersion",
-    label: "协议版本",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.protocolVersion,
-    range: [10, 99],
-  },
-  {
-    key: "programVersion",
-    label: "程序版本",
-    control: "text",
-    defaultValue: PILE_DEFAULTS.programVersion,
-    range: [1, 8],
-  },
-  {
-    key: "networkType",
-    label: "网络类型",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.networkType,
-    options: ["SIM", "LAN", "WAN", "OTHER"],
-  },
-  {
-    key: "simNumber",
-    label: "SIM卡号",
-    control: "text",
-    defaultValue: PILE_DEFAULTS.simNumber,
-    range: [0, 20],
-  },
-  {
-    key: "carrier",
-    label: "运营商",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.carrier,
-    options: ["MOBILE", "TELECOM", "UNICOM", "OTHER"],
-  },
-  {
-    key: "host",
-    label: "平台主机",
-    control: "text",
-    defaultValue: PILE_DEFAULTS.host,
-  },
-  {
-    key: "port",
-    label: "平台端口",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.port,
-    range: [1, 65535],
-  },
-  {
-    key: "loginTimeout",
-    label: "登录应答超时",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.loginTimeout,
-    range: [1, 60],
-  },
-  {
-    key: "authTimeout",
-    label: "鉴权应答超时",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.authTimeout,
-    range: [1, 120],
-  },
-  {
-    key: "heartbeatInterval",
-    label: "心跳周期",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.heartbeatInterval,
-    range: [1, 300],
-  },
-  {
-    key: "idleRealtimeInterval",
-    label: "空闲实时数据周期",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.idleRealtimeInterval,
-    range: [1, 3600],
-  },
-  {
-    key: "chargingRealtimeInterval",
-    label: "充电实时数据周期",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.chargingRealtimeInterval,
-    range: [1, 300],
-  },
-  {
-    key: "bmsInterval",
-    label: "BMS数据周期",
-    control: "number",
-    defaultValue: PILE_DEFAULTS.bmsInterval,
-    range: [1, 300],
-  },
-  {
-    key: "reconnectDelays",
-    label: "重连退避",
-    control: "number-list",
-    defaultValue: PILE_DEFAULTS.reconnectDelays,
-    range: [1, 300],
-  },
-  {
-    key: "disconnectPolicy",
-    label: "充电断网策略",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.disconnectPolicy,
-    options: ["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"],
-  },
-  {
-    key: "unpluggedStartPolicy",
-    label: "未插枪启动策略",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.unpluggedStartPolicy,
-    options: ["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"],
-  },
-  {
-    key: "billRetryPolicy",
-    label: "账单重试策略",
-    control: "select",
-    defaultValue: PILE_DEFAULTS.billRetryPolicy,
-    options: [
-      "THIRTY_SECOND_THREE_RETRIES",
-      "FIVE_MINUTE_ONCE",
-      "COMBINED_COMPATIBLE",
-    ],
-  },
-  {
-    key: "defaultScenarioId",
-    label: "默认充电场景",
-    control: "text",
-    defaultValue: PILE_DEFAULTS.defaultScenarioId,
-  },
-] as const satisfies readonly PileFieldDescriptor[];
 
 const integerRange = (minimum: number, maximum: number) =>
   z.number().int().min(minimum).max(maximum);
@@ -221,104 +52,170 @@ function validHost(host: string): boolean {
     );
 }
 
-const reconnectSchema = z.array(integerRange(1, 300)).min(1).max(10);
-function pileFieldSchema(key: string): z.ZodType {
-  switch (key) {
-    case "pileCode":
-      return z.string().regex(/^\d{14}$/);
-    case "pileType":
-      return z.enum(["AC", "DC"]).default(PILE_DEFAULTS.pileType);
-    case "gunCount":
-      return integerRange(1, 8).default(PILE_DEFAULTS.gunCount);
-    case "protocolVersion":
-      return integerRange(10, 99).default(PILE_DEFAULTS.protocolVersion);
-    case "programVersion":
-      return printableAscii.default(PILE_DEFAULTS.programVersion);
-    case "networkType":
-      return z
-        .enum(["SIM", "LAN", "WAN", "OTHER"])
-        .default(PILE_DEFAULTS.networkType);
-    case "simNumber":
-      return z
-        .string()
-        .regex(/^\d{0,20}$/)
-        .default(PILE_DEFAULTS.simNumber);
-    case "carrier":
-      return z
-        .enum(["MOBILE", "TELECOM", "UNICOM", "OTHER"])
-        .default(PILE_DEFAULTS.carrier);
-    case "host":
-      return z
-        .string()
-        .refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名")
-        .default(PILE_DEFAULTS.host);
-    case "port":
-      return integerRange(1, 65535).default(PILE_DEFAULTS.port);
-    case "loginTimeout":
-      return integerRange(1, 60).default(PILE_DEFAULTS.loginTimeout);
-    case "authTimeout":
-      return integerRange(1, 120).default(PILE_DEFAULTS.authTimeout);
-    case "heartbeatInterval":
-      return integerRange(1, 300).default(PILE_DEFAULTS.heartbeatInterval);
-    case "idleRealtimeInterval":
-      return integerRange(1, 3600).default(PILE_DEFAULTS.idleRealtimeInterval);
-    case "chargingRealtimeInterval":
-      return integerRange(1, 300).default(
-        PILE_DEFAULTS.chargingRealtimeInterval,
-      );
-    case "bmsInterval":
-      return integerRange(1, 300).default(PILE_DEFAULTS.bmsInterval);
-    case "reconnectDelays":
-      return reconnectSchema.default([...PILE_DEFAULTS.reconnectDelays]);
-    case "disconnectPolicy":
-      return z
-        .enum(["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"])
-        .default(PILE_DEFAULTS.disconnectPolicy);
-    case "unpluggedStartPolicy":
-      return z
-        .enum(["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"])
-        .default(PILE_DEFAULTS.unpluggedStartPolicy);
-    case "billRetryPolicy":
-      return z
-        .enum([
-          "THIRTY_SECOND_THREE_RETRIES",
-          "FIVE_MINUTE_ONCE",
-          "COMBINED_COMPATIBLE",
-        ])
-        .default(PILE_DEFAULTS.billRetryPolicy);
-    case "defaultScenarioId":
-      return z
-        .string()
-        .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
-        .default(PILE_DEFAULTS.defaultScenarioId);
-    default:
-      throw new Error(`未知桩配置字段 ${key}`);
-  }
+interface PileFieldDefinition extends PileFieldDescriptor {
+  schema: z.ZodType;
+  defaultFactory?: () => unknown;
+}
+function customField(
+  key: string,
+  label: string,
+  control: FieldControl,
+  schema: z.ZodType,
+  metadata: Pick<PileFieldDescriptor, "range"> = {},
+  defaultFactory?: () => unknown,
+): PileFieldDefinition {
+  return {
+    key,
+    label,
+    control,
+    ...metadata,
+    schema: defaultFactory ? schema.default(defaultFactory) : schema,
+    defaultFactory,
+  };
+}
+function numberField(
+  key: string,
+  label: string,
+  minimum: number,
+  maximum: number,
+  defaultValue: number,
+): PileFieldDefinition {
+  return customField(
+    key,
+    label,
+    "number",
+    integerRange(minimum, maximum),
+    { range: [minimum, maximum] },
+    () => defaultValue,
+  );
+}
+function enumField(
+  key: string,
+  label: string,
+  options: readonly [string, ...string[]],
+  defaultValue: string,
+): PileFieldDefinition {
+  return {
+    key,
+    label,
+    control: "select",
+    options,
+    schema: z.enum(options).default(() => defaultValue),
+    defaultFactory: () => defaultValue,
+  };
 }
 
-const PILE_FIELD_DEFINITIONS = PILE_DESCRIPTOR_METADATA.map((metadata) => ({
-  ...metadata,
-  schema: pileFieldSchema(metadata.key),
-}));
+const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
+  customField("pileCode", "桩号", "text", z.string().regex(/^\d{14}$/)),
+  enumField("pileType", "桩类型", ["AC", "DC"], "DC"),
+  numberField("gunCount", "枪数量", 1, 8, 2),
+  numberField("protocolVersion", "协议版本", 10, 99, 16),
+  customField(
+    "programVersion",
+    "程序版本",
+    "text",
+    printableAscii,
+    { range: [1, 8] },
+    () => "V1.0",
+  ),
+  enumField("networkType", "网络类型", ["SIM", "LAN", "WAN", "OTHER"], "SIM"),
+  customField(
+    "simNumber",
+    "SIM卡号",
+    "text",
+    z.string().regex(/^\d{0,20}$/),
+    { range: [0, 20] },
+    () => "",
+  ),
+  enumField(
+    "carrier",
+    "运营商",
+    ["MOBILE", "TELECOM", "UNICOM", "OTHER"],
+    "OTHER",
+  ),
+  customField(
+    "host",
+    "平台主机",
+    "text",
+    z.string().refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名"),
+    {},
+    () => "127.0.0.1",
+  ),
+  numberField("port", "平台端口", 1, 65535, 9000),
+  numberField("loginTimeout", "登录应答超时", 1, 60, 10),
+  numberField("authTimeout", "鉴权应答超时", 1, 120, 30),
+  numberField("heartbeatInterval", "心跳周期", 1, 300, 10),
+  numberField("idleRealtimeInterval", "空闲实时数据周期", 1, 3600, 300),
+  numberField("chargingRealtimeInterval", "充电实时数据周期", 1, 300, 15),
+  numberField("bmsInterval", "BMS数据周期", 1, 300, 15),
+  customField(
+    "reconnectDelays",
+    "重连退避",
+    "number-list",
+    z.array(integerRange(1, 300)).min(1).max(10),
+    { range: [1, 300] },
+    () => [1, 2, 5, 10, 30],
+  ),
+  enumField(
+    "disconnectPolicy",
+    "充电断网策略",
+    ["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"],
+    "CONTINUE_LOCAL_CHARGING",
+  ),
+  enumField(
+    "unpluggedStartPolicy",
+    "未插枪启动策略",
+    ["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"],
+    "V16_WAIT_60_SECONDS",
+  ),
+  enumField(
+    "billRetryPolicy",
+    "账单重试策略",
+    ["THIRTY_SECOND_THREE_RETRIES", "FIVE_MINUTE_ONCE", "COMBINED_COMPATIBLE"],
+    "THIRTY_SECOND_THREE_RETRIES",
+  ),
+  customField(
+    "defaultScenarioId",
+    "默认充电场景",
+    "text",
+    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+    {},
+    () => "normal",
+  ),
+];
+
+function defaultObject(): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const field of PILE_FIELD_DEFINITIONS)
+    if (field.defaultFactory)
+      Object.defineProperty(result, field.key, {
+        enumerable: true,
+        get: field.defaultFactory,
+      });
+  return result;
+}
+export const PILE_DEFAULTS = defaultObject() as {
+  protocolVersion: number;
+  reconnectDelays: number[];
+  [key: string]: unknown;
+};
 export const PILE_FIELD_DESCRIPTORS: readonly PileFieldDescriptor[] =
   PILE_FIELD_DEFINITIONS.map((field) => {
-    const metadata: PileFieldDescriptor = field;
-    return {
-      key: metadata.key,
-      label: metadata.label,
-      control: metadata.control,
-      ...(metadata.defaultValue === undefined
-        ? {}
-        : { defaultValue: metadata.defaultValue }),
-      ...(metadata.range === undefined ? {} : { range: metadata.range }),
-      ...(metadata.options === undefined ? {} : { options: metadata.options }),
+    const descriptor: PileFieldDescriptor = {
+      key: field.key,
+      label: field.label,
+      control: field.control,
+      ...(field.range ? { range: field.range } : {}),
+      ...(field.options ? { options: field.options } : {}),
     };
+    if (field.defaultFactory)
+      Object.defineProperty(descriptor, "defaultValue", {
+        enumerable: true,
+        get: field.defaultFactory,
+      });
+    return descriptor;
   });
-export const DEFAULT_PILE_CONFIG = Object.fromEntries(
-  PILE_FIELD_DEFINITIONS.filter((field) => "defaultValue" in field).map(
-    (field) => [field.key, field.defaultValue],
-  ),
-);
+export const DEFAULT_PILE_CONFIG = defaultObject();
 
 interface PileInput {
   pileCode: string;
@@ -384,15 +281,93 @@ const protocolUintText = (maximum: bigint) =>
     .string()
     .regex(/^\d+$/)
     .refine((text) => BigInt(text) <= maximum);
+const protocolSignedText = (minimum: bigint, maximum: bigint) =>
+  z
+    .string()
+    .regex(/^-?\d+$/)
+    .refine(
+      (text) =>
+        !/^-0+$/.test(text) &&
+        BigInt(text) >= minimum &&
+        BigInt(text) <= maximum,
+    );
+const fixedHex = (bytes: number) =>
+  z.string().regex(new RegExp(`^[0-9a-fA-F]{${bytes * 2}}$`));
+const bmsHandshakeSchema = z
+  .object({
+    bmsProtocolVersion: fixedHex(3),
+    batteryType: z.union([
+      z.literal(1),
+      z.literal(2),
+      z.literal(3),
+      z.literal(4),
+      z.literal(5),
+      z.literal(6),
+      z.literal(7),
+      z.literal(8),
+      z.literal(255),
+    ]),
+    ratedCapacityTenthsAh: protocolUintText(65535n),
+    ratedTotalVoltageTenths: protocolUintText(65535n),
+    manufacturer: z.string().regex(/^[\x20-\x7e]{0,4}$/),
+    batteryPackSerial: fixedHex(4),
+    manufactureYear: integerRange(1985, 2235),
+    manufactureMonth: integerRange(1, 12),
+    manufactureDay: integerRange(1, 31),
+    chargeCount: protocolUintText(0xffffffn),
+    property: z.union([z.literal(0), z.literal(1)]),
+    vin: z
+      .string()
+      .refine(
+        (text) =>
+          text === "" || (text.length === 17 && /^[\x20-\x7e]+$/.test(text)),
+      ),
+    softwareVersion: fixedHex(8),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const date = new Date(
+      Date.UTC(
+        value.manufactureYear,
+        value.manufactureMonth - 1,
+        value.manufactureDay,
+      ),
+    );
+    if (
+      date.getUTCFullYear() !== value.manufactureYear ||
+      date.getUTCMonth() !== value.manufactureMonth - 1 ||
+      date.getUTCDate() !== value.manufactureDay
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["manufactureDay"],
+        message: "生产日期无效",
+      });
+  });
+const bmsParametersSchema = z
+  .object({
+    maxCellVoltageHundredths: protocolUintText(2400n),
+    maxChargeCurrentTenths: protocolSignedText(-4000n, 61535n),
+    nominalEnergyTenths: protocolUintText(10000n),
+    maxTotalVoltageTenths: protocolUintText(65535n),
+    maxTemperatureCelsius: integerRange(-50, 200),
+    socTenthsPercent: protocolUintText(1000n),
+    currentBatteryVoltageRaw: protocolUintText(65535n),
+  })
+  .strict();
+const bmsDemandSchema = z
+  .object({
+    requestedVoltageTenths: protocolUintText(65535n),
+    requestedCurrentTenths: protocolSignedText(-4000n, 61535n),
+    chargingMode: z.union([z.literal(1), z.literal(2)]),
+  })
+  .strict();
 const bmsScenarioSchema = z
   .object({
-    ratedCapacityTenthsAmpHours: protocolUintText(65535n),
-    ratedTotalVoltageTenths: protocolUintText(65535n),
-    maxChargeVoltageTenths: protocolUintText(65535n),
-    maxChargeCurrentTenths: protocolUintText(61535n),
-    targetVoltageTenths: protocolUintText(65535n),
-    targetCurrentTenths: protocolUintText(61535n),
     bmsReportIntervalSeconds: integerRange(1, 300),
+    handshake: bmsHandshakeSchema,
+    parameters: bmsParametersSchema,
+    demand: bmsDemandSchema,
   })
   .strict();
 export const scenarioSchema = z

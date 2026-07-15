@@ -1,7 +1,19 @@
+import { Buffer } from "node:buffer";
+
 import { describe, expect, it } from "vitest";
 
 import {
+  bmsDemandCodec,
+  bmsParametersCodec,
+} from "../../../src/core/protocol/messages/realtime";
+import {
+  createGunCode,
+  createPileCode,
+} from "../../../src/core/protocol/message-types";
+
+import {
   CsvFormatError,
+  DEFAULT_PILE_CONFIG,
   PILE_DEFAULTS,
   PILE_FIELD_DESCRIPTORS,
   configurationSchema,
@@ -52,13 +64,36 @@ const validScenario = () => ({
   batteryTemperatureCelsius: 25,
   realtimeReportIntervalSeconds: 15,
   bms: {
-    ratedCapacityTenthsAmpHours: "001000",
-    ratedTotalVoltageTenths: "7500",
-    maxChargeVoltageTenths: "7500",
-    maxChargeCurrentTenths: "0800",
-    targetVoltageTenths: "7000",
-    targetCurrentTenths: "0750",
     bmsReportIntervalSeconds: 15,
+    handshake: {
+      bmsProtocolVersion: "010600",
+      batteryType: 1,
+      ratedCapacityTenthsAh: "001000",
+      ratedTotalVoltageTenths: "7500",
+      manufacturer: "YKC",
+      batteryPackSerial: "01020304",
+      manufactureYear: 2026,
+      manufactureMonth: 7,
+      manufactureDay: 15,
+      chargeCount: "000123",
+      property: 0,
+      vin: "LTEST123456789012",
+      softwareVersion: "0102030405060708",
+    },
+    parameters: {
+      maxCellVoltageHundredths: "2400",
+      maxChargeCurrentTenths: "-1234",
+      nominalEnergyTenths: "10000",
+      maxTotalVoltageTenths: "7500",
+      maxTemperatureCelsius: 200,
+      socTenthsPercent: "0900",
+      currentBatteryVoltageRaw: "7500",
+    },
+    demand: {
+      requestedVoltageTenths: "7000",
+      requestedCurrentTenths: "-4000",
+      chargingMode: 1,
+    },
   },
   initialSoc: 20,
   targetSoc: 90,
@@ -262,6 +297,32 @@ describe("pile configuration schema", () => {
     }
   });
 
+  it("returns owned mutable defaults from definitions, descriptors and schema", () => {
+    const descriptorDefault = PILE_FIELD_DESCRIPTORS.find(
+      ({ key }) => key === "reconnectDelays",
+    )?.defaultValue as number[];
+    descriptorDefault.push(99);
+    expect(
+      PILE_FIELD_DESCRIPTORS.find(({ key }) => key === "reconnectDelays")
+        ?.defaultValue,
+    ).toEqual([1, 2, 5, 10, 30]);
+    const exportedDefault = (DEFAULT_PILE_CONFIG as Record<string, unknown>)
+      .reconnectDelays as number[];
+    exportedDefault.push(99);
+    expect(
+      (DEFAULT_PILE_CONFIG as Record<string, unknown>).reconnectDelays,
+    ).toEqual([1, 2, 5, 10, 30]);
+    const first = pileConfigSchema.parse({
+      ...validPile(),
+      reconnectDelays: undefined,
+    });
+    first.reconnectDelays.push(99);
+    expect(
+      pileConfigSchema.parse({ ...validPile(), reconnectDelays: undefined })
+        .reconnectDelays,
+    ).toEqual([1, 2, 5, 10, 30]);
+  });
+
   it.each([
     ["disconnectPolicy", "LATER"],
     ["unpluggedStartPolicy", "WAIT"],
@@ -380,16 +441,120 @@ describe("scenario and rate settings", () => {
     expect(
       scenarioSchema.safeParse({
         ...validScenario(),
-        bms: { ...validScenario().bms, targetVoltageTenths: "65536" },
+        bms: {
+          ...validScenario().bms,
+          parameters: {
+            ...validScenario().bms.parameters,
+            maxTotalVoltageTenths: "65536",
+          },
+        },
       }).success,
     ).toBe(false);
     expect(
       scenarioSchema.safeParse({
         ...validScenario(),
-        bms: { ...validScenario().bms, targetCurrentTenths: "61536" },
+        bms: {
+          ...validScenario().bms,
+          demand: {
+            ...validScenario().bms.demand,
+            requestedCurrentTenths: "61536",
+          },
+        },
       }).success,
     ).toBe(false);
   });
+
+  it("maps persisted signed BMS currents directly into Task 4 codecs", () => {
+    const bms = scenarioSchema.parse(validScenario()).bms;
+    if (!bms) throw new Error("expected DC BMS settings");
+    const identity = {
+      transactionId: Buffer.alloc(16),
+      pileCode: createPileCode("00123456789012"),
+      gunCode: createGunCode("01"),
+    };
+    const parameterBody = bmsParametersCodec.encode({
+      ...identity,
+      maxCellVoltageHundredths: Number(bms.parameters.maxCellVoltageHundredths),
+      maxChargeCurrentTenths: Number(bms.parameters.maxChargeCurrentTenths),
+      nominalEnergyTenths: Number(bms.parameters.nominalEnergyTenths),
+      maxTotalVoltageTenths: Number(bms.parameters.maxTotalVoltageTenths),
+      maxTemperatureCelsius: bms.parameters.maxTemperatureCelsius,
+      socTenthsPercent: Number(bms.parameters.socTenthsPercent),
+      currentBatteryVoltageRaw: Number(bms.parameters.currentBatteryVoltageRaw),
+      chargerMaxOutputVoltageTenths: 0,
+      chargerMinOutputVoltageTenths: 0,
+      chargerMaxOutputCurrentTenths: 0,
+      chargerMinOutputCurrentTenths: 0,
+    });
+    expect(
+      bmsParametersCodec.decode(parameterBody).maxChargeCurrentTenths,
+    ).toBe(-1234);
+    const demandBody = bmsDemandCodec.encode({
+      ...identity,
+      requestedVoltageTenths: Number(bms.demand.requestedVoltageTenths),
+      requestedCurrentTenths: Number(bms.demand.requestedCurrentTenths),
+      chargingMode: bms.demand.chargingMode,
+      measuredVoltageTenths: 0,
+      measuredCurrentTenths: 0,
+      maxCellVoltageHundredths: 0,
+      maxCellVoltageGroup: 0,
+      socPercent: 0,
+      remainingMinutes: 0,
+      chargerOutputVoltageTenths: 0,
+      chargerOutputCurrentTenths: 0,
+      chargedMinutes: 0,
+    });
+    expect(bmsDemandCodec.decode(demandBody).requestedCurrentTenths).toBe(
+      -4000,
+    );
+  });
+
+  it("preserves mixed-case fixed-width BMS hex text", () => {
+    const handshake = {
+      ...validScenario().bms.handshake,
+      bmsProtocolVersion: "AaBbCc",
+      batteryPackSerial: "A1b2C3d4",
+      softwareVersion: "AaBbCcDdEeFf0011",
+    };
+    const parsed = scenarioSchema.parse({
+      ...validScenario(),
+      bms: { ...validScenario().bms, handshake },
+    });
+    expect(parsed.bms?.handshake).toMatchObject(handshake);
+  });
+
+  it.each(["-4000", "61535"])("accepts signed current boundary %s", (value) => {
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        bms: {
+          ...validScenario().bms,
+          demand: {
+            ...validScenario().bms.demand,
+            requestedCurrentTenths: value,
+          },
+        },
+      }).success,
+    ).toBe(true);
+  });
+
+  it.each(["-4001", "61536", "+1", "-0"])(
+    "rejects signed current %s",
+    (value) => {
+      expect(
+        scenarioSchema.safeParse({
+          ...validScenario(),
+          bms: {
+            ...validScenario().bms,
+            demand: {
+              ...validScenario().bms.demand,
+              requestedCurrentTenths: value,
+            },
+          },
+        }).success,
+      ).toBe(false);
+    },
+  );
 
   it.each([
     ["id", ""],

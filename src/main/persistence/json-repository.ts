@@ -52,6 +52,7 @@ export class JsonRepository<S extends z.ZodType> {
     );
     if (
       !options.fileName ||
+      trimmedName !== options.fileName ||
       options.fileName === "." ||
       options.fileName === ".." ||
       reserved ||
