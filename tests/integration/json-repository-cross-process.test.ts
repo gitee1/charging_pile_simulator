@@ -65,6 +65,7 @@ describe("JsonRepository proper-lockfile transaction lock", () => {
   it("waits through a fresh crash, recovers in one save call, and cleans only old owned temps", async () => {
     const root = await temporaryRoot();
     const target = path.join(root, "config.json");
+    const lock = `${target}.lock`;
     const crashMarker = path.join(root, "crash-before-rename");
     const legacy = `${target}.tmp`;
     const young = `${target}.999.young.tmp`;
@@ -95,11 +96,30 @@ describe("JsonRepository proper-lockfile transaction lock", () => {
       "-",
     ]);
     await waitForFile(crashMarker);
+    const crashMarkerObservedAt = Date.now();
     const orphan = await readFile(crashMarker, "utf8");
     expect(await crashed.completion).not.toBe(0);
+    const crashedExitedAt = Date.now();
     expect(await readFile(orphan, "utf8")).toContain('"crashed"');
 
+    const lockBeforeRefresh = await lstat(lock);
+    const refreshRequestedAt = Date.now();
+    const freshTime = new Date(refreshRequestedAt);
+    await utimes(lock, freshTime, freshTime);
+    const lockAfterRefresh = await lstat(lock);
+
     const startedAt = Date.now();
+    expect(
+      Math.abs(startedAt - lockAfterRefresh.mtimeMs),
+      JSON.stringify({
+        crashMarkerObservedAt,
+        crashedExitedAt,
+        lockBeforeRefreshMtime: lockBeforeRefresh.mtimeMs,
+        refreshRequestedAt,
+        lockAfterRefreshMtime: lockAfterRefresh.mtimeMs,
+        startedAt,
+      }),
+    ).toBeLessThan(1_000);
     const recovered = startWriter([
       root,
       "recovered",
@@ -122,7 +142,7 @@ describe("JsonRepository proper-lockfile transaction lock", () => {
     expect(await readFile(young, "utf8")).toBe("young-unrelated");
     expect(await readFile(unknown, "utf8")).toBe("unknown-unrelated");
     expect((await lstat(linked)).isSymbolicLink()).toBe(true);
-    await expect(access(`${target}.lock`)).rejects.toMatchObject({
+    await expect(access(lock)).rejects.toMatchObject({
       code: "ENOENT",
     });
   }, 20_000);

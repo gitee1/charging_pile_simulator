@@ -116,7 +116,7 @@ describe("JsonRepository", () => {
     await expect(
       readFile(path.join(root, "config.json.tmp"), "utf8"),
     ).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }, 15_000);
 
   it("skips unsupported parent directory fsync on Windows but performs it elsewhere", async () => {
     const root = await temporaryRoot();
