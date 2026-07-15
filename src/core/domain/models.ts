@@ -35,13 +35,13 @@ const MAX_CSV_CELL_BYTES = 64 * 1024;
 const MAX_CONFIGURATION_ITEMS = 1000;
 
 type FieldControl = "text" | "number" | "select" | "number-list";
-interface PileFieldDescriptor<K extends string = string> {
-  key: K;
-  label: string;
-  control: FieldControl;
-  defaultValue?: unknown;
-  range?: readonly [number, number];
-  options?: readonly string[];
+interface PileFieldMetadata<K extends string = string> {
+  readonly key: K;
+  readonly label: string;
+  readonly control: FieldControl;
+  readonly defaultValue?: unknown;
+  readonly range?: readonly [number, number];
+  readonly options?: readonly string[];
 }
 
 const integerRange = (minimum: number, maximum: number) =>
@@ -75,7 +75,7 @@ function validHost(host: string): boolean {
 interface PileFieldDefinition<
   K extends string = string,
   S extends z.ZodType = z.ZodType,
-> extends PileFieldDescriptor<K> {
+> extends PileFieldMetadata<K> {
   schema: S;
   defaultFactory?: () => unknown;
 }
@@ -84,7 +84,7 @@ function customField<const K extends string, S extends z.ZodType>(
   label: string,
   control: FieldControl,
   schema: S,
-  metadata: Pick<PileFieldDescriptor, "range"> = {},
+  metadata: Pick<PileFieldMetadata, "range"> = {},
   defaultFactory?: () => unknown,
 ): PileFieldDefinition<K, S> {
   return {
@@ -219,6 +219,9 @@ const PILE_FIELD_DEFINITIONS = [
   ),
 ] as const satisfies readonly PileFieldDefinition[];
 
+export type PileFieldKey = (typeof PILE_FIELD_DEFINITIONS)[number]["key"];
+export type PileFieldDescriptor = Readonly<PileFieldMetadata<PileFieldKey>>;
+
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     for (const nested of Object.values(value)) deepFreeze(nested);
@@ -241,28 +244,27 @@ function defaultSnapshot(): Record<string, unknown> {
 
 export const PILE_DEFAULTS: Readonly<Record<string, unknown>> =
   deepFreeze(defaultSnapshot());
-export const PILE_FIELD_DESCRIPTORS: readonly PileFieldDescriptor[] =
-  Object.freeze(
-    PILE_FIELD_DEFINITIONS.map((field) => {
-      const descriptor: PileFieldDescriptor = {
-        key: field.key,
-        label: field.label,
-        control: field.control,
-        ...("range" in field && field.range
-          ? { range: Object.freeze([...field.range]) }
-          : {}),
-        ...("options" in field && field.options
-          ? { options: Object.freeze([...field.options]) }
-          : {}),
-      };
-      if (field.defaultFactory)
-        Object.defineProperty(descriptor, "defaultValue", {
-          enumerable: true,
-          get: () => immutableDefault(field.defaultFactory!),
-        });
-      return Object.freeze(descriptor);
-    }),
-  );
+export const PILE_FIELD_DESCRIPTORS = Object.freeze(
+  PILE_FIELD_DEFINITIONS.map((field) => {
+    const descriptor: PileFieldDescriptor = {
+      key: field.key,
+      label: field.label,
+      control: field.control,
+      ...("range" in field && field.range
+        ? { range: Object.freeze([...field.range]) }
+        : {}),
+      ...("options" in field && field.options
+        ? { options: Object.freeze([...field.options]) }
+        : {}),
+    };
+    if (field.defaultFactory)
+      Object.defineProperty(descriptor, "defaultValue", {
+        enumerable: true,
+        get: () => immutableDefault(field.defaultFactory!),
+      });
+    return Object.freeze(descriptor);
+  }),
+) satisfies readonly PileFieldDescriptor[];
 export const DEFAULT_PILE_CONFIG: Readonly<Record<string, unknown>> =
   deepFreeze(defaultSnapshot());
 
@@ -651,7 +653,7 @@ export function exportPilesCsv(value: readonly PileConfig[]): string {
   const piles = pileListSchema.parse(value);
   const rows = piles.map((pile) =>
     CSV_HEADERS.map((header) => {
-      const fieldValue = pile[header as keyof PileConfig];
+      const fieldValue = pile[header];
       return csvCell(
         Array.isArray(fieldValue)
           ? JSON.stringify(fieldValue)
@@ -688,7 +690,8 @@ export function importPilesCsv(value: string): PileConfig[] {
   const piles = rows.map((row, rowIndex) => {
     const csvRow = rowIndex + 2;
     if (row.length !== headers.length) {
-      const column = Math.min(row.length + 1, headers.length);
+      const column =
+        row.length < headers.length ? row.length + 1 : headers.length + 1;
       const cause = new Error(
         `期望 ${headers.length} 列，实际 ${row.length} 列`,
       );

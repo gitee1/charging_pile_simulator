@@ -29,6 +29,13 @@ import {
 } from "../../../src/core/domain/models";
 import type { PileInput } from "../../../src/core/domain/models";
 
+type DescriptorKey = (typeof PILE_FIELD_DESCRIPTORS)[number]["key"];
+const descriptorKeyProof = "pileCode" satisfies DescriptorKey;
+void descriptorKeyProof;
+// @ts-expect-error nonstandardTest is derived and is not a persisted descriptor key
+const invalidDescriptorKey = "nonstandardTest" satisfies DescriptorKey;
+void invalidDescriptorKey;
+
 const validPile = () => ({
   pileCode: "00123456789012",
   pileType: "DC" as const,
@@ -923,5 +930,29 @@ describe("configuration import and export", () => {
         });
       }
     }
+  });
+
+  it("reports the first missing or extra CSV column exactly", () => {
+    const csv = exportPilesCsv([
+      pileConfigSchema.parse({ ...validPile(), reconnectDelays: [1] }),
+    ]);
+    const [header, row] = csv.split("\r\n");
+    const cells = row.split(",");
+    expect(() =>
+      importPilesCsv(`${header}\r\n${cells.slice(0, -1).join(",")}`),
+    ).toThrowError(
+      expect.objectContaining({
+        name: "CsvFormatError",
+        row: 2,
+        column: cells.length,
+      }),
+    );
+    expect(() => importPilesCsv(`${header}\r\n${row},extra`)).toThrowError(
+      expect.objectContaining({
+        name: "CsvFormatError",
+        row: 2,
+        column: cells.length + 1,
+      }),
+    );
   });
 });

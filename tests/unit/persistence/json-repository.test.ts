@@ -1,9 +1,11 @@
 import {
+  lstat,
   mkdir,
   mkdtemp,
   open,
   readFile,
   rm,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +17,7 @@ import { z } from "zod";
 import { resolveDataRoot } from "../../../src/main/persistence/data-root";
 import {
   JsonRepository,
+  MAX_REPOSITORY_BYTES,
   PersistenceError,
 } from "../../../src/main/persistence/json-repository";
 
@@ -60,6 +63,27 @@ describe("resolveDataRoot", () => {
 });
 
 describe("JsonRepository", () => {
+  it("normalizes Windows target aliases to one process queue key", async () => {
+    const persistenceModule =
+      await import("../../../src/main/persistence/json-repository");
+    const normalizeTargetKey = Reflect.get(
+      persistenceModule,
+      "normalizeTargetKey",
+    );
+    expect(normalizeTargetKey).toBeTypeOf("function");
+    expect(
+      Reflect.apply(normalizeTargetKey, undefined, [
+        "C:/Data/YKC/CONFIG.json",
+        "win32",
+      ]),
+    ).toBe(
+      Reflect.apply(normalizeTargetKey, undefined, [
+        "c:\\data\\ykc\\config.JSON",
+        "win32",
+      ]),
+    );
+  });
+
   it("returns null for a missing file and ignores an interrupted sibling temp file", async () => {
     const root = await temporaryRoot();
     const repository = new JsonRepository({
@@ -370,14 +394,33 @@ describe("JsonRepository", () => {
       fileName: "config.json",
       schema: v1Schema,
       fileSystem: {
-        lstat: async (file) => ({
-          size: 32,
-          isSymbolicLink: () => file === target || file === `${target}.bak`,
-        }),
-        readFile: async () => {
-          followed = true;
-          return '{"schemaVersion":1,"value":"outside"}';
-        },
+        lstat: async (file) =>
+          file === target || file === `${target}.bak`
+            ? {
+                dev: 1,
+                ino: 1,
+                size: 32,
+                mtimeMs: Date.now(),
+                isFile: () => false,
+                isSymbolicLink: () => true,
+              }
+            : lstat(file),
+        open: async (file, flags) =>
+          file === target
+            ? ({
+                stat: async () => ({
+                  dev: 2,
+                  ino: 2,
+                  size: 32,
+                  isFile: () => true,
+                }),
+                read: async () => {
+                  followed = true;
+                  return { bytesRead: 0, buffer: Buffer.alloc(0) };
+                },
+                close: async () => undefined,
+              } as never)
+            : open(file, flags),
       },
     });
     await expect(repository.load()).rejects.toBeInstanceOf(PersistenceError);
@@ -396,12 +439,14 @@ describe("JsonRepository", () => {
       schema: v1Schema,
       fileSystem: {
         lstat: async (file) => {
-          if (file === target)
+          if (file === target || file === `${target}.lock`)
             throw Object.assign(new Error("missing"), { code: "ENOENT" });
-          return {
-            size: 32,
-            isSymbolicLink: () => file === `${target}.bak`,
-          };
+          if (file === `${target}.bak`)
+            return {
+              size: 32,
+              isSymbolicLink: () => true,
+            };
+          return lstat(file);
         },
       },
     });
@@ -429,6 +474,162 @@ describe("JsonRepository", () => {
       message: expect.stringContaining("config.json"),
       cause: expect.anything(),
     });
+  });
+
+  it("rejects a path/handle identity mismatch without reading the opened object", async () => {
+    const root = await temporaryRoot();
+    let handleReads = 0;
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async () => ({
+          dev: 1,
+          ino: 10,
+          size: 32,
+          mtimeMs: Date.now(),
+          isFile: () => true,
+          isSymbolicLink: () => false,
+        }),
+        open: async () =>
+          ({
+            stat: async () => ({
+              dev: 2,
+              ino: 20,
+              size: 32,
+              mtimeMs: Date.now(),
+              isFile: () => true,
+              isSymbolicLink: () => false,
+            }),
+            read: async () => {
+              handleReads += 1;
+              return { bytesRead: 0, buffer: Buffer.alloc(0) };
+            },
+            close: async () => undefined,
+          }) as never,
+      },
+    });
+    await expect(repository.load()).rejects.toBeInstanceOf(PersistenceError);
+    expect(handleReads).toBe(0);
+  });
+
+  it("bounds handle reads when a file grows after its initial stat", async () => {
+    const root = await temporaryRoot();
+    let requestedBytes = 0;
+    const identity = {
+      dev: 1,
+      ino: 10,
+      size: 32,
+      mtimeMs: Date.now(),
+      isFile: () => true,
+      isSymbolicLink: () => false,
+    };
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async () => identity,
+        open: async () =>
+          ({
+            stat: async () => identity,
+            read: async (buffer: Buffer, _offset: number, length: number) => {
+              requestedBytes += length;
+              buffer.fill(0x20, 0, length);
+              return { bytesRead: length, buffer };
+            },
+            close: async () => undefined,
+          }) as never,
+      },
+    });
+    await expect(repository.load()).rejects.toBeInstanceOf(PersistenceError);
+    expect(requestedBytes).toBeLessThanOrEqual(MAX_REPOSITORY_BYTES + 1);
+  });
+
+  it("times out on an active cross-process lock without deleting it", async () => {
+    const root = await temporaryRoot();
+    const lock = path.join(root, "config.json.lock");
+    const owner = JSON.stringify({
+      token: "active-owner",
+      pid: process.pid,
+      createdAt: Date.now(),
+    });
+    await writeFile(lock, owner);
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      lockTimeoutMs: 25,
+      lockPollMs: 5,
+    });
+    await expect(
+      repository.save({ schemaVersion: 1, value: "blocked" }),
+    ).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringContaining("config.json"),
+      cause: expect.objectContaining({ code: "LOCK_TIMEOUT" }),
+    });
+    expect(await readFile(lock, "utf8")).toBe(owner);
+  });
+
+  it("does not recover an old lock while its owner process is alive", async () => {
+    const root = await temporaryRoot();
+    const lock = path.join(root, "config.json.lock");
+    const owner = JSON.stringify({
+      token: "live-owner",
+      pid: process.pid,
+      createdAt: Date.now() - 60_000,
+    });
+    await writeFile(lock, owner);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      lockTimeoutMs: 25,
+      lockPollMs: 5,
+      staleLockMs: 10,
+    });
+    await expect(
+      repository.save({ schemaVersion: 1, value: "blocked" }),
+    ).rejects.toMatchObject({
+      cause: expect.objectContaining({ code: "LOCK_TIMEOUT" }),
+    });
+    expect(await readFile(lock, "utf8")).toBe(owner);
+  });
+
+  it("rejects a lock symlink without following or deleting it", async () => {
+    const root = await temporaryRoot();
+    const lock = path.join(root, "config.json.lock");
+    let followed = false;
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async (file) =>
+          file === lock
+            ? {
+                dev: 1,
+                ino: 1,
+                size: 10,
+                mtimeMs: Date.now(),
+                isFile: () => false,
+                isSymbolicLink: () => true,
+              }
+            : lstat(file),
+        open: async (file, flags) => {
+          if (file === lock) followed = true;
+          return open(file, flags);
+        },
+      },
+    });
+    await expect(
+      repository.save({ schemaVersion: 1, value: "blocked" }),
+    ).rejects.toBeInstanceOf(PersistenceError);
+    expect(followed).toBe(false);
   });
 
   it("continues the process-wide queue after a failed save", async () => {
@@ -547,6 +748,14 @@ describe("JsonRepository", () => {
     "config|.json",
     "config\0.json",
     "config\u001f.json",
+    "CONIN$",
+    "conout$.json",
+    "COM¹",
+    "com².txt",
+    "COM³.json",
+    "LPT¹",
+    "lpt².txt",
+    "LPT³.json",
   ])("rejects unsafe repository filename %j", async (fileName) => {
     const root = await temporaryRoot();
     expect(
