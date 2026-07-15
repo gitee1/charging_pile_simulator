@@ -316,12 +316,7 @@ const bmsHandshakeSchema = z
     manufactureDay: integerRange(1, 31),
     chargeCount: protocolUintText(0xffffffn),
     property: z.union([z.literal(0), z.literal(1)]),
-    vin: z
-      .string()
-      .refine(
-        (text) =>
-          text === "" || (text.length === 17 && /^[\x20-\x7e]+$/.test(text)),
-      ),
+    vin: z.string().regex(/^[\x20-\x7e]{17}$/),
     softwareVersion: fixedHex(8),
   })
   .strict()

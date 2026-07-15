@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   bmsDemandCodec,
+  bmsHandshakeCodec,
   bmsParametersCodec,
 } from "../../../src/core/protocol/messages/realtime";
 import {
@@ -521,6 +522,70 @@ describe("scenario and rate settings", () => {
       bms: { ...validScenario().bms, handshake },
     });
     expect(parsed.bms?.handshake).toMatchObject(handshake);
+  });
+
+  it.each([
+    "",
+    "A".repeat(16),
+    "A".repeat(18),
+    `${"A".repeat(16)}中`,
+    `${"A".repeat(16)}\0`,
+  ])("rejects an unencodable BMS handshake VIN %j", (vin) => {
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        bms: {
+          ...validScenario().bms,
+          handshake: { ...validScenario().bms.handshake, vin },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("maps the complete persisted handshake into the Task 4 codec", () => {
+    const bms = scenarioSchema.parse(validScenario()).bms;
+    if (!bms) throw new Error("expected DC BMS settings");
+    const persisted = bms.handshake;
+    const bmsProtocolVersion = Buffer.from(persisted.bmsProtocolVersion, "hex");
+    const batteryPackSerial = Buffer.from(persisted.batteryPackSerial, "hex");
+    const softwareVersion = Buffer.from(persisted.softwareVersion, "hex");
+    const body = bmsHandshakeCodec.encode({
+      transactionId: Buffer.alloc(16),
+      pileCode: createPileCode("00123456789012"),
+      gunCode: createGunCode("01"),
+      bmsProtocolVersion,
+      batteryType: persisted.batteryType,
+      ratedCapacityTenthsAh: Number(persisted.ratedCapacityTenthsAh),
+      ratedTotalVoltageTenths: Number(persisted.ratedTotalVoltageTenths),
+      manufacturer: persisted.manufacturer,
+      batteryPackSerial,
+      manufactureYear: persisted.manufactureYear,
+      manufactureMonth: persisted.manufactureMonth,
+      manufactureDay: persisted.manufactureDay,
+      chargeCount: BigInt(persisted.chargeCount),
+      property: persisted.property,
+      vin: persisted.vin,
+      softwareVersion,
+    });
+    const decoded = bmsHandshakeCodec.decode(body);
+    expect(decoded).toMatchObject({
+      batteryType: persisted.batteryType,
+      ratedCapacityTenthsAh: Number(persisted.ratedCapacityTenthsAh),
+      ratedTotalVoltageTenths: Number(persisted.ratedTotalVoltageTenths),
+      manufacturer: persisted.manufacturer,
+      manufactureYear: persisted.manufactureYear,
+      manufactureMonth: persisted.manufactureMonth,
+      manufactureDay: persisted.manufactureDay,
+      chargeCount: BigInt(persisted.chargeCount),
+      property: persisted.property,
+      vin: persisted.vin,
+    });
+    expect(decoded.bmsProtocolVersion).toEqual(bmsProtocolVersion);
+    expect(decoded.batteryPackSerial).toEqual(batteryPackSerial);
+    expect(decoded.softwareVersion).toEqual(softwareVersion);
+    expect(decoded.bmsProtocolVersion).not.toBe(bmsProtocolVersion);
+    expect(decoded.batteryPackSerial).not.toBe(batteryPackSerial);
+    expect(decoded.softwareVersion).not.toBe(softwareVersion);
   });
 
   it.each(["-4000", "61535"])("accepts signed current boundary %s", (value) => {
