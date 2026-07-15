@@ -5,6 +5,7 @@ export type StartupFailure =
   | 'offline'
   | 'device-fault'
   | 'module-fault'
+  | 'emergency-stop'
   | 'no-billing-model'
   | 'already-charging'
   | 'bms-not-ready'
@@ -36,7 +37,8 @@ export const STARTUP_STOP_REASON = {
   unplugged: 0x4b,
   offline: 0x65,
   'device-fault': 0x4a,
-  'module-fault': 0x4a,
+  'module-fault': 0x4f,
+  'emergency-stop': 0x50,
   'no-billing-model': 0x65,
   'already-charging': 0x65,
   'bms-not-ready': 0x52,
@@ -58,10 +60,10 @@ export const STARTUP_STOP_REASON = {
 const REMOTE_FAILURE_REASONS: Readonly<
   Record<RemoteStartFailure, 1 | 2 | 3 | 4 | 5>
 > = {
-  offline: 1,
-  'device-fault': 2,
+  offline: 4,
+  'device-fault': 3,
   'no-billing-model': 3,
-  'already-charging': 4,
+  'already-charging': 2,
   unplugged: 5,
 }
 

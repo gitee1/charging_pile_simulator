@@ -22,6 +22,7 @@ import {
   reduceGun,
   type DcProtocolProfile,
   type GunEffect,
+  type GunCommand,
   type InitialGunOptions,
   type GunState,
   type StopCause,
@@ -277,7 +278,7 @@ describe('remote start policies', () => {
 
   it.each([
     [OTHER_PILE, GUN, 1],
-    [PILE, OTHER_GUN, 5],
+    [PILE, OTHER_GUN, 1],
   ] as const)('rejects wrong pile/gun without creating order or bill', (pileCode, gunCode, reason) => {
     const transition = reduceGun(state(), {
       type: 'remoteStart',
@@ -315,6 +316,60 @@ describe('remote start policies', () => {
       body: { transactionId: TRANSACTION, result: 1, failureReason: 0 },
     })
   })
+
+  it.each([
+    [{ type: 'setFault', fault: 'module-fault' }, 0x4f],
+    [{ type: 'setFault', fault: 'temperature' }, 0x53],
+    [{ type: 'setFault', fault: 'electronic-lock' }, 0x55],
+    [{ type: 'emergencyStop' }, 0x50],
+  ] as const)(
+    'terminates the unplugged window when the site becomes unsafe',
+    (unsafe, stopReason) => {
+      const waiting = reduceGun(state(), {
+        type: 'remoteStart',
+        now: at(1_000),
+        request: remoteRequest(),
+      }).state
+      const failed = reduceGun(waiting, { ...unsafe, now: at(2_000) })
+      expect(failed.previousState).toBe(waiting)
+      expect(failed.state.phase).toBe('idle')
+      expect(failed.effects).toContainEqual({
+        type: 'cancel',
+        timer: 'unplugged-window',
+      })
+      expect(failed.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
+        stopReason,
+        totalEnergyTenThousandths: 0n,
+      })
+      const plugged = reduceGun(failed.state, { type: 'plugIn', now: at(3_000) })
+      expect(messages(plugged.effects).some((message) => message.type === 0x33)).toBe(false)
+    },
+  )
+
+  it.each([
+    [{ type: 'unplug' }, 0x4b],
+    [{ type: 'setFault', fault: 'module-fault' }, 0x4f],
+    [{ type: 'emergencyStop' }, 0x50],
+  ] as const)(
+    'terminates a starting attempt when the site becomes unsafe',
+    (unsafe, stopReason) => {
+      const plugged = reduceGun(state(), { type: 'plugIn', now: at(500) }).state
+      const starting = reduceGun(plugged, {
+        type: 'remoteStart',
+        now: at(1_000),
+        request: remoteRequest(),
+      }).state
+      const failed = reduceGun(starting, { ...unsafe, now: at(2_000) })
+      expect(failed.previousState).toBe(starting)
+      expect(failed.state.phase).toBe('idle')
+      expect(failed.effects).toContainEqual({
+        type: 'cancel',
+        timer: 'startup-deadline',
+      })
+      expect(failed.effects.find((effect) => effect.type === 'persistBill')?.bill.record.stopReason).toBe(stopReason)
+      expect(reduceGun(failed.state, { type: 'enterCharging', now: at(3_000) }).accepted).toBe(false)
+    },
+  )
 
   it.each([
     ['V16_WAIT_60_SECONDS', 'timerFired'],
@@ -382,7 +437,11 @@ describe('remote start policies', () => {
   })
 
   it('bills a second 0x34 as failed without replacing the active order', () => {
-    const charging = startCharging(state())
+    const charging = reduceGun(startCharging(state()), {
+      type: 'meterSnapshot',
+      now: at(3_500),
+      snapshot: CHARGED_SNAPSHOT,
+    }).state
     const transition = reduceGun(charging, {
       type: 'remoteStart',
       now: at(4_000),
@@ -395,12 +454,14 @@ describe('remote start policies', () => {
       body: {
         transactionId: OTHER_TRANSACTION,
         result: 0,
-        failureReason: 4,
+        failureReason: 2,
       },
     })
     expect(transition.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
       transactionId: OTHER_TRANSACTION,
       stopReason: 0x65,
+      meterStartTenThousandths: 22_000n,
+      meterEndTenThousandths: 22_000n,
       totalEnergyTenThousandths: 0n,
     })
   })
@@ -498,10 +559,44 @@ describe('card and VIN authorization', () => {
       startTime: new Date(at(5_000) + 28_800_000),
       endTime: new Date(at(6_000) + 28_800_000),
       stopReason: 0x52,
+      transactionType: 5,
       totalEnergyTenThousandths: 0n,
     })
     expect(messages(failed.effects).some((message) => message.type === MessageType.REMOTE_START_RESPONSE)).toBe(false)
   })
+
+  it.each([
+    [{ type: 'unplug' }, 0x4b],
+    [{ type: 'setFault', fault: 'module-fault' }, 0x4f],
+    [{ type: 'emergencyStop' }, 0x50],
+  ] as const)(
+    'creates the 0x32 attempt before failing an unsafe authorization start',
+    (unsafe, stopReason) => {
+      const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+      const waiting = reduceGun(plugged, {
+        type: 'beginAuthorization',
+        now: at(1_000),
+        method: 'vin',
+        request: authRequest('vin'),
+      }).state
+      const unsafeState = reduceGun(waiting, { ...unsafe, now: at(2_000) }).state
+      const response = reduceGun(unsafeState, {
+        type: 'authorizationResponse',
+        now: at(3_000),
+        response: authResponse({ transactionId: Buffer.from(OTHER_TRANSACTION) }),
+      })
+      expect(response.previousState).toBe(unsafeState)
+      expect(response.state.phase).toBe('idle')
+      expect(response.effects).toContainEqual({ type: 'cancel', timer: 'auth-deadline' })
+      expect(response.effects.find((effect) => effect.type === 'persistBill')?.bill.record).toMatchObject({
+        transactionId: OTHER_TRANSACTION,
+        startTime: new Date(at(3_000) + 28_800_000),
+        stopReason,
+        totalEnergyTenThousandths: 0n,
+      })
+      expect(messages(response.effects).some((message) => message.type === 0x33)).toBe(false)
+    },
+  )
 })
 
 describe('charging and stop settlement', () => {
@@ -554,23 +649,83 @@ describe('charging and stop settlement', () => {
     ['amount-target', 0x43, false],
     ['time-target', 0x44, false],
   ]
+  const CHARGER_STOP_FAULTS = {
+    unplugged: 'chargingConnectorFault',
+    'emergency-stop': 'emergencyStopFault',
+    'module-fault': 'energyTransferFault',
+    'device-fault': 'otherFault',
+    temperature: 'chargerOvertemperatureFault',
+    'electronic-lock': 'chargingConnectorFault',
+  } as const
 
-  it.each(STOPS)('stops DC charging for %s with exact reason %#', (cause, reason, abnormal) => {
-    let current = startCharging(state({ pileType: 'DC' }), 'DC')
+  function stopCommand(cause: StopCause, now: number): GunCommand {
+    if (cause === 'local-stop') return { type: 'localStop', now }
+    if (cause === 'unplugged') return { type: 'unplug', now }
+    if (cause === 'emergency-stop') return { type: 'emergencyStop', now }
+    if (
+      cause === 'module-fault' ||
+      cause === 'device-fault' ||
+      cause === 'temperature' ||
+      cause === 'electronic-lock'
+    ) {
+      return { type: 'setFault', now, fault: cause }
+    }
+    return { type: 'stopCharging', now, cause }
+  }
+
+  const STOP_CASES = (['AC', 'DC'] as const).flatMap((pileType) =>
+    STOPS.map(([cause, reason, abnormal]) => [
+      pileType,
+      cause,
+      reason,
+      abnormal,
+    ] as const),
+  )
+
+  it.each(STOP_CASES)('%s stops for %s with exact reason %#', (pileType, cause, reason, abnormal) => {
+    let current = startCharging(state({ pileType }), pileType)
     current = reduceGun(current, {
       type: 'meterSnapshot',
       now: at(900_000),
       snapshot: CHARGED_SNAPSHOT,
     }).state
-    const transition = reduceGun(current, { type: 'stopCharging', now: at(901_000), cause })
+    const transition = reduceGun(current, stopCommand(cause, at(901_000)))
     const sent = messages(transition.effects)
     const record = transition.effects.find((effect) => effect.type === 'persistBill')?.bill.record
     expect(transition.state.phase).toBe('idle')
     expect(transition.effects).toContainEqual({ type: 'cancel', timer: 'charging-tick' })
     expect(sent.map((message) => message.type)).toEqual(
-      abnormal ? [0x19, 0x21, 0x13, 0x3b] : [0x19, 0x13, 0x3b],
+      pileType === 'DC'
+        ? abnormal
+          ? [0x19, 0x21, 0x13, 0x3b]
+          : [0x19, 0x13, 0x3b]
+        : [0x13, 0x3b],
     )
     expect(sent.find((message) => message.type === 0x13)?.body).toMatchObject({ status: abnormal ? 1 : 2 })
+    expect(sent.find((message) => message.type === 0x13)?.body).toMatchObject({
+      chargedMinutes: 15,
+    })
+    if (pileType === 'DC') {
+      expect(sent.find((message) => message.type === 0x19)?.body).toMatchObject({
+        chargedMinutes: 15,
+        outputEnergyTenths: 10,
+      })
+    }
+    if (pileType === 'DC' && abnormal) {
+      const selected = CHARGER_STOP_FAULTS[
+        cause as keyof typeof CHARGER_STOP_FAULTS
+      ]
+      expect(sent.find((message) => message.type === 0x21)?.body).toMatchObject({
+        faultStop: 1,
+        chargerOvertemperatureFault:
+          selected === 'chargerOvertemperatureFault' ? 1 : 0,
+        chargingConnectorFault:
+          selected === 'chargingConnectorFault' ? 1 : 0,
+        energyTransferFault: selected === 'energyTransferFault' ? 1 : 0,
+        emergencyStopFault: selected === 'emergencyStopFault' ? 1 : 0,
+        otherFault: selected === 'otherFault' ? 1 : 0,
+      })
+    }
     expect(record).toMatchObject({
       stopReason: reason,
       totalEnergyTenThousandths: 10_000n,
@@ -581,6 +736,67 @@ describe('charging and stop settlement', () => {
     })
     expect(transition.state.meterStart4).toBe(22_000n)
     expect(sent.at(-1)).toEqual({ type: MessageType.TRANSACTION_RECORD, body: record })
+  })
+
+  it('rounds 0x19 energy half up from four decimals to tenths', () => {
+    let current = startCharging(state({ pileType: 'DC' }), 'DC')
+    current = reduceGun(current, {
+      type: 'meterSnapshot',
+      now: at(10_000),
+      snapshot: {
+        ...CHARGED_SNAPSHOT,
+        endTime: new Date(CHARGED_SNAPSHOT.startTime.getTime() + 30_000),
+        totalEnergy4: 1_500n,
+        meterEnd4: 13_500n,
+      },
+    }).state
+    const stopped = reduceGun(current, {
+      type: 'stopCharging',
+      now: at(11_000),
+      cause: 'local-stop',
+    })
+    expect(messages(stopped.effects).find((message) => message.type === 0x19)?.body).toMatchObject({
+      chargedMinutes: 1,
+      outputEnergyTenths: 2,
+    })
+    expect(messages(stopped.effects).find((message) => message.type === 0x13)?.body).toMatchObject({
+      chargedMinutes: 1,
+    })
+  })
+
+  it('isolates the persisted bill from the mutable 0x3B send payload', () => {
+    const stopped = reduceGun(startCharging(state()), {
+      type: 'localStop',
+      now: at(4_000),
+    })
+    const persisted = stopped.effects.find(
+      (effect) => effect.type === 'persistBill',
+    )?.bill.record
+    const outbound = messages(stopped.effects).find(
+      (message) => message.type === MessageType.TRANSACTION_RECORD,
+    )?.body
+    expect(persisted).toBeDefined()
+    expect(outbound).toBeDefined()
+    expect(outbound).not.toBe(persisted)
+    expect(outbound?.sharp).not.toBe(persisted?.sharp)
+    expect(outbound?.transactionId).not.toBe(persisted?.transactionId)
+    expect(outbound?.startTime).not.toBe(persisted?.startTime)
+
+    if (!outbound || !persisted) throw new Error('missing settlement records')
+    const persistedStartTime = persisted.startTime.getTime()
+    outbound.sharp.energyTenThousandths = 999n
+    outbound.transactionId[0] = 0xff
+    outbound.startTime.setTime(0)
+    expect(persisted.sharp.energyTenThousandths).toBe(0n)
+    expect(persisted.transactionId[0]).toBe(TRANSACTION[0])
+    expect(persisted.startTime.getTime()).toBe(persistedStartTime)
+
+    persisted.peak.amountTenThousandths = 888n
+    persisted.physicalCard[0] = 0xee
+    persisted.endTime.setTime(1)
+    expect(outbound.peak.amountTenThousandths).toBe(0n)
+    expect(outbound.physicalCard[0]).toBe(PHYSICAL_CARD[0])
+    expect(outbound.endTime.getTime()).not.toBe(1)
   })
 
   it('unplugging an active order preserves gun home state while stopping it', () => {
@@ -612,7 +828,22 @@ describe('charging and stop settlement', () => {
     ])
   })
 
-  it('rejects 0x36 for an idle gun without creating a bill', () => {
+  it.each([
+    [OTHER_PILE, GUN],
+    [PILE, OTHER_GUN],
+  ] as const)('rejects 0x36 for a wrong pile or gun with reason 1', (pileCode, gunCode) => {
+    const transition = reduceGun(state(), {
+      type: 'remoteStop',
+      now: at(1_000),
+      request: { pileCode, gunCode },
+    })
+    expect(messages(transition.effects)[0]?.body).toMatchObject({
+      result: 0,
+      failureReason: 1,
+    })
+  })
+
+  it('rejects 0x36 for an idle gun with not-charging reason 2', () => {
     const transition = reduceGun(state(), {
       type: 'remoteStop',
       now: at(1_000),
@@ -622,7 +853,7 @@ describe('charging and stop settlement', () => {
     expect(messages(transition.effects)).toEqual([
       {
         type: MessageType.REMOTE_STOP_RESPONSE,
-        body: { pileCode: PILE, gunCode: GUN, result: 0, failureReason: 3 },
+        body: { pileCode: PILE, gunCode: GUN, result: 0, failureReason: 2 },
       },
     ])
     expect(transition.effects.some((effect) => effect.type === 'persistBill')).toBe(false)

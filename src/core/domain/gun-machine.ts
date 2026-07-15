@@ -268,11 +268,13 @@ function zeroSnapshot(state: GunState, createdAt: number): BillingSnapshot {
   const model = state.billingModel
   if (!model) throw new Error('A billing model is required for a start attempt')
   const startTime = protocolDate(createdAt, state.clockOffsetMs, 'startTime')
+  const currentMeter4 =
+    state.startAttempt?.snapshot.meterEnd4 ?? state.meterStart4
   return {
     startTime,
     endTime: new Date(startTime),
-    meterStart4: state.meterStart4,
-    meterEnd4: state.meterStart4,
+    meterStart4: currentMeter4,
+    meterEnd4: currentMeter4,
     totalEnergy4: 0n,
     totalLossEnergy4: 0n,
     totalAmount4: 0n,
@@ -318,6 +320,21 @@ function ownSnapshot(snapshot: BillingSnapshot): BillingSnapshot {
       valley: { ...snapshot.buckets.valley },
     },
   }
+}
+
+function roundNonnegativeRatio(
+  numerator: bigint,
+  denominator: bigint,
+): bigint {
+  if (numerator < 0n || denominator <= 0n)
+    throw new Error('Only nonnegative protocol quantities can be rounded')
+  return (numerator + denominator / 2n) / denominator
+}
+
+function chargedMinutes(snapshot: BillingSnapshot | undefined): number {
+  if (!snapshot) return 0
+  const elapsedMs = snapshot.endTime.getTime() - snapshot.startTime.getTime()
+  return Number(roundNonnegativeRatio(BigInt(elapsedMs), 60_000n))
 }
 
 function startAttempt(
@@ -422,7 +439,7 @@ function realtime(state: GunState, status: 1 | 2 | 3): RealtimeData {
     gunCableCode: 0n,
     socPercent: state.pileType === 'AC' ? 0 : (snapshot?.socPercent ?? 0),
     batteryMaxTemperatureCelsius: -50,
-    chargedMinutes: 0,
+    chargedMinutes: chargedMinutes(snapshot),
     remainingMinutes: 0,
     energyTenThousandths: snapshot?.totalEnergy4 ?? 0n,
     lossEnergyTenThousandths: snapshot?.totalLossEnergy4 ?? 0n,
@@ -475,10 +492,25 @@ function transactionRecord(
     totalAmountTenThousandths: snapshot.totalAmount4,
     vin: attempt.vin,
     transactionType:
-      attempt.source === 'remote' ? 1 : attempt.source === 'card' ? 2 : 4,
+      attempt.source === 'remote' ? 1 : attempt.source === 'card' ? 2 : 5,
     transactionTime: endTime,
     stopReason,
     physicalCard: copyBuffer(attempt.physicalCard),
+  }
+}
+
+function ownTransactionRecord(record: TransactionRecord): TransactionRecord {
+  return {
+    ...record,
+    transactionId: copyBuffer(record.transactionId),
+    startTime: new Date(record.startTime),
+    endTime: new Date(record.endTime),
+    sharp: { ...record.sharp },
+    peak: { ...record.peak },
+    flat: { ...record.flat },
+    valley: { ...record.valley },
+    transactionTime: new Date(record.transactionTime),
+    physicalCard: copyBuffer(record.physicalCard),
   }
 }
 
@@ -491,8 +523,9 @@ function settleAttempt(
   const attempt = state.startAttempt
   if (!attempt) return rejected(state, '当前无启动尝试')
   const record = transactionRecord(state, now, stopReason)
+  const persistedRecord = ownTransactionRecord(record)
   const bill: BillRecord = {
-    record,
+    record: persistedRecord,
     model: attempt.model,
     clockOffsetMs: attempt.clockOffsetMs,
     createdAt: now,
@@ -508,7 +541,10 @@ function settleAttempt(
   return accepted(state, next, [
     ...prefix,
     { type: 'persistBill', bill },
-    send({ type: MessageType.TRANSACTION_RECORD, body: record }),
+    send({
+      type: MessageType.TRANSACTION_RECORD,
+      body: ownTransactionRecord(record),
+    }),
   ])
 }
 
@@ -519,15 +555,19 @@ function failedAttemptEffects(
   stopReason: StopReason,
 ): GunEffect[] {
   const record = transactionRecord(state, now, stopReason, attempt)
+  const persistedRecord = ownTransactionRecord(record)
   const bill: BillRecord = {
-    record,
+    record: persistedRecord,
     model: attempt.model,
     clockOffsetMs: attempt.clockOffsetMs,
     createdAt: now,
   }
   return [
     { type: 'persistBill', bill },
-    send({ type: MessageType.TRANSACTION_RECORD, body: record }),
+    send({
+      type: MessageType.TRANSACTION_RECORD,
+      body: ownTransactionRecord(record),
+    }),
   ]
 }
 
@@ -568,7 +608,7 @@ function dcStartMessages(state: GunState): GunEffect[] {
   ]
 }
 
-function dcStopMessages(state: GunState, abnormal: boolean): GunEffect[] {
+function dcStopMessages(state: GunState, cause: StopCause): GunEffect[] {
   const header = dcHeader(state)
   const profile = state.dcProfile
   if (!profile) throw new Error('A DC protocol profile is required')
@@ -580,12 +620,14 @@ function dcStopMessages(state: GunState, abnormal: boolean): GunEffect[] {
         ...header,
         ...profile.chargingEnd,
         stopSocPercent: snapshot?.socPercent ?? 0,
-        chargedMinutes: 0,
-        outputEnergyTenths: Number((snapshot?.totalEnergy4 ?? 0n) / 1000n),
+        chargedMinutes: chargedMinutes(snapshot),
+        outputEnergyTenths: Number(
+          roundNonnegativeRatio(snapshot?.totalEnergy4 ?? 0n, 1000n),
+        ),
       },
     }),
   ]
-  if (!abnormal) return effects
+  if (!ABNORMAL_STOPS.has(cause)) return effects
   effects.push(
     send({
       type: MessageType.CHARGER_STOP,
@@ -595,12 +637,13 @@ function dcStopMessages(state: GunState, abnormal: boolean): GunEffect[] {
         manualStop: 0,
         faultStop: 1,
         bmsInitiatedStop: 0,
-        chargerOvertemperatureFault: 0,
-        chargingConnectorFault: 0,
+        chargerOvertemperatureFault: cause === 'temperature' ? 1 : 0,
+        chargingConnectorFault:
+          cause === 'unplugged' || cause === 'electronic-lock' ? 1 : 0,
         chargerInternalOvertemperatureFault: 0,
-        energyTransferFault: 0,
-        emergencyStopFault: state.emergencyStopped ? 1 : 0,
-        otherFault: 1,
+        energyTransferFault: cause === 'module-fault' ? 1 : 0,
+        emergencyStopFault: cause === 'emergency-stop' ? 1 : 0,
+        otherFault: cause === 'device-fault' ? 1 : 0,
         currentMismatchError: 0,
         abnormalVoltageError: 0,
       },
@@ -617,6 +660,30 @@ function startupFailureForState(state: GunState): RemoteStartFailure | undefined
   if (state.phase !== 'idle') return 'already-charging'
   if (!state.pluggedIn) return 'unplugged'
   return undefined
+}
+
+function physicalStartupFailure(state: GunState): StartupFailure | undefined {
+  if (state.emergencyStopped) return 'emergency-stop'
+  if (state.fault) return state.fault
+  if (!state.pluggedIn) return 'unplugged'
+  return undefined
+}
+
+function terminateUnsafeAttempt(
+  state: GunState,
+  previousState: GunState,
+  now: number,
+  failure: StartupFailure,
+  timer: GunTimer,
+  prefix: readonly GunEffect[] = [],
+): Transition {
+  const settled = settleAttempt(
+    state,
+    now,
+    mapStartupFailureToStopReason(failure),
+    [{ type: 'cancel', timer }, ...prefix],
+  )
+  return { ...settled, previousState }
 }
 
 export function createInitialGunState(options: InitialGunOptions): GunState {
@@ -649,6 +716,16 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       const plugged = { ...state, pluggedIn: true }
       if (state.phase !== 'waiting-for-plug' || !state.startAttempt)
         return accepted(state, plugged)
+      const unsafe = physicalStartupFailure(plugged)
+      if (unsafe) {
+        return terminateUnsafeAttempt(
+          plugged,
+          state,
+          command.now,
+          unsafe,
+          'unplugged-window',
+        )
+      }
       const next = { ...plugged, phase: 'starting' as const }
       return accepted(state, next, [
         { type: 'cancel', timer: 'unplugged-window' },
@@ -663,12 +740,35 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'unplug': {
       if (!state.pluggedIn) return rejected(state, '车辆未连接')
       const unplugged = { ...state, pluggedIn: false }
+      if (state.phase === 'starting' && state.startAttempt) {
+        return terminateUnsafeAttempt(
+          unplugged,
+          state,
+          command.now,
+          'unplugged',
+          'startup-deadline',
+        )
+      }
       if (state.phase !== 'charging') return accepted(state, unplugged)
       return stopCharging(unplugged, state, command.now, 'unplugged')
     }
     case 'setFault': {
       if (state.fault) return rejected(state, '故障已存在')
       const faulted = { ...state, fault: command.fault }
+      if (
+        (state.phase === 'waiting-for-plug' || state.phase === 'starting') &&
+        state.startAttempt
+      ) {
+        return terminateUnsafeAttempt(
+          faulted,
+          state,
+          command.now,
+          command.fault,
+          state.phase === 'waiting-for-plug'
+            ? 'unplugged-window'
+            : 'startup-deadline',
+        )
+      }
       if (state.phase !== 'charging') return accepted(state, faulted)
       const cause: StopCause =
         command.fault === 'temperature'
@@ -686,6 +786,20 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'emergencyStop': {
       if (state.emergencyStopped) return rejected(state, '急停已触发')
       const stopped = { ...state, emergencyStopped: true }
+      if (
+        (state.phase === 'waiting-for-plug' || state.phase === 'starting') &&
+        state.startAttempt
+      ) {
+        return terminateUnsafeAttempt(
+          stopped,
+          state,
+          command.now,
+          'emergency-stop',
+          state.phase === 'waiting-for-plug'
+            ? 'unplugged-window'
+            : 'startup-deadline',
+        )
+      }
       if (state.phase !== 'charging') return accepted(state, stopped)
       return stopCharging(stopped, state, command.now, 'emergency-stop')
     }
@@ -722,6 +836,16 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'enterCharging': {
       if (!state.startAttempt || state.phase !== 'starting')
         return rejected(state, '当前不在启动流程')
+      const unsafe = physicalStartupFailure(state)
+      if (unsafe) {
+        return terminateUnsafeAttempt(
+          state,
+          state,
+          command.now,
+          unsafe,
+          'startup-deadline',
+        )
+      }
       const next = { ...state, phase: 'charging' as const }
       return accepted(state, next, [
         { type: 'cancel', timer: 'startup-deadline' },
@@ -759,7 +883,7 @@ function beginRemoteStart(
     return accepted(state, state, [send(remoteResponse(request, 0, 1))])
   }
   if (request.gunCode !== state.gunCode) {
-    return accepted(state, state, [send(remoteResponse(request, 0, 5))])
+    return accepted(state, state, [send(remoteResponse(request, 0, 1))])
   }
   const failure = startupFailureForState(state)
   if (failure === 'no-billing-model') {
@@ -832,9 +956,9 @@ function remoteStop(
   if (request.pileCode !== state.pileCode)
     return accepted(state, state, [response(0, 1)])
   if (request.gunCode !== state.gunCode)
-    return accepted(state, state, [response(0, 2)])
+    return accepted(state, state, [response(0, 1)])
   if (state.phase !== 'charging')
-    return accepted(state, state, [response(0, 3)])
+    return accepted(state, state, [response(0, 2)])
   return stopCharging(
     state,
     state,
@@ -910,14 +1034,25 @@ function authorizationResponse(
     vin: auth.request.vin,
     balance: response.balance,
   })
+  const starting: GunState = {
+    ...state,
+    phase: 'starting',
+    authAttempt: undefined,
+    startAttempt: attempt,
+  }
+  const unsafe = physicalStartupFailure(starting)
+  if (unsafe) {
+    return terminateUnsafeAttempt(
+      starting,
+      state,
+      now,
+      unsafe,
+      'auth-deadline',
+    )
+  }
   return accepted(
     state,
-    {
-      ...state,
-      phase: 'starting',
-      authAttempt: undefined,
-      startAttempt: attempt,
-    },
+    starting,
     [
       { type: 'cancel', timer: 'auth-deadline' },
       { type: 'schedule', timer: 'startup-deadline', dueAt: now + 90_000 },
@@ -968,7 +1103,7 @@ function stopCharging(
   const status = abnormal ? 1 : 2
   const protocolEffects = [
     ...(effectiveState.pileType === 'DC'
-      ? dcStopMessages(effectiveState, abnormal)
+      ? dcStopMessages(effectiveState, cause)
       : []),
     send({
       type: MessageType.REALTIME_DATA,

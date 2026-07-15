@@ -21,7 +21,8 @@ describe('start policy mappings', () => {
   it.each([
     ['unplugged', 0x4b],
     ['device-fault', 0x4a],
-    ['module-fault', 0x4a],
+    ['module-fault', 0x4f],
+    ['emergency-stop', 0x50],
     ['already-charging', 0x65],
     ['bms-not-ready', 0x52],
     ['temperature', 0x53],
@@ -42,10 +43,10 @@ describe('start policy mappings', () => {
   })
 
   it.each([
-    ['offline', 0x01, false],
-    ['device-fault', 0x02, false],
+    ['offline', 0x04, false],
+    ['device-fault', 0x03, false],
     ['no-billing-model', 0x03, false],
-    ['already-charging', 0x04, false],
+    ['already-charging', 0x02, false],
     ['unplugged', 0x05, true],
   ] as const)(
     'maps remote %s to 0x33 reason %# and window eligibility',
