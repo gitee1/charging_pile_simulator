@@ -27,6 +27,7 @@ import {
   rateSettingSchema,
   scenarioSchema,
 } from "../../../src/core/domain/models";
+import type { PileInput } from "../../../src/core/domain/models";
 
 const validPile = () => ({
   pileCode: "00123456789012",
@@ -52,6 +53,9 @@ const validPile = () => ({
   defaultScenarioId: "normal-dc",
 });
 
+const typedPile = validPile() satisfies PileInput;
+void typedPile;
+
 const validScenario = () => ({
   id: "normal-dc",
   name: "直流正常充电",
@@ -69,7 +73,7 @@ const validScenario = () => ({
     handshake: {
       bmsProtocolVersion: "010600",
       batteryType: 1,
-      ratedCapacityTenthsAh: "001000",
+      ratedCapacityTenthsAh: "1000",
       ratedTotalVoltageTenths: "7500",
       manufacturer: "YKC",
       batteryPackSerial: "01020304",
@@ -298,18 +302,29 @@ describe("pile configuration schema", () => {
     }
   });
 
-  it("returns owned mutable defaults from definitions, descriptors and schema", () => {
+  it("deep-freezes exported descriptors and defaults without affecting schema or CSV", () => {
+    const headerBefore = exportPilesCsv([
+      pileConfigSchema.parse(validPile()),
+    ]).split("\r\n")[0];
+    const protocol = PILE_FIELD_DESCRIPTORS.find(
+      ({ key }) => key === "protocolVersion",
+    );
     const descriptorDefault = PILE_FIELD_DESCRIPTORS.find(
       ({ key }) => key === "reconnectDelays",
-    )?.defaultValue as number[];
-    descriptorDefault.push(99);
-    expect(
-      PILE_FIELD_DESCRIPTORS.find(({ key }) => key === "reconnectDelays")
-        ?.defaultValue,
-    ).toEqual([1, 2, 5, 10, 30]);
+    )?.defaultValue as readonly number[];
+    expect(() =>
+      Reflect.apply(Array.prototype.push, PILE_FIELD_DESCRIPTORS, [{}]),
+    ).toThrow(TypeError);
+    expect(Reflect.set(protocol?.range ?? [], "0", -1)).toBe(false);
+    expect(protocol?.range?.[0]).toBe(10);
+    expect(() =>
+      Reflect.apply(Array.prototype.push, descriptorDefault, [99]),
+    ).toThrow(TypeError);
     const exportedDefault = (DEFAULT_PILE_CONFIG as Record<string, unknown>)
-      .reconnectDelays as number[];
-    exportedDefault.push(99);
+      .reconnectDelays as readonly number[];
+    expect(() =>
+      Reflect.apply(Array.prototype.push, exportedDefault, [99]),
+    ).toThrow(TypeError);
     expect(
       (DEFAULT_PILE_CONFIG as Record<string, unknown>).reconnectDelays,
     ).toEqual([1, 2, 5, 10, 30]);
@@ -322,6 +337,9 @@ describe("pile configuration schema", () => {
       pileConfigSchema.parse({ ...validPile(), reconnectDelays: undefined })
         .reconnectDelays,
     ).toEqual([1, 2, 5, 10, 30]);
+    expect(
+      exportPilesCsv([pileConfigSchema.parse(validPile())]).split("\r\n")[0],
+    ).toBe(headerBefore);
   });
 
   it.each([
@@ -343,6 +361,51 @@ describe("scenario and rate settings", () => {
     expect(scenario.powerKw).toBe("060.000");
     expect(scenario).not.toHaveProperty("socket");
     expect(scenario).not.toHaveProperty("timer");
+  });
+
+  it.each([
+    ["powerKw", "1", true],
+    ["powerKw", "1.000", true],
+    ["powerKw", "1.0000", false],
+    ["voltageV", "750.0", true],
+    ["voltageV", "750.01", false],
+    ["currentA", "80.0", true],
+    ["currentA", "80.01", false],
+    ["batteryCapacityKwh", "100.0000", true],
+    ["batteryCapacityKwh", "100.00000", false],
+  ])("enforces persisted decimal precision %s=%s", (field, value, accepted) => {
+    expect(
+      scenarioSchema.safeParse({ ...validScenario(), [field]: value }).success,
+    ).toBe(accepted);
+  });
+
+  it("rejects oversized numeric text before protocol conversion", () => {
+    const digits = "9".repeat(100_000);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        bms: {
+          ...validScenario().bms,
+          parameters: {
+            ...validScenario().bms.parameters,
+            maxTotalVoltageTenths: digits,
+          },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      rateSettingSchema.safeParse({
+        ...validRate(),
+        peakElectricityRate: digits,
+      }).success,
+    ).toBe(false);
+    expect(
+      scenarioSchema.safeParse({
+        ...validScenario(),
+        endCondition: "DURATION",
+        endTarget: digits,
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects runtime timer and socket state from serializable models", () => {
@@ -685,6 +748,36 @@ describe("configuration import and export", () => {
     expect(exportConfigurationJson(parsed)).toContain('"000130000"');
   });
 
+  it("rejects JSON input over five MiB before parsing", () => {
+    expect(() =>
+      importConfigurationJson(" ".repeat(5 * 1024 * 1024 + 1)),
+    ).toThrowError(
+      expect.objectContaining({ name: "ConfigurationImportError" }),
+    );
+  });
+
+  it("limits every configuration envelope array to 1000 items", () => {
+    const parsed = configurationSchema.parse(config());
+    expect(
+      configurationSchema.safeParse({
+        ...parsed,
+        piles: Array.from({ length: 1001 }, () => validPile()),
+      }).success,
+    ).toBe(false);
+    expect(
+      configurationSchema.safeParse({
+        ...parsed,
+        scenarios: Array.from({ length: 1001 }, () => validScenario()),
+      }).success,
+    ).toBe(false);
+    expect(
+      configurationSchema.safeParse({
+        ...parsed,
+        rateSettings: Array.from({ length: 1001 }, () => validRate()),
+      }).success,
+    ).toBe(false);
+  });
+
   it("round trips every pile CSV field including arrays, commas, quotes and formula-like text", () => {
     const pile = {
       ...validPile(),
@@ -724,8 +817,13 @@ describe("configuration import and export", () => {
   });
 
   it("allows quoted CRLF to reach header validation", () => {
-    expect(() => importPilesCsv('"header\r\ncontinued"')).not.toThrow(
-      CsvFormatError,
+    expect(() => importPilesCsv('"header\r\ncontinued"')).toThrowError(
+      expect.objectContaining({
+        name: "CsvFormatError",
+        row: 1,
+        column: 1,
+        cause: expect.anything(),
+      }),
     );
   });
 
@@ -752,7 +850,78 @@ describe("configuration import and export", () => {
       importPilesCsv(`${lines[0]},unknown\r\n${lines[1]},x`),
     ).toThrow();
     expect(() => importPilesCsv(`${csv}\r\n${lines[1]}`)).toThrowError(
-      expect.objectContaining({ name: "ZodError" }),
+      expect.objectContaining({
+        name: "CsvFormatError",
+        row: 3,
+        column: 1,
+        cause: expect.anything(),
+      }),
     );
+  });
+
+  it("rejects oversized CSV files, cells, and row counts with coordinates", () => {
+    expect(() => importPilesCsv("x".repeat(5 * 1024 * 1024 + 1))).toThrowError(
+      expect.objectContaining({ name: "CsvFormatError", row: 1, column: 1 }),
+    );
+    expect(() => importPilesCsv(`"${"x".repeat(64 * 1024 + 1)}"`)).toThrowError(
+      expect.objectContaining({ name: "CsvFormatError", row: 1, column: 1 }),
+    );
+    expect(() =>
+      importPilesCsv(Array.from({ length: 1002 }, () => "x").join("\r\n")),
+    ).toThrowError(
+      expect.objectContaining({ name: "CsvFormatError", row: 1002 }),
+    );
+  });
+
+  it("wraps every CSV semantic failure with row, column, and cause", () => {
+    const csv = exportPilesCsv([
+      pileConfigSchema.parse({ ...validPile(), reconnectDelays: [1] }),
+    ]);
+    const [header, row] = csv.split("\r\n");
+    const headers = header.split(",");
+    const cells = row.split(",");
+    const reconnectColumn = headers.indexOf("reconnectDelays") + 1;
+    const portColumn = headers.indexOf("port") + 1;
+    const pileCodeColumn = headers.indexOf("pileCode") + 1;
+    const assertions: Array<[string, number, number]> = [
+      [`wrong,${headers.slice(1).join(",")}\r\n${row}`, 1, 1],
+      [`${header}\r\n${cells.slice(0, -1).join(",")}`, 2, cells.length],
+      [
+        `${header}\r\n${cells
+          .map((cell, index) =>
+            index === reconnectColumn - 1 ? "not-json" : cell,
+          )
+          .join(",")}`,
+        2,
+        reconnectColumn,
+      ],
+      [
+        `${header}\r\n${cells
+          .map((cell, index) => (index === portColumn - 1 ? "abc" : cell))
+          .join(",")}`,
+        2,
+        portColumn,
+      ],
+      [
+        `${header}\r\n${cells
+          .map((cell, index) => (index === pileCodeColumn - 1 ? "bad" : cell))
+          .join(",")}`,
+        2,
+        pileCodeColumn,
+      ],
+    ];
+    for (const [input, rowNumber, column] of assertions) {
+      try {
+        importPilesCsv(input);
+        throw new Error("expected CSV failure");
+      } catch (error) {
+        expect(error).toBeInstanceOf(CsvFormatError);
+        expect(error).toMatchObject({
+          row: rowNumber,
+          column,
+          cause: expect.anything(),
+        });
+      }
+    }
   });
 });

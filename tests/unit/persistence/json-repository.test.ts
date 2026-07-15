@@ -1,4 +1,11 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -245,6 +252,255 @@ describe("JsonRepository", () => {
     ).toBe("first");
   });
 
+  it("serializes saves across repository instances and preserves the prior backup", async () => {
+    const root = await temporaryRoot();
+    let releaseFirst!: () => void;
+    let signalFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      signalFirst = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const first = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: async (_temporary, target) => {
+          if (target.endsWith("config.json")) {
+            signalFirst();
+            await release;
+          }
+        },
+      },
+    });
+    const second = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+    });
+    const saveFirst = first.save({ schemaVersion: 1, value: "first" });
+    await firstBlocked;
+    const saveSecond = second.save({ schemaVersion: 1, value: "second" });
+    releaseFirst();
+    await Promise.all([saveFirst, saveSecond]);
+    expect(await second.load()).toEqual({ schemaVersion: 1, value: "second" });
+    expect(
+      JSON.parse(await readFile(path.join(root, "config.json.bak"), "utf8")),
+    ).toEqual({ schemaVersion: 1, value: "first" });
+  });
+
+  it("snapshots validated input before waiting in the target queue", async () => {
+    const root = await temporaryRoot();
+    let releaseFirst!: () => void;
+    let signalFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      signalFirst = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const slow = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: async (_temporary, target) => {
+          if (target.endsWith("config.json")) {
+            signalFirst();
+            await release;
+          }
+        },
+      },
+    });
+    const queued = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+    });
+    const saveFirst = slow.save({ schemaVersion: 1, value: "first" });
+    await firstBlocked;
+    const input = { schemaVersion: 1 as const, value: "call-time" };
+    const saveSecond = queued.save(input);
+    input.value = "mutated-after-save";
+    releaseFirst();
+    await Promise.all([saveFirst, saveSecond]);
+    expect(await queued.load()).toEqual({
+      schemaVersion: 1,
+      value: "call-time",
+    });
+  });
+
+  it("uses exclusive unique temp files, retries EEXIST, and cleans up only its own temp", async () => {
+    const root = await temporaryRoot();
+    const collision = path.join(
+      root,
+      `config.json.${process.pid}.collision.tmp`,
+    );
+    await writeFile(collision, "do-not-touch");
+    const tokens = ["collision", "fresh"];
+    const flags: string[] = [];
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      temporaryTokenFactory: () => tokens.shift() ?? "unexpected",
+      fileSystem: {
+        open: async (file, flag) => {
+          flags.push(String(flag));
+          return open(file, flag);
+        },
+      },
+    });
+    await repository.save({ schemaVersion: 1, value: "valid" });
+    expect(flags).toContain("wx");
+    expect(await readFile(collision, "utf8")).toBe("do-not-touch");
+    await expect(
+      readFile(path.join(root, `config.json.${process.pid}.fresh.tmp`), "utf8"),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects target and backup symlinks before following them", async () => {
+    const root = await temporaryRoot();
+    const target = path.join(root, "config.json");
+    let followed = false;
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async (file) => ({
+          size: 32,
+          isSymbolicLink: () => file === target || file === `${target}.bak`,
+        }),
+        readFile: async () => {
+          followed = true;
+          return '{"schemaVersion":1,"value":"outside"}';
+        },
+      },
+    });
+    await expect(repository.load()).rejects.toBeInstanceOf(PersistenceError);
+    await expect(
+      repository.save({ schemaVersion: 1, value: "new" }),
+    ).rejects.toBeInstanceOf(PersistenceError);
+    expect(followed).toBe(false);
+  });
+
+  it("rejects an existing backup symlink even when the target is absent", async () => {
+    const root = await temporaryRoot();
+    const target = path.join(root, "config.json");
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      fileSystem: {
+        lstat: async (file) => {
+          if (file === target)
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          return {
+            size: 32,
+            isSymbolicLink: () => file === `${target}.bak`,
+          };
+        },
+      },
+    });
+    await expect(
+      repository.save({ schemaVersion: 1, value: "new" }),
+    ).rejects.toBeInstanceOf(PersistenceError);
+    await expect(readFile(target, "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("rejects repository files over five MiB before reading JSON", async () => {
+    const root = await temporaryRoot();
+    await writeFile(
+      path.join(root, "config.json"),
+      Buffer.alloc(5 * 1024 * 1024 + 1, 0x20),
+    );
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+    });
+    await expect(repository.load()).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringContaining("config.json"),
+      cause: expect.anything(),
+    });
+  });
+
+  it("continues the process-wide queue after a failed save", async () => {
+    const root = await temporaryRoot();
+    const failing = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: (_temporary, target) => {
+          if (target.endsWith("config.json")) throw new Error("fail once");
+        },
+      },
+    });
+    const recovery = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+    });
+    await expect(
+      failing.save({ schemaVersion: 1, value: "failed" }),
+    ).rejects.toBeInstanceOf(PersistenceError);
+    await recovery.save({ schemaVersion: 1, value: "recovered" });
+    expect(await recovery.load()).toEqual({
+      schemaVersion: 1,
+      value: "recovered",
+    });
+  });
+
+  it("wraps serialization failures with a Chinese action, path, and cause", async () => {
+    const root = await temporaryRoot();
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: z.any(),
+    });
+    await expect(repository.save({ value: 1n })).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/序列化.*config\.json/u),
+      cause: expect.anything(),
+    });
+  });
+
+  it("reports the latest migrated version and validation error", async () => {
+    const root = await temporaryRoot();
+    await writeFile(
+      path.join(root, "config.json"),
+      '{"schemaVersion":0,"legacy":"old"}',
+    );
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: z.object({
+        schemaVersion: z.literal(2),
+        value: z.string(),
+      }),
+      migrations: {
+        0: () => ({ schemaVersion: 1, value: 123 }),
+        1: (input) => ({ ...input, schemaVersion: 2 }),
+      },
+    });
+    await expect(repository.load()).rejects.toMatchObject({
+      name: "PersistenceError",
+      message: expect.stringMatching(/0.*2|2.*0/u),
+      cause: expect.objectContaining({
+        issues: expect.arrayContaining([
+          expect.objectContaining({ path: ["value"] }),
+        ]),
+      }),
+    });
+  });
+
   it("rejects traversal file names and invalid values before writing", async () => {
     const root = await temporaryRoot();
     expect(
@@ -282,6 +538,15 @@ describe("JsonRepository", () => {
     "config.json.",
     "config.json ",
     "normal. ",
+    "config.json:stream",
+    'config".json',
+    "config*.json",
+    "config?.json",
+    "config<.json",
+    "config>.json",
+    "config|.json",
+    "config\0.json",
+    "config\u001f.json",
   ])("rejects unsafe repository filename %j", async (fileName) => {
     const root = await temporaryRoot();
     expect(

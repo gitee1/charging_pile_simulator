@@ -6,17 +6,37 @@ export class CsvFormatError extends Error {
   readonly row: number;
   readonly column: number;
 
-  constructor(message: string, row = 1, column = 1) {
-    super(message);
+  constructor(message: string, row = 1, column = 1, options?: ErrorOptions) {
+    super(message, options);
     this.name = "CsvFormatError";
     this.row = row;
     this.column = column;
   }
 }
 
+export class ConfigurationImportError extends Error {
+  readonly code: "INPUT_TOO_LARGE" | "INVALID_JSON";
+
+  constructor(
+    message: string,
+    code: "INPUT_TOO_LARGE" | "INVALID_JSON",
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "ConfigurationImportError";
+    this.code = code;
+  }
+}
+
+export const MAX_CONFIGURATION_BYTES = 5 * 1024 * 1024;
+export const MAX_CSV_BYTES = 5 * 1024 * 1024;
+const MAX_CSV_ROWS = 1001;
+const MAX_CSV_CELL_BYTES = 64 * 1024;
+const MAX_CONFIGURATION_ITEMS = 1000;
+
 type FieldControl = "text" | "number" | "select" | "number-list";
-interface PileFieldDescriptor {
-  key: string;
+interface PileFieldDescriptor<K extends string = string> {
+  key: K;
   label: string;
   control: FieldControl;
   defaultValue?: unknown;
@@ -52,60 +72,62 @@ function validHost(host: string): boolean {
     );
 }
 
-interface PileFieldDefinition extends PileFieldDescriptor {
-  schema: z.ZodType;
+interface PileFieldDefinition<
+  K extends string = string,
+  S extends z.ZodType = z.ZodType,
+> extends PileFieldDescriptor<K> {
+  schema: S;
   defaultFactory?: () => unknown;
 }
-function customField(
-  key: string,
+function customField<const K extends string, S extends z.ZodType>(
+  key: K,
   label: string,
   control: FieldControl,
-  schema: z.ZodType,
+  schema: S,
   metadata: Pick<PileFieldDescriptor, "range"> = {},
   defaultFactory?: () => unknown,
-): PileFieldDefinition {
+): PileFieldDefinition<K, S> {
   return {
     key,
     label,
     control,
     ...metadata,
-    schema: defaultFactory ? schema.default(defaultFactory) : schema,
+    schema,
     defaultFactory,
   };
 }
-function numberField(
-  key: string,
+function numberField<const K extends string>(
+  key: K,
   label: string,
   minimum: number,
   maximum: number,
   defaultValue: number,
-): PileFieldDefinition {
+) {
   return customField(
     key,
     label,
     "number",
-    integerRange(minimum, maximum),
+    integerRange(minimum, maximum).default(() => defaultValue),
     { range: [minimum, maximum] },
     () => defaultValue,
   );
 }
-function enumField(
-  key: string,
-  label: string,
-  options: readonly [string, ...string[]],
-  defaultValue: string,
-): PileFieldDefinition {
+function enumField<
+  const K extends string,
+  const O extends readonly [string, ...string[]],
+>(key: K, label: string, options: O, defaultValue: O[number]) {
+  const schema = z.enum(options).default(() => defaultValue);
   return {
     key,
     label,
-    control: "select",
+    control: "select" as const,
     options,
-    schema: z.enum(options).default(() => defaultValue),
+    schema,
     defaultFactory: () => defaultValue,
-  };
+  } satisfies PileFieldDefinition<K, typeof schema>;
 }
 
-const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
+const PILE_FIELD_DEFINITIONS = [
   customField("pileCode", "桩号", "text", z.string().regex(/^\d{14}$/)),
   enumField("pileType", "桩类型", ["AC", "DC"], "DC"),
   numberField("gunCount", "枪数量", 1, 8, 2),
@@ -114,7 +136,7 @@ const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
     "programVersion",
     "程序版本",
     "text",
-    printableAscii,
+    printableAscii.default(() => "V1.0"),
     { range: [1, 8] },
     () => "V1.0",
   ),
@@ -123,7 +145,10 @@ const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
     "simNumber",
     "SIM卡号",
     "text",
-    z.string().regex(/^\d{0,20}$/),
+    z
+      .string()
+      .regex(/^\d{0,20}$/)
+      .default(() => ""),
     { range: [0, 20] },
     () => "",
   ),
@@ -137,7 +162,10 @@ const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
     "host",
     "平台主机",
     "text",
-    z.string().refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名"),
+    z
+      .string()
+      .refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名")
+      .default(() => "127.0.0.1"),
     {},
     () => "127.0.0.1",
   ),
@@ -152,7 +180,11 @@ const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
     "reconnectDelays",
     "重连退避",
     "number-list",
-    z.array(integerRange(1, 300)).min(1).max(10),
+    z
+      .array(integerRange(1, 300))
+      .min(1)
+      .max(10)
+      .default(() => [1, 2, 5, 10, 30]),
     { range: [1, 300] },
     () => [1, 2, 5, 10, 30],
   ),
@@ -178,76 +210,80 @@ const PILE_FIELD_DEFINITIONS: readonly PileFieldDefinition[] = [
     "defaultScenarioId",
     "默认充电场景",
     "text",
-    z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+    z
+      .string()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
+      .default(() => "normal"),
     {},
     () => "normal",
   ),
-];
+] as const satisfies readonly PileFieldDefinition[];
 
-function defaultObject(): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const field of PILE_FIELD_DEFINITIONS)
-    if (field.defaultFactory)
-      Object.defineProperty(result, field.key, {
-        enumerable: true,
-        get: field.defaultFactory,
-      });
-  return result;
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const nested of Object.values(value)) deepFreeze(nested);
+    Object.freeze(value);
+  }
+  return value;
 }
-export const PILE_DEFAULTS = defaultObject() as {
-  protocolVersion: number;
-  reconnectDelays: number[];
-  [key: string]: unknown;
-};
+
+function immutableDefault(factory: () => unknown): unknown {
+  return deepFreeze(factory());
+}
+
+function defaultSnapshot(): Record<string, unknown> {
+  return Object.fromEntries(
+    PILE_FIELD_DEFINITIONS.flatMap((field) =>
+      field.defaultFactory ? [[field.key, field.defaultFactory()]] : [],
+    ),
+  );
+}
+
+export const PILE_DEFAULTS: Readonly<Record<string, unknown>> =
+  deepFreeze(defaultSnapshot());
 export const PILE_FIELD_DESCRIPTORS: readonly PileFieldDescriptor[] =
-  PILE_FIELD_DEFINITIONS.map((field) => {
-    const descriptor: PileFieldDescriptor = {
-      key: field.key,
-      label: field.label,
-      control: field.control,
-      ...(field.range ? { range: field.range } : {}),
-      ...(field.options ? { options: field.options } : {}),
-    };
-    if (field.defaultFactory)
-      Object.defineProperty(descriptor, "defaultValue", {
-        enumerable: true,
-        get: field.defaultFactory,
-      });
-    return descriptor;
-  });
-export const DEFAULT_PILE_CONFIG = defaultObject();
+  Object.freeze(
+    PILE_FIELD_DEFINITIONS.map((field) => {
+      const descriptor: PileFieldDescriptor = {
+        key: field.key,
+        label: field.label,
+        control: field.control,
+        ...("range" in field && field.range
+          ? { range: Object.freeze([...field.range]) }
+          : {}),
+        ...("options" in field && field.options
+          ? { options: Object.freeze([...field.options]) }
+          : {}),
+      };
+      if (field.defaultFactory)
+        Object.defineProperty(descriptor, "defaultValue", {
+          enumerable: true,
+          get: () => immutableDefault(field.defaultFactory!),
+        });
+      return Object.freeze(descriptor);
+    }),
+  );
+export const DEFAULT_PILE_CONFIG: Readonly<Record<string, unknown>> =
+  deepFreeze(defaultSnapshot());
 
-interface PileInput {
-  pileCode: string;
-  pileType: "AC" | "DC";
-  gunCount: number;
-  protocolVersion: number;
-  programVersion: string;
-  networkType: "SIM" | "LAN" | "WAN" | "OTHER";
-  simNumber: string;
-  carrier: "MOBILE" | "TELECOM" | "UNICOM" | "OTHER";
-  host: string;
-  port: number;
-  loginTimeout: number;
-  authTimeout: number;
-  heartbeatInterval: number;
-  idleRealtimeInterval: number;
-  chargingRealtimeInterval: number;
-  bmsInterval: number;
-  reconnectDelays: number[];
-  disconnectPolicy: "CONTINUE_LOCAL_CHARGING" | "STOP_IMMEDIATELY";
-  unpluggedStartPolicy: "V16_WAIT_60_SECONDS" | "STRICT_IMMEDIATE_FAILURE";
-  billRetryPolicy:
-    "THIRTY_SECOND_THREE_RETRIES" | "FIVE_MINUTE_ONCE" | "COMBINED_COMPATIBLE";
-  defaultScenarioId: string;
-  nonstandardTest?: boolean;
+type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
+  [F in D[number] as F["key"]]: F["schema"];
+};
+
+function schemasFromDefinitions<const D extends readonly PileFieldDefinition[]>(
+  definitions: D,
+): SchemasFromDefinitions<D> {
+  return Object.fromEntries(
+    definitions.map((field) => [field.key, field.schema]),
+  ) as SchemasFromDefinitions<D>;
 }
-const pileShape = Object.fromEntries(
-  PILE_FIELD_DEFINITIONS.map((field) => [field.key, field.schema]),
-);
+
+const pileShape = schemasFromDefinitions(PILE_FIELD_DEFINITIONS);
 const pileInputSchema = z
   .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
-  .strict() as unknown as z.ZodType<PileInput>;
+  .strict();
+
+export type PileInput = z.input<typeof pileInputSchema>;
 
 export const pileConfigSchema = pileInputSchema.transform((pile) => ({
   ...pile,
@@ -261,6 +297,7 @@ export const pileConfigSchema = pileInputSchema.transform((pile) => ({
 
 export const pileListSchema = z
   .array(pileConfigSchema)
+  .max(MAX_CONFIGURATION_ITEMS)
   .superRefine((piles, context) => {
     const seen = new Set<string>();
     piles.forEach((pile, index) => {
@@ -275,22 +312,53 @@ export const pileListSchema = z
   });
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
-const decimalText = z.string().regex(/^\d+(?:\.\d+)?$/);
-const protocolUintText = (maximum: bigint) =>
+const decimalText = (fractionDigits: number, integerDigits = 12) =>
   z
     .string()
-    .regex(/^\d+$/)
-    .refine((text) => BigInt(text) <= maximum);
-const protocolSignedText = (minimum: bigint, maximum: bigint) =>
-  z
-    .string()
-    .regex(/^-?\d+$/)
-    .refine(
-      (text) =>
-        !/^-0+$/.test(text) &&
-        BigInt(text) >= minimum &&
-        BigInt(text) <= maximum,
+    .max(integerDigits + fractionDigits + 1)
+    .regex(
+      new RegExp(`^\\d{1,${integerDigits}}(?:\\.\\d{1,${fractionDigits}})?$`),
     );
+const protocolUintText = (maximum: bigint, maximumLength: number) =>
+  z.string().superRefine((text, context) => {
+    if (text.length > maximumLength) {
+      context.addIssue({
+        code: "custom",
+        message: `最多 ${maximumLength} 位数字`,
+      });
+      return;
+    }
+    if (!/^\d+$/.test(text)) {
+      context.addIssue({ code: "custom", message: "必须是十进制数字" });
+      return;
+    }
+    if (BigInt(text) > maximum)
+      context.addIssue({ code: "custom", message: "超出协议整数范围" });
+  });
+const protocolSignedText = (
+  minimum: bigint,
+  maximum: bigint,
+  maximumLength: number,
+) =>
+  z.string().superRefine((text, context) => {
+    if (text.length > maximumLength) {
+      context.addIssue({
+        code: "custom",
+        message: `最多 ${maximumLength} 个字符`,
+      });
+      return;
+    }
+    if (!/^-?\d+$/.test(text) || /^-0+$/.test(text)) {
+      context.addIssue({
+        code: "custom",
+        message: "必须是规范有符号十进制整数",
+      });
+      return;
+    }
+    const value = BigInt(text);
+    if (value < minimum || value > maximum)
+      context.addIssue({ code: "custom", message: "超出协议整数范围" });
+  });
 const fixedHex = (bytes: number) =>
   z.string().regex(new RegExp(`^[0-9a-fA-F]{${bytes * 2}}$`));
 const bmsHandshakeSchema = z
@@ -307,14 +375,14 @@ const bmsHandshakeSchema = z
       z.literal(8),
       z.literal(255),
     ]),
-    ratedCapacityTenthsAh: protocolUintText(65535n),
-    ratedTotalVoltageTenths: protocolUintText(65535n),
+    ratedCapacityTenthsAh: protocolUintText(65535n, 5),
+    ratedTotalVoltageTenths: protocolUintText(65535n, 5),
     manufacturer: z.string().regex(/^[\x20-\x7e]{0,4}$/),
     batteryPackSerial: fixedHex(4),
     manufactureYear: integerRange(1985, 2235),
     manufactureMonth: integerRange(1, 12),
     manufactureDay: integerRange(1, 31),
-    chargeCount: protocolUintText(0xffffffn),
+    chargeCount: protocolUintText(0xffffffn, 8),
     property: z.union([z.literal(0), z.literal(1)]),
     vin: z.string().regex(/^[\x20-\x7e]{17}$/),
     softwareVersion: fixedHex(8),
@@ -341,19 +409,19 @@ const bmsHandshakeSchema = z
   });
 const bmsParametersSchema = z
   .object({
-    maxCellVoltageHundredths: protocolUintText(2400n),
-    maxChargeCurrentTenths: protocolSignedText(-4000n, 61535n),
-    nominalEnergyTenths: protocolUintText(10000n),
-    maxTotalVoltageTenths: protocolUintText(65535n),
+    maxCellVoltageHundredths: protocolUintText(2400n, 4),
+    maxChargeCurrentTenths: protocolSignedText(-4000n, 61535n, 6),
+    nominalEnergyTenths: protocolUintText(10000n, 5),
+    maxTotalVoltageTenths: protocolUintText(65535n, 5),
     maxTemperatureCelsius: integerRange(-50, 200),
-    socTenthsPercent: protocolUintText(1000n),
-    currentBatteryVoltageRaw: protocolUintText(65535n),
+    socTenthsPercent: protocolUintText(1000n, 4),
+    currentBatteryVoltageRaw: protocolUintText(65535n, 5),
   })
   .strict();
 const bmsDemandSchema = z
   .object({
-    requestedVoltageTenths: protocolUintText(65535n),
-    requestedCurrentTenths: protocolSignedText(-4000n, 61535n),
+    requestedVoltageTenths: protocolUintText(65535n, 5),
+    requestedCurrentTenths: protocolSignedText(-4000n, 61535n, 6),
     chargingMode: z.union([z.literal(1), z.literal(2)]),
   })
   .strict();
@@ -372,10 +440,10 @@ export const scenarioSchema = z
     pileType: z.enum(["AC", "DC", "BOTH"]),
     mode: z.enum(["AUTO", "MANUAL"]),
     powerMode: z.enum(["POWER", "VOLTAGE_CURRENT"]),
-    powerKw: decimalText,
-    voltageV: decimalText,
-    currentA: decimalText,
-    batteryCapacityKwh: decimalText,
+    powerKw: decimalText(3),
+    voltageV: decimalText(1),
+    currentA: decimalText(1),
+    batteryCapacityKwh: decimalText(4),
     batteryTemperatureCelsius: integerRange(-50, 200),
     realtimeReportIntervalSeconds: integerRange(1, 300),
     bms: bmsScenarioSchema.nullable(),
@@ -402,6 +470,7 @@ export const scenarioSchema = z
       invalid("无结束条件时目标必须为空");
     if (scenario.endCondition === "SOC") {
       if (
+        scenario.endTarget.length > 3 ||
         !/^\d+$/.test(scenario.endTarget) ||
         BigInt(scenario.endTarget) > 100n ||
         BigInt(scenario.endTarget) !== BigInt(scenario.targetSoc) ||
@@ -411,6 +480,7 @@ export const scenarioSchema = z
     }
     if (scenario.endCondition === "DURATION") {
       if (
+        scenario.endTarget.length > 16 ||
         !/^\d+$/.test(scenario.endTarget) ||
         BigInt(scenario.endTarget) < 1n ||
         BigInt(scenario.endTarget) > BigInt(Number.MAX_SAFE_INTEGER)
@@ -422,17 +492,15 @@ export const scenarioSchema = z
       scenario.endCondition === "AMOUNT"
     ) {
       if (
-        !/^\d+(?:\.\d{1,4})?$/.test(scenario.endTarget) ||
+        scenario.endTarget.length > 17 ||
+        !/^\d{1,12}(?:\.\d{1,4})?$/.test(scenario.endTarget) ||
         !/[1-9]/.test(scenario.endTarget)
       )
         invalid("目标必须是最多四位小数的正数");
     }
   });
 
-const uint32Text = z
-  .string()
-  .regex(/^\d+$/)
-  .refine((text) => BigInt(text) <= 0xffff_ffffn, "必须在 uint32 范围内");
+const uint32Text = protocolUintText(0xffff_ffffn, 10);
 export const RATE_FIELDS = [
   "sharpElectricityRate",
   "sharpServiceRate",
@@ -462,9 +530,9 @@ export const rateSettingSchema = z
 export const configurationSchema = z
   .object({
     schemaVersion: z.literal(1),
-    piles: pileListSchema,
-    scenarios: z.array(scenarioSchema),
-    rateSettings: z.array(rateSettingSchema),
+    piles: pileListSchema.max(MAX_CONFIGURATION_ITEMS),
+    scenarios: z.array(scenarioSchema).max(MAX_CONFIGURATION_ITEMS),
+    rateSettings: z.array(rateSettingSchema).max(MAX_CONFIGURATION_ITEMS),
   })
   .strict();
 export type PileConfig = z.output<typeof pileConfigSchema>;
@@ -477,10 +545,25 @@ export function exportConfigurationJson(value: Configuration): string {
 }
 
 export function importConfigurationJson(value: string): Configuration {
-  return configurationSchema.parse(JSON.parse(value));
+  if (Buffer.byteLength(value, "utf8") > MAX_CONFIGURATION_BYTES)
+    throw new ConfigurationImportError(
+      "配置 JSON 超过 5 MiB 限制",
+      "INPUT_TOO_LARGE",
+    );
+  try {
+    return configurationSchema.parse(JSON.parse(value));
+  } catch (error) {
+    throw new ConfigurationImportError(
+      "配置 JSON 解析或校验失败",
+      "INVALID_JSON",
+      {
+        cause: error,
+      },
+    );
+  }
 }
 
-const CSV_HEADERS = PILE_FIELD_DESCRIPTORS.map((field) => field.key);
+const CSV_HEADERS = PILE_FIELD_DEFINITIONS.map((field) => field.key);
 const NUMERIC_FIELDS = new Set([
   "gunCount",
   "protocolVersion",
@@ -503,6 +586,8 @@ function csvCell(value: string): string {
 }
 
 function parseCsv(text: string): string[][] {
+  if (Buffer.byteLength(text, "utf8") > MAX_CSV_BYTES)
+    throw new CsvFormatError("CSV 超过 5 MiB 限制", 1, 1);
   if (text === "") throw new CsvFormatError("CSV 不能为空", 1, 1);
   const rows: string[][] = [];
   let row: string[] = [];
@@ -512,6 +597,8 @@ function parseCsv(text: string): string[][] {
     throw new CsvFormatError(message, rows.length + 1, row.length + 1);
   };
   const finishField = () => {
+    if (Buffer.byteLength(cell, "utf8") > MAX_CSV_CELL_BYTES)
+      error("CSV 单元格超过 64 KiB 限制");
     row.push(cell);
     cell = "";
     state = "unquoted";
@@ -519,6 +606,12 @@ function parseCsv(text: string): string[][] {
   const finishRecord = () => {
     finishField();
     if (row.length === 1 && row[0] === "") error("不允许空记录");
+    if (rows.length + 1 > MAX_CSV_ROWS)
+      throw new CsvFormatError(
+        "CSV 最多包含 1 行表头和 1000 行数据",
+        rows.length + 1,
+        1,
+      );
     rows.push(row);
     row = [];
   };
@@ -572,36 +665,85 @@ export function exportPilesCsv(value: readonly PileConfig[]): string {
 export function importPilesCsv(value: string): PileConfig[] {
   const rows = parseCsv(value);
   const headers = rows.shift();
+  const headerMismatch = headers
+    ? CSV_HEADERS.findIndex((header, index) => headers[index] !== header)
+    : 0;
   if (
     !headers ||
     headers.length !== CSV_HEADERS.length ||
-    headers.some((header, index) => header !== CSV_HEADERS[index])
+    headerMismatch >= 0
   ) {
-    throw new Error(
+    const column =
+      headerMismatch >= 0
+        ? headerMismatch + 1
+        : Math.min(headers?.length ?? 0, CSV_HEADERS.length) + 1;
+    const cause = new Error("CSV 表头字段集合或顺序不匹配");
+    throw new CsvFormatError(
       "CSV 表头必须与桩配置字段完全一致，且不能缺失、重复或包含未知字段",
+      1,
+      column,
+      { cause },
     );
   }
-  const piles = rows
-    .filter((row) => !(row.length === 1 && row[0] === ""))
-    .map((row) => {
-      if (row.length !== headers.length)
-        throw new Error("CSV 数据列数与表头不一致");
-      const result: Record<string, unknown> = {};
-      headers.forEach((header, index) => {
-        let content = row[index];
-        if (
-          content.startsWith("''") ||
-          (content.startsWith("'") && FORMULA_PREFIX.test(content.slice(1)))
-        )
-          content = content.slice(1);
-        result[header] =
-          header === "reconnectDelays"
-            ? JSON.parse(content)
-            : NUMERIC_FIELDS.has(header)
-              ? Number(content)
-              : content;
+  const piles = rows.map((row, rowIndex) => {
+    const csvRow = rowIndex + 2;
+    if (row.length !== headers.length) {
+      const column = Math.min(row.length + 1, headers.length);
+      const cause = new Error(
+        `期望 ${headers.length} 列，实际 ${row.length} 列`,
+      );
+      throw new CsvFormatError("CSV 数据列数与表头不一致", csvRow, column, {
+        cause,
       });
-      return result;
+    }
+    const result: Record<string, unknown> = {};
+    headers.forEach((header, index) => {
+      let content = row[index];
+      if (
+        content.startsWith("''") ||
+        (content.startsWith("'") && FORMULA_PREFIX.test(content.slice(1)))
+      )
+        content = content.slice(1);
+      try {
+        if (header === "reconnectDelays") result[header] = JSON.parse(content);
+        else if (NUMERIC_FIELDS.has(header)) {
+          if (!/^\d+$/.test(content))
+            throw new TypeError("数值列必须是非负十进制整数");
+          const numeric = Number(content);
+          if (!Number.isSafeInteger(numeric))
+            throw new RangeError("数值列超出安全整数范围");
+          result[header] = numeric;
+        } else result[header] = content;
+      } catch (error) {
+        throw new CsvFormatError(
+          `CSV 字段 ${header} 转换失败`,
+          csvRow,
+          index + 1,
+          { cause: error },
+        );
+      }
     });
-  return pileListSchema.parse(piles);
+    const parsed = pileConfigSchema.safeParse(result);
+    if (!parsed.success) {
+      const field = parsed.error.issues[0]?.path[0];
+      const column =
+        typeof field === "string" ? Math.max(1, headers.indexOf(field) + 1) : 1;
+      throw new CsvFormatError("CSV 行配置校验失败", csvRow, column, {
+        cause: parsed.error,
+      });
+    }
+    return parsed.data;
+  });
+  const parsed = pileListSchema.safeParse(piles);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const row = typeof issue?.path[0] === "number" ? issue.path[0] + 2 : 2;
+    const field = issue?.path[1];
+    const column =
+      typeof field === "string" ? Math.max(1, headers.indexOf(field) + 1) : 1;
+    throw new CsvFormatError("CSV 桩配置集合校验失败", row, column, {
+      cause: parsed.error,
+    });
+  }
+  return parsed.data;
 }

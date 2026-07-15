@@ -1,4 +1,5 @@
-import { open, mkdir, readFile, rename, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
 import type { z } from "zod";
@@ -8,6 +9,48 @@ export class PersistenceError extends Error {
     super(message, options);
     this.name = "PersistenceError";
   }
+}
+
+export const MAX_REPOSITORY_BYTES = 5 * 1024 * 1024;
+const TEMP_OPEN_ATTEMPTS = 8;
+
+interface FileStats {
+  readonly size: number;
+  isSymbolicLink(): boolean;
+}
+
+interface RepositoryFileSystem {
+  mkdir(directory: string, options: { recursive: true }): Promise<unknown>;
+  lstat(file: string): Promise<FileStats>;
+  readFile(file: string): Promise<string>;
+  open(
+    file: string,
+    flags: Parameters<typeof open>[1],
+  ): ReturnType<typeof open>;
+  rename(source: string, target: string): Promise<void>;
+  rm(file: string, options: { force: true }): Promise<void>;
+}
+
+const defaultFileSystem: RepositoryFileSystem = {
+  mkdir,
+  lstat,
+  readFile: (file) => readFile(file, "utf8"),
+  open,
+  rename,
+  rm,
+};
+
+const targetQueues = new Map<string, Promise<void>>();
+
+function enqueueTarget(key: string, task: () => Promise<void>): Promise<void> {
+  const previous = targetQueues.get(key) ?? Promise.resolve();
+  const operation = previous.then(task);
+  const tail = operation.catch(() => undefined);
+  targetQueues.set(key, tail);
+  void tail.then(() => {
+    if (targetQueues.get(key) === tail) targetQueues.delete(key);
+  });
+  return operation;
 }
 
 export interface JsonRepositoryOptions<S extends z.ZodType> {
@@ -20,6 +63,8 @@ export interface JsonRepositoryOptions<S extends z.ZodType> {
   };
   platform?: NodeJS.Platform;
   parentDirectorySync?: () => Promise<void>;
+  temporaryTokenFactory?: () => string;
+  fileSystem?: Partial<RepositoryFileSystem>;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -40,7 +85,8 @@ export class JsonRepository<S extends z.ZodType> {
   ) => void | Promise<void>;
   readonly #platform: NodeJS.Platform;
   readonly #parentDirectorySync?: () => Promise<void>;
-  #saveQueue: Promise<void> = Promise.resolve();
+  readonly #temporaryTokenFactory: () => string;
+  readonly #fileSystem: RepositoryFileSystem;
 
   constructor(options: JsonRepositoryOptions<S>) {
     if (!path.isAbsolute(options.dataRoot))
@@ -60,7 +106,9 @@ export class JsonRepository<S extends z.ZodType> {
       path.win32.isAbsolute(options.fileName) ||
       path.basename(options.fileName) !== options.fileName ||
       options.fileName.includes("/") ||
-      options.fileName.includes("\\")
+      options.fileName.includes("\\") ||
+      /[<>:"|?*]/u.test(options.fileName) ||
+      [...options.fileName].some((character) => character.charCodeAt(0) <= 31)
     ) {
       throw new TypeError("fileName 只能是数据目录内的文件名");
     }
@@ -80,49 +128,80 @@ export class JsonRepository<S extends z.ZodType> {
     this.#beforeRename = options.hooks?.beforeRename;
     this.#platform = options.platform ?? process.platform;
     this.#parentDirectorySync = options.parentDirectorySync;
+    this.#temporaryTokenFactory = options.temporaryTokenFactory ?? randomUUID;
+    this.#fileSystem = { ...defaultFileSystem, ...options.fileSystem };
   }
 
   async load(): Promise<z.output<S> | null> {
-    let content: string;
-    try {
-      content = await readFile(this.#target, "utf8");
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") return null;
-      throw this.#failure("读取", error);
-    }
+    const content = await this.#readExisting(this.#target, "读取");
+    if (content === null) return null;
     return this.#parse(content);
   }
 
-  async save(value: z.input<S>): Promise<void> {
-    const operation = this.#saveQueue.then(() => this.#saveNow(value));
-    this.#saveQueue = operation.catch(() => undefined);
-    return operation;
-  }
-
-  async #saveNow(value: z.input<S>): Promise<void> {
+  save(value: z.input<S>): Promise<void> {
     let parsed: z.output<S>;
     try {
       parsed = this.#schema.parse(value);
     } catch (error) {
-      throw this.#failure("校验待保存数据", error);
+      return Promise.reject(this.#failure("校验待保存数据", error));
     }
-    await mkdir(this.#dataRoot, { recursive: true });
-
-    let previous: string | null = null;
+    let serialized: string;
     try {
-      previous = await readFile(this.#target, "utf8");
+      const json = JSON.stringify(parsed, null, 2);
+      if (json === undefined)
+        throw new TypeError("schema 输出无法序列化为 JSON");
+      serialized = `${json}\n`;
     } catch (error) {
-      if (!(isNodeError(error) && error.code === "ENOENT"))
-        throw this.#failure("读取当前版本", error);
+      return Promise.reject(this.#failure("序列化待保存数据", error));
     }
+    return enqueueTarget(this.#target, () => this.#saveNow(serialized));
+  }
+
+  async #saveNow(serialized: string): Promise<void> {
+    try {
+      await this.#fileSystem.mkdir(this.#dataRoot, { recursive: true });
+    } catch (error) {
+      throw this.#failure("创建数据目录", error);
+    }
+
+    const backup = `${this.#target}.bak`;
+    await this.#assertWriteTarget(backup);
+    const previous = await this.#readExisting(this.#target, "读取当前版本");
     if (previous !== null) {
       this.#parse(previous);
-      await this.#atomicWrite(`${this.#target}.bak`, previous);
+      await this.#atomicWrite(backup, previous);
     }
-    await this.#atomicWrite(
-      this.#target,
-      `${JSON.stringify(parsed, null, 2)}\n`,
-    );
+    await this.#atomicWrite(this.#target, serialized);
+  }
+
+  async #readExisting(file: string, action: string): Promise<string | null> {
+    let stats: FileStats;
+    try {
+      stats = await this.#fileSystem.lstat(file);
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return null;
+      throw this.#failure(`${action}前检查`, error);
+    }
+    if (stats.isSymbolicLink())
+      throw this.#failure(
+        `${action}前检查`,
+        Object.assign(new Error(`拒绝跟随符号链接 ${file}`), {
+          code: "SYMLINK_REJECTED",
+        }),
+      );
+    if (stats.size > MAX_REPOSITORY_BYTES)
+      throw this.#failure(
+        `${action}前检查`,
+        Object.assign(new Error(`文件超过 5 MiB 限制: ${file}`), {
+          code: "INPUT_TOO_LARGE",
+          size: stats.size,
+        }),
+      );
+    try {
+      return await this.#fileSystem.readFile(file);
+    } catch (error) {
+      throw this.#failure(action, error);
+    }
   }
 
   #parse(content: string): z.output<S> {
@@ -132,6 +211,15 @@ export class JsonRepository<S extends z.ZodType> {
       if (direct.success) return direct.data;
 
       const visited = new Set<number>();
+      const initialVersion =
+        input !== null &&
+        typeof input === "object" &&
+        !Array.isArray(input) &&
+        Number.isInteger((input as Record<string, unknown>).schemaVersion)
+          ? ((input as Record<string, unknown>).schemaVersion as number)
+          : "未知";
+      let latestVersion: number | "未知" = initialVersion;
+      let latestError = direct.error;
       while (
         input !== null &&
         typeof input === "object" &&
@@ -143,10 +231,23 @@ export class JsonRepository<S extends z.ZodType> {
         if (!migration) break;
         visited.add(version as number);
         input = migration(input as Record<string, unknown>);
+        const migratedVersion =
+          input !== null && typeof input === "object" && !Array.isArray(input)
+            ? (input as Record<string, unknown>).schemaVersion
+            : undefined;
+        latestVersion = Number.isInteger(migratedVersion)
+          ? (migratedVersion as number)
+          : "未知";
         const result = this.#schema.safeParse(input);
         if (result.success) return result.data;
+        latestError = result.error;
       }
-      throw direct.error;
+      if (visited.size > 0)
+        throw new PersistenceError(
+          `无法迁移配置文件 ${this.#target}：从版本 ${initialVersion} 到版本 ${latestVersion} 后仍未通过校验。原文件已保留。`,
+          { cause: latestError },
+        );
+      throw latestError;
     } catch (error) {
       if (error instanceof PersistenceError) throw error;
       throw this.#failure("解析或校验", error);
@@ -154,21 +255,60 @@ export class JsonRepository<S extends z.ZodType> {
   }
 
   async #atomicWrite(target: string, content: string): Promise<void> {
-    const temporary = `${target}.tmp`;
+    await this.#assertWriteTarget(target);
+    let temporary: string | undefined;
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      handle = await open(temporary, "w");
+      for (let attempt = 0; attempt < TEMP_OPEN_ATTEMPTS; attempt += 1) {
+        const token = this.#temporaryTokenFactory();
+        if (!/^[A-Za-z0-9-]+$/u.test(token))
+          throw new TypeError(
+            "临时文件 token 只能包含 ASCII 字母、数字和连字符",
+          );
+        const candidate = `${target}.${process.pid}.${token}.tmp`;
+        try {
+          handle = await this.#fileSystem.open(candidate, "wx");
+          temporary = candidate;
+          break;
+        } catch (error) {
+          if (isNodeError(error) && error.code === "EEXIST") continue;
+          throw error;
+        }
+      }
+      if (!handle || !temporary)
+        throw Object.assign(new Error("无法分配唯一临时文件"), {
+          code: "EEXIST",
+        });
       await handle.writeFile(content, "utf8");
       await handle.sync();
       await handle.close();
       handle = undefined;
       await this.#beforeRename?.(temporary, target);
-      await rename(temporary, target);
+      await this.#assertWriteTarget(target);
+      await this.#fileSystem.rename(temporary, target);
+      temporary = undefined;
       await this.#syncParentDirectory();
     } catch (error) {
       if (handle) await handle.close().catch(() => undefined);
-      await rm(temporary, { force: true }).catch(() => undefined);
+      if (temporary)
+        await this.#fileSystem
+          .rm(temporary, { force: true })
+          .catch(() => undefined);
       throw this.#failure("原子写入", error);
+    }
+  }
+
+  async #assertWriteTarget(target: string): Promise<void> {
+    try {
+      const stats = await this.#fileSystem.lstat(target);
+      if (stats.isSymbolicLink())
+        throw Object.assign(new Error(`拒绝替换符号链接 ${target}`), {
+          code: "SYMLINK_REJECTED",
+        });
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return;
+      if (error instanceof PersistenceError) throw error;
+      throw this.#failure("检查写入目标", error);
     }
   }
 
@@ -180,7 +320,7 @@ export class JsonRepository<S extends z.ZodType> {
     }
     let directory: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      directory = await open(this.#dataRoot, "r");
+      directory = await this.#fileSystem.open(this.#dataRoot, "r");
       await directory.sync();
     } catch (error) {
       const unsupported =
