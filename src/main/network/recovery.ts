@@ -38,14 +38,20 @@ export interface RecoveryMessageProvider {
   dcInformation(
     gun: ActiveGunRecovery,
   ): Extract<RecoveryMessage, { type: typeof MessageType.BMS_INFORMATION }>;
-  rateVerification(): RecoveryMessage;
+  rateVerification(): Extract<
+    RecoveryMessage,
+    { type: typeof MessageType.BILLING_MODEL_VERIFY_REQUEST }
+  >;
 }
 
 export interface RecoveryDependencies {
   now(): number;
   listPendingBills(): readonly BillRetryState[];
   readBill(transactionKey: string): BillRetryState | undefined;
-  persistBill(state: BillRetryState): Promise<void>;
+  persistBill(
+    state: BillRetryState,
+    expected: BillRetryState,
+  ): Promise<boolean>;
   restoreBillTimer(
     effect: Extract<BillRetryEffect, { type: "schedule" }>,
   ): void | Promise<void>;
@@ -79,6 +85,14 @@ type PendingAutomaticBill = BillRetryState & {
   readonly nextRetryAt: number;
 };
 
+interface PendingBillCommit {
+  readonly transactionKey: string;
+  expected: BillRetryState;
+  state: BillRetryState;
+  timer?: Extract<BillRetryEffect, { type: "schedule" }>;
+  phase: "persist" | "timer";
+}
+
 function isPendingAutomaticBill(
   state: BillRetryState | undefined,
 ): state is PendingAutomaticBill {
@@ -91,6 +105,9 @@ function cancelled(signal: AbortSignal | undefined): boolean {
 
 export class RecoveryCoordinator {
   private checkpoint: Checkpoint = { stage: "bills" };
+  private billQueue: string[] | undefined;
+  private billIndex = 0;
+  private pendingBillCommit: PendingBillCommit | undefined;
 
   constructor(private readonly dependencies: RecoveryDependencies) {}
 
@@ -144,14 +161,30 @@ export class RecoveryCoordinator {
   private async recoverBills(
     signal: AbortSignal | undefined,
   ): Promise<RecoveryResult | undefined> {
-    const queue = [...this.dependencies.listPendingBills()].sort(
-      (left, right) => left.bill.createdAt - right.bill.createdAt,
-    );
-    for (const queued of queue) {
+    this.billQueue ??= [...this.dependencies.listPendingBills()]
+      .sort(
+        (left, right) =>
+          left.bill.createdAt - right.bill.createdAt ||
+          left.transactionKey.localeCompare(right.transactionKey),
+      )
+      .map((state) => state.transactionKey);
+
+    while (this.billIndex < this.billQueue.length) {
       if (cancelled(signal))
         return { completed: false, stage: "bills", cancelled: true };
-      const current = this.dependencies.readBill(queued.transactionKey);
-      if (!isPendingAutomaticBill(current)) continue;
+
+      if (this.pendingBillCommit) {
+        const commitResult = await this.finishPendingBillCommit(signal);
+        if (commitResult) return commitResult;
+        continue;
+      }
+
+      const transactionKey = this.billQueue[this.billIndex];
+      const current = this.dependencies.readBill(transactionKey);
+      if (!isPendingAutomaticBill(current)) {
+        this.billIndex += 1;
+        continue;
+      }
       const now = this.dependencies.now();
       if (now < current.nextRetryAt) {
         const restored = advanceBillRetry(current, { type: "restore", now });
@@ -166,13 +199,12 @@ export class RecoveryCoordinator {
             return { completed: false, stage: "bills", error };
           }
         }
+        this.billIndex += 1;
         continue;
       }
 
       // Confirmation may arrive while an earlier queued write is completing.
-      const immediatelyBeforeWrite = this.dependencies.readBill(
-        queued.transactionKey,
-      );
+      const immediatelyBeforeWrite = this.dependencies.readBill(transactionKey);
       if (
         !isPendingAutomaticBill(immediatelyBeforeWrite) ||
         this.dependencies.now() < immediatelyBeforeWrite.nextRetryAt
@@ -186,7 +218,10 @@ export class RecoveryCoordinator {
         (effect): effect is Extract<BillRetryEffect, { type: "send" }> =>
           effect.type === "send",
       );
-      if (!send) continue;
+      if (!send) {
+        this.billIndex += 1;
+        continue;
+      }
       try {
         await this.dependencies.write(send.message, signal);
       } catch (error) {
@@ -197,30 +232,93 @@ export class RecoveryCoordinator {
           reason: error instanceof Error ? error.message : String(error),
         });
         try {
-          await this.dependencies.persistBill(failed.state);
+          await this.dependencies.persistBill(
+            failed.state,
+            immediatelyBeforeWrite,
+          );
         } catch {
           // The socket error is the stage's primary failure; persistence is retried on reconnect.
         }
         return { completed: false, stage: "bills", error };
       }
-      const afterWrite = this.dependencies.readBill(queued.transactionKey);
-      if (!isPendingAutomaticBill(afterWrite)) continue;
+      const afterWrite = this.dependencies.readBill(transactionKey);
+      if (!isPendingAutomaticBill(afterWrite)) {
+        this.billIndex += 1;
+        continue;
+      }
       const written = advanceBillRetry(afterWrite, {
         type: "writeSucceeded",
         now: this.dependencies.now(),
         mode: "automatic",
       });
-      try {
-        await this.dependencies.persistBill(written.state);
-        const timer = written.effects.find(
+      this.pendingBillCommit = {
+        transactionKey,
+        expected: afterWrite,
+        state: written.state,
+        timer: written.effects.find(
           (effect): effect is Extract<BillRetryEffect, { type: "schedule" }> =>
             effect.type === "schedule",
+        ),
+        phase: "persist",
+      };
+    }
+    return undefined;
+  }
+
+  private async finishPendingBillCommit(
+    signal: AbortSignal | undefined,
+  ): Promise<RecoveryResult | undefined> {
+    const commit = this.pendingBillCommit;
+    if (!commit) return undefined;
+    if (cancelled(signal))
+      return { completed: false, stage: "bills", cancelled: true };
+
+    if (commit.phase === "persist") {
+      try {
+        const persisted = await this.dependencies.persistBill(
+          commit.state,
+          commit.expected,
         );
-        if (timer) await this.dependencies.restoreBillTimer(timer);
+        if (!persisted) {
+          const latest = this.dependencies.readBill(commit.transactionKey);
+          if (isPendingAutomaticBill(latest)) {
+            const rebased = advanceBillRetry(latest, {
+              type: "writeSucceeded",
+              now: commit.state.lastSentAt ?? this.dependencies.now(),
+              mode: "automatic",
+            });
+            commit.expected = latest;
+            commit.state = rebased.state;
+            commit.timer = rebased.effects.find(
+              (
+                effect,
+              ): effect is Extract<BillRetryEffect, { type: "schedule" }> =>
+                effect.type === "schedule",
+            );
+            return undefined;
+          }
+          this.pendingBillCommit = undefined;
+          this.billIndex += 1;
+          return undefined;
+        }
+        commit.phase = "timer";
       } catch (error) {
         return { completed: false, stage: "bills", error };
       }
     }
+
+    if (cancelled(signal))
+      return { completed: false, stage: "bills", cancelled: true };
+    const current = this.dependencies.readBill(commit.transactionKey);
+    if (commit.timer && isPendingAutomaticBill(current)) {
+      try {
+        await this.dependencies.restoreBillTimer(commit.timer);
+      } catch (error) {
+        return { completed: false, stage: "bills", error };
+      }
+    }
+    this.pendingBillCommit = undefined;
+    this.billIndex += 1;
     return undefined;
   }
 

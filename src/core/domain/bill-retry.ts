@@ -239,13 +239,9 @@ export function advanceBillRetry(
 
   if (input.type === "manualResend") {
     const entry = event("manual-bill-resend", input.now);
-    const next = appendEvent(
-      { ...state, manualAttempts: state.manualAttempts + 1 },
-      entry,
-    );
+    const next = appendEvent(state, entry);
     return transition(next, [
       sendEffect(next, "manual"),
-      { type: "persist", state: next },
       { type: "event", event: entry },
     ]);
   }
@@ -253,7 +249,15 @@ export function advanceBillRetry(
   if (input.type === "writeSucceeded") {
     if (input.mode === "manual") {
       const entry = event("manual-bill-write-succeeded", input.now);
-      const next = appendEvent({ ...state, lastSentAt: input.now }, entry);
+      const next = appendEvent(
+        {
+          ...state,
+          manualAttempts: state.manualAttempts + 1,
+          lastSentAt: input.now,
+          lastWriteFailureAt: undefined,
+        },
+        entry,
+      );
       return transition(next, [
         { type: "persist", state: next },
         { type: "event", event: entry },
@@ -315,12 +319,12 @@ export function advanceBillRetry(
       { type: "event", event: entry },
     ]);
   }
-  const kind = input.result === 1 ? "bill-confirmed" : "bill-rejected";
+  const kind = input.result === 0 ? "bill-confirmed" : "bill-rejected";
   const entry = event(kind, input.now);
   const next = appendEvent(
     {
       ...state,
-      status: input.result === 1 ? "confirmed" : "rejected",
+      status: input.result === 0 ? "confirmed" : "rejected",
       confirmation: { result: input.result, at: input.now },
       nextRetryAt: undefined,
     },
@@ -404,6 +408,107 @@ function object(value: unknown, field: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function finiteNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value))
+    throw new TypeError(`${field} must be finite`);
+  return value;
+}
+
+function nonNegativeInteger(value: unknown, field: string): number {
+  if (!Number.isInteger(value) || (value as number) < 0)
+    throw new TypeError(`${field} must be a non-negative integer`);
+  return value as number;
+}
+
+function optionalFiniteNumber(
+  value: unknown,
+  field: string,
+): number | undefined {
+  return value === undefined ? undefined : finiteNumber(value, field);
+}
+
+function parseEvents(value: unknown): BusinessEvent[] {
+  if (!Array.isArray(value)) throw new TypeError("events must be an array");
+  return value.map((input, index) => {
+    const entry = object(input, `events[${index}]`);
+    if (typeof entry.kind !== "string" || entry.kind.length === 0)
+      throw new TypeError(`events[${index}].kind must be a non-empty string`);
+    const at = finiteNumber(entry.at, `events[${index}].at`);
+    if (entry.detail !== undefined && typeof entry.detail !== "string")
+      throw new TypeError(`events[${index}].detail must be a string`);
+    return entry.detail === undefined
+      ? { kind: entry.kind, at }
+      : { kind: entry.kind, at, detail: entry.detail };
+  });
+}
+
+function parseConfirmation(value: unknown): BillConfirmation | undefined {
+  if (value === undefined) return undefined;
+  const confirmation = object(value, "confirmation");
+  if (confirmation.result !== 0 && confirmation.result !== 1)
+    throw new TypeError("confirmation.result must be 0 or 1");
+  return {
+    result: confirmation.result,
+    at: finiteNumber(confirmation.at, "confirmation.at"),
+  };
+}
+
+function parseStrategy(value: unknown): BillRetryStrategy {
+  if (
+    value !== "THIRTY_SECOND_THREE_RETRIES" &&
+    value !== "FIVE_MINUTE_ONE_RETRY" &&
+    value !== "COMBINED"
+  )
+    throw new TypeError("Unknown bill retry strategy");
+  return value;
+}
+
+function parseStatus(value: unknown): BillRetryStatus {
+  if (
+    value !== "pending" &&
+    value !== "confirmed" &&
+    value !== "rejected" &&
+    value !== "exhausted"
+  )
+    throw new TypeError("Unknown bill retry status");
+  return value;
+}
+
+function validateStateInvariants(state: BillRetryState): void {
+  const limit = AUTOMATIC_LIMIT[state.strategy];
+  if (state.automaticAttempts > limit)
+    throw new TypeError("automaticAttempts exceeds strategy limit");
+  if (state.firstSendDeadlineAt !== state.bill.createdAt + 30_000)
+    throw new TypeError("firstSendDeadlineAt does not match bill creation");
+  if (state.automaticAttempts === 0 && state.firstSentAt !== undefined)
+    throw new TypeError("firstSentAt requires an automatic attempt");
+  if (
+    state.automaticAttempts > 0 &&
+    (state.firstSentAt === undefined || state.lastSentAt === undefined)
+  )
+    throw new TypeError("automatic attempts require sent timestamps");
+
+  if (state.status === "pending") {
+    if (state.confirmation !== undefined || state.nextRetryAt === undefined)
+      throw new TypeError(
+        "pending state must have a retry and no confirmation",
+      );
+    if (state.automaticAttempts >= limit)
+      throw new TypeError("pending state has exhausted its strategy");
+    return;
+  }
+  if (state.nextRetryAt !== undefined)
+    throw new TypeError("terminal state cannot have a retry time");
+  if (state.status === "exhausted") {
+    if (state.confirmation !== undefined || state.automaticAttempts !== limit)
+      throw new TypeError("exhausted state does not match its strategy");
+    return;
+  }
+  const expectedResult = state.status === "confirmed" ? 0 : 1;
+  if (state.confirmation?.result !== expectedResult)
+    throw new TypeError("terminal confirmation does not match status");
+}
+
 export function deserializeBillRetryState(value: unknown): BillRetryState {
   const root = object(value, "bill retry state");
   if (root.schemaVersion !== 1)
@@ -415,11 +520,23 @@ export function deserializeBillRetryState(value: unknown): BillRetryState {
   if (
     !Array.isArray(rates) ||
     rates.length !== RATE_FIELDS.length ||
-    !Array.isArray(periods)
+    !rates.every((rate) => typeof rate === "string" && /^\d+$/u.test(rate)) ||
+    !Array.isArray(periods) ||
+    periods.length !== 48 ||
+    !periods.every(
+      (period) =>
+        Number.isInteger(period) &&
+        (period as number) >= 0 &&
+        (period as number) <= 3,
+    )
   )
     throw new TypeError("Invalid serialized billing model");
+  if (typeof serializedModel.modelCode !== "string")
+    throw new TypeError("model.modelCode must be a string");
+  if (typeof serializedModel.lossPercent !== "number")
+    throw new TypeError("model.lossPercent must be a number");
   const model: BillingModel = {
-    modelCode: createModelCode(String(serializedModel.modelCode)),
+    modelCode: createModelCode(serializedModel.modelCode),
     sharpElectricityRate: createRawRate(
       BigInt(String(rates[0])),
       "sharpElectricityRate",
@@ -446,24 +563,62 @@ export function deserializeBillRetryState(value: unknown): BillRetryState {
       BigInt(String(rates[7])),
       "valleyServiceRate",
     ),
-    lossPercent: createLossPercent(Number(serializedModel.lossPercent)),
+    lossPercent: createLossPercent(serializedModel.lossPercent),
     periods: periods.map(Number) as PeriodValue[],
   };
-  const retry = object(root.retry, "retry") as unknown as Omit<
-    BillRetryState,
-    "transactionKey" | "bill"
-  >;
+  const retry = object(root.retry, "retry");
+  const transactionBodyHex = serializedBill.transactionBodyHex;
+  if (
+    typeof transactionBodyHex !== "string" ||
+    transactionBodyHex.length !== 158 * 2 ||
+    !/^[0-9a-f]+$/iu.test(transactionBodyHex)
+  )
+    throw new TypeError("transactionBodyHex must be exactly 158 bytes of hex");
   const bill: BillRecord = {
-    createdAt: Number(serializedBill.createdAt),
-    clockOffsetMs: Number(serializedBill.clockOffsetMs),
+    createdAt: finiteNumber(serializedBill.createdAt, "bill.createdAt"),
+    clockOffsetMs: finiteNumber(
+      serializedBill.clockOffsetMs,
+      "bill.clockOffsetMs",
+    ),
     model,
     record: transactionRecordCodec.decode(
-      Buffer.from(String(serializedBill.transactionBodyHex), "hex"),
+      Buffer.from(transactionBodyHex, "hex"),
     ),
   };
-  const transactionKey = String(root.transactionKey);
+  if (
+    typeof root.transactionKey !== "string" ||
+    !/^[0-9a-f]{32}$/iu.test(root.transactionKey)
+  )
+    throw new TypeError("Transaction key must be exactly 16 bytes of hex");
+  const transactionKey = root.transactionKey.toLowerCase();
   if (transactionKey !== bill.record.transactionId.toString("hex"))
     throw new TypeError("Transaction key does not match transaction record");
-  const state = { ...retry, transactionKey, bill } as BillRetryState;
+  const strategy = parseStrategy(retry.strategy);
+  const status = parseStatus(retry.status);
+  const state: BillRetryState = {
+    transactionKey,
+    bill,
+    strategy,
+    status,
+    automaticAttempts: nonNegativeInteger(
+      retry.automaticAttempts,
+      "automaticAttempts",
+    ),
+    manualAttempts: nonNegativeInteger(retry.manualAttempts, "manualAttempts"),
+    firstSendDeadlineAt: finiteNumber(
+      retry.firstSendDeadlineAt,
+      "firstSendDeadlineAt",
+    ),
+    firstSentAt: optionalFiniteNumber(retry.firstSentAt, "firstSentAt"),
+    lastSentAt: optionalFiniteNumber(retry.lastSentAt, "lastSentAt"),
+    nextRetryAt: optionalFiniteNumber(retry.nextRetryAt, "nextRetryAt"),
+    lastWriteFailureAt: optionalFiniteNumber(
+      retry.lastWriteFailureAt,
+      "lastWriteFailureAt",
+    ),
+    confirmation: parseConfirmation(retry.confirmation),
+    events: parseEvents(retry.events),
+  };
+  validateStateInvariants(state);
   return ownState(state);
 }

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import type { BillingModel } from "../../../src/core/billing/model";
 import {
@@ -22,6 +22,7 @@ import {
   type ActiveGunRecovery,
   type RecoveryDependencies,
   type RecoveryMessage,
+  type RecoveryMessageProvider,
 } from "../../../src/main/network/recovery";
 
 const BASE = Date.parse("2026-07-16T12:00:00.000Z");
@@ -105,9 +106,11 @@ function fixture(
     now: () => BASE + 400_000,
     listPendingBills: () => [...states.values()],
     readBill: (key) => states.get(key),
-    persistBill: async (state) => {
+    persistBill: async (state, expected) => {
+      if (states.get(state.transactionKey) !== expected) return false;
       states.set(state.transactionKey, state);
       events.push(`persist:${state.transactionKey}`);
+      return true;
     },
     restoreBillTimer: (effect) => {
       timers.push(effect.dueAt);
@@ -140,6 +143,16 @@ function fixture(
 }
 
 describe("login recovery coordinator", () => {
+  it("narrows rate verification to message 0x05 at compile time", () => {
+    expectTypeOf<
+      RecoveryMessageProvider["rateVerification"]
+    >().returns.toMatchTypeOf<
+      Extract<
+        RecoveryMessage,
+        { type: typeof MessageType.BILLING_MODEL_VERIFY_REQUEST }
+      >
+    >();
+  });
   it("checks bills by createdAt, sends each due pending bill once, restores future timers, and skips exhausted bills", async () => {
     const dueLate = createBillRetryState(
       record(BASE + 2_000, 2),
@@ -212,7 +225,7 @@ describe("login recovery coordinator", () => {
             advanceBillRetry(pending, {
               type: "confirmation",
               now: BASE + 400_001,
-              result: 1,
+              result: 0,
             }).state,
           );
         }
@@ -286,6 +299,221 @@ describe("login recovery coordinator", () => {
     });
     expect(f.writes).toEqual([0x3b]);
     expect(f.events).not.toContain("periodic");
+
+    f.dependencies.persistBill = async (state, expected) => {
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    expect(await new RecoveryCoordinator(f.dependencies).recover()).toEqual({
+      completed: true,
+    });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(2);
+  });
+
+  it("does not resend after a successful write when persistence is retried by the same coordinator", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async (state, expected) => {
+      persistCalls += 1;
+      if (persistCalls === 1) throw new Error("disk full");
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+    expect(f.states.get(pending.transactionKey)?.automaticAttempts).toBe(1);
+  });
+
+  it("uses compare-and-set persistence so a success arriving during persist wins", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let enterPersist!: () => void;
+    let releasePersist!: () => void;
+    const entered = new Promise<void>((resolve) => (enterPersist = resolve));
+    const gate = new Promise<void>((resolve) => (releasePersist = resolve));
+    f.dependencies.persistBill = async (state, expected) => {
+      enterPersist();
+      await gate;
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    const recovery = new RecoveryCoordinator(f.dependencies).recover();
+    await entered;
+    f.states.set(
+      pending.transactionKey,
+      advanceBillRetry(pending, {
+        type: "confirmation",
+        now: BASE + 400_001,
+        result: 0,
+      }).state,
+    );
+    releasePersist();
+    expect(await recovery).toEqual({ completed: true });
+    expect(f.states.get(pending.transactionKey)).toMatchObject({
+      status: "confirmed",
+      automaticAttempts: 0,
+    });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+  });
+
+  it("rebases a completed write onto a concurrent pending update without resending", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let enterPersist!: () => void;
+    let releasePersist!: () => void;
+    const entered = new Promise<void>((resolve) => (enterPersist = resolve));
+    const gate = new Promise<void>((resolve) => (releasePersist = resolve));
+    let persistCalls = 0;
+    f.dependencies.persistBill = async (state, expected) => {
+      persistCalls += 1;
+      if (persistCalls === 1) {
+        enterPersist();
+        await gate;
+      }
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    const recovery = new RecoveryCoordinator(f.dependencies).recover();
+    await entered;
+    f.states.set(pending.transactionKey, {
+      ...pending,
+      events: [...pending.events, { kind: "concurrent-audit", at: BASE + 1 }],
+    });
+    releasePersist();
+    expect(await recovery).toEqual({ completed: true });
+    expect(f.states.get(pending.transactionKey)).toMatchObject({
+      status: "pending",
+      automaticAttempts: 1,
+    });
+    expect(f.states.get(pending.transactionKey)?.events).toEqual(
+      expect.arrayContaining([{ kind: "concurrent-audit", at: BASE + 1 }]),
+    );
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+    expect(persistCalls).toBe(2);
+  });
+
+  it("checkpoints each bill so a later write failure does not replay an earlier bill", async () => {
+    const first = createBillRetryState(record(BASE, 1), "COMBINED");
+    const second = createBillRetryState(record(BASE + 1, 2), "COMBINED");
+    const f = fixture({ bills: [second, first], failAtWrite: 2 });
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    f.dependencies.write = async (message) => {
+      f.writes.push(message.type);
+      if (message.type === MessageType.TRANSACTION_RECORD)
+        f.writtenTransactions.push(message.body.transactionId.toString("hex"));
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writtenTransactions).toEqual([
+      first.transactionKey,
+      second.transactionKey,
+    ]);
+  });
+
+  it("resumes a failed timer checkpoint without resending or repersisting its bill", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let timerCalls = 0;
+    f.dependencies.restoreBillTimer = () => {
+      timerCalls += 1;
+      if (timerCalls === 1) throw new Error("timer restore failed");
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+    expect(
+      f.events.filter((entry) => entry.startsWith("persist:")),
+    ).toHaveLength(1);
+    expect(timerCalls).toBe(2);
+  });
+
+  it("keeps completed bill checkpoints across abort and resumes at the next bill", async () => {
+    const first = createBillRetryState(record(BASE, 1), "COMBINED");
+    const second = createBillRetryState(record(BASE + 1, 2), "COMBINED");
+    const controller = new AbortController();
+    const f = fixture({ bills: [first, second] });
+    const originalPersist = f.dependencies.persistBill;
+    f.dependencies.persistBill = async (state, expected) => {
+      const result = await originalPersist(state, expected);
+      if (state.transactionKey === first.transactionKey) controller.abort();
+      return result;
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover(controller.signal)).toEqual({
+      completed: false,
+      stage: "bills",
+      cancelled: true,
+    });
+    expect(f.writtenTransactions).toEqual([first.transactionKey]);
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writtenTransactions).toEqual([
+      first.transactionKey,
+      second.transactionKey,
+    ]);
+  });
+
+  it("does not repeat rate verification after periodic timer failure or abort", async () => {
+    const f = fixture();
+    let periodicCalls = 0;
+    f.dependencies.resumePeriodicTimers = () => {
+      periodicCalls += 1;
+      if (periodicCalls === 1) throw new Error("periodic restore failed");
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "periodic-timers",
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes.filter((type) => type === 0x05)).toHaveLength(1);
+    expect(periodicCalls).toBe(2);
+  });
+
+  it("retries a failed rate verification write and then advances once", async () => {
+    const f = fixture({ failAtWrite: 1 });
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "rate-verification",
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes).toEqual([MessageType.BILLING_MODEL_VERIFY_REQUEST]);
+    expect(f.events.filter((entry) => entry === "periodic")).toHaveLength(1);
+  });
+
+  it("does not resend rate verification when abort is observed after its write", async () => {
+    const controller = new AbortController();
+    const f = fixture({
+      beforeWrite: (message) => {
+        if (message.type === MessageType.BILLING_MODEL_VERIFY_REQUEST)
+          controller.abort();
+      },
+    });
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover(controller.signal)).toEqual({
+      completed: false,
+      stage: "periodic-timers",
+      cancelled: true,
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes).toEqual([MessageType.BILLING_MODEL_VERIFY_REQUEST]);
   });
 
   it("cancels cleanly without running subsequent stages", async () => {

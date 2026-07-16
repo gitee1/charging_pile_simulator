@@ -109,6 +109,24 @@ function automaticWrite(state: BillRetryState, now: number): BillRetryState {
   }).state;
 }
 
+interface PersistedParts {
+  readonly root: Record<string, unknown>;
+  readonly bill: Record<string, unknown>;
+  readonly model: Record<string, unknown>;
+  readonly retry: Record<string, unknown>;
+}
+
+function persistedParts(value: unknown): PersistedParts {
+  const root = value as Record<string, unknown>;
+  const bill = root.bill as Record<string, unknown>;
+  return {
+    root,
+    bill,
+    model: bill.model as Record<string, unknown>,
+    retry: root.retry as Record<string, unknown>,
+  };
+}
+
 describe.each([
   ["THIRTY_SECOND_THREE_RETRIES", [0, 30_000, 60_000, 90_000]],
   ["FIVE_MINUTE_ONE_RETRY", [0, 300_000]],
@@ -219,11 +237,11 @@ describe("bill retry write and confirmation semantics", () => {
     const confirmed = advanceBillRetry(pending, {
       type: "confirmation",
       now: BASE + 1_000,
-      result: 1,
+      result: 0,
     });
     expect(confirmed.state).toMatchObject({
       status: "confirmed",
-      confirmation: { result: 1, at: BASE + 1_000 },
+      confirmation: { result: 0, at: BASE + 1_000 },
       nextRetryAt: undefined,
     });
     expect(confirmed.effects.map((effect) => effect.type)).toEqual([
@@ -231,6 +249,9 @@ describe("bill retry write and confirmation semantics", () => {
       "persist",
       "event",
     ]);
+    expect(confirmed.effects.at(-1)).toMatchObject({
+      event: { kind: "bill-confirmed" },
+    });
   });
 
   it("retains an invalid confirmation as terminal failure instead of resending an invalid bill", () => {
@@ -241,12 +262,15 @@ describe("bill retry write and confirmation semantics", () => {
     const rejected = advanceBillRetry(pending, {
       type: "confirmation",
       now: BASE + 1_000,
-      result: 0,
+      result: 1,
     });
     expect(rejected.state).toMatchObject({
       status: "rejected",
-      confirmation: { result: 0, at: BASE + 1_000 },
+      confirmation: { result: 1, at: BASE + 1_000 },
       nextRetryAt: undefined,
+    });
+    expect(rejected.effects.at(-1)).toMatchObject({
+      event: { kind: "bill-rejected" },
     });
     expect(
       advanceBillRetry(rejected.state, {
@@ -264,12 +288,12 @@ describe("bill retry write and confirmation semantics", () => {
     const completed = advanceBillRetry(pending, {
       type: "confirmation",
       now: BASE + 1_000,
-      result: 1,
+      result: 0,
     }).state;
     const duplicate = advanceBillRetry(completed, {
       type: "confirmation",
       now: BASE + 2_000,
-      result: 1,
+      result: 0,
     });
     expect(duplicate.state).toMatchObject({
       status: "confirmed",
@@ -284,10 +308,12 @@ describe("bill retry write and confirmation semantics", () => {
     ]);
     expect(
       duplicate.effects.find((effect) => effect.type === "event"),
-    ).toMatchObject({ event: { kind: "duplicate-confirmation" } });
+    ).toMatchObject({
+      event: { kind: "duplicate-confirmation", detail: "result:0" },
+    });
   });
 
-  it("records manual resend without consuming or rebuilding automatic attempts", () => {
+  it("counts a manual resend only after its socket write succeeds", () => {
     const exhausted = automaticWrite(
       automaticWrite(
         createBillRetryState(bill(), "FIVE_MINUTE_ONE_RETRY"),
@@ -301,12 +327,26 @@ describe("bill retry write and confirmation semantics", () => {
     });
     expect(manual.state).toMatchObject({
       automaticAttempts: 2,
-      manualAttempts: 1,
+      manualAttempts: 0,
       status: "exhausted",
       nextRetryAt: undefined,
     });
+    expect(manual.state.events.at(-1)).toMatchObject({
+      kind: "manual-bill-resend",
+      at: BASE + 400_000,
+    });
     expect(manual.effects.map((effect) => effect.type)).toEqual([
       "send",
+      "event",
+    ]);
+
+    const written = advanceBillRetry(manual.state, {
+      type: "writeSucceeded",
+      now: BASE + 400_001,
+      mode: "manual",
+    });
+    expect(written.state.manualAttempts).toBe(1);
+    expect(written.effects.map((effect) => effect.type)).toEqual([
       "persist",
       "event",
     ]);
@@ -387,5 +427,95 @@ describe("bill retry persistence boundary", () => {
         transactionKey: "00".repeat(16),
       }),
     ).toThrow(/Transaction key/u);
+  });
+
+  const corruptions: readonly [string, (parts: PersistedParts) => void][] = [
+    ["unknown strategy", ({ retry }) => (retry.strategy = "FOREVER")],
+    ["unknown status", ({ retry }) => (retry.status = "sending")],
+    ["fractional attempt", ({ retry }) => (retry.automaticAttempts = 0.5)],
+    ["negative manual attempt", ({ retry }) => (retry.manualAttempts = -1)],
+    [
+      "attempt above strategy limit",
+      ({ retry }) => (retry.automaticAttempts = 6),
+    ],
+    [
+      "non-finite time",
+      ({ bill: serializedBill }) =>
+        (serializedBill.createdAt = Number.POSITIVE_INFINITY),
+    ],
+    ["invalid event", ({ retry }) => (retry.events = [{ kind: 7, at: BASE }])],
+    [
+      "invalid confirmation",
+      ({ retry }) => (retry.confirmation = { result: 2, at: BASE }),
+    ],
+    [
+      "odd transaction hex",
+      ({ bill: serializedBill }) => (serializedBill.transactionBodyHex = "0"),
+    ],
+    [
+      "non-hex transaction body",
+      ({ bill: serializedBill }) =>
+        (serializedBill.transactionBodyHex = "gg".repeat(158)),
+    ],
+    [
+      "truncated transaction body",
+      ({ bill: serializedBill }) =>
+        (serializedBill.transactionBodyHex = "00".repeat(157)),
+    ],
+    ["invalid period count", ({ model }) => (model.periods as unknown[]).pop()],
+    ["numeric model code", ({ model }) => (model.modelCode = 1234)],
+    ["string loss percent", ({ model }) => (model.lossPercent = "5")],
+    ["non-finite retry time", ({ retry }) => (retry.nextRetryAt = Number.NaN)],
+    ["first sent without attempt", ({ retry }) => (retry.firstSentAt = BASE)],
+    [
+      "pending with confirmation",
+      ({ retry }) => (retry.confirmation = { result: 0, at: BASE }),
+    ],
+    [
+      "confirmed without confirmation",
+      ({ retry }) => {
+        retry.status = "confirmed";
+        retry.nextRetryAt = undefined;
+      },
+    ],
+    [
+      "exhausted below limit",
+      ({ retry }) => {
+        retry.status = "exhausted";
+        retry.nextRetryAt = undefined;
+      },
+    ],
+  ];
+
+  it.each(corruptions)(
+    "rejects corrupted persisted state: %s",
+    (_name, corrupt) => {
+      const serialized: unknown = serializeBillRetryState(
+        createBillRetryState(bill(), "COMBINED"),
+      );
+      corrupt(persistedParts(serialized));
+      expect(() => deserializeBillRetryState(serialized)).toThrow();
+    },
+  );
+
+  it("round-trips every terminal status accepted by the reducer", () => {
+    const initial = createBillRetryState(bill(), "FIVE_MINUTE_ONE_RETRY");
+    const sent = automaticWrite(initial, BASE);
+    const exhausted = automaticWrite(sent, BASE + 300_000);
+    const confirmed = advanceBillRetry(sent, {
+      type: "confirmation",
+      now: BASE + 1,
+      result: 0,
+    }).state;
+    const rejected = advanceBillRetry(sent, {
+      type: "confirmation",
+      now: BASE + 1,
+      result: 1,
+    }).state;
+    for (const state of [exhausted, confirmed, rejected]) {
+      expect(deserializeBillRetryState(serializeBillRetryState(state))).toEqual(
+        state,
+      );
+    }
   });
 });
