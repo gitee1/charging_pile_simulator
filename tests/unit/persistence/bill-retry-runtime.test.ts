@@ -80,12 +80,11 @@ describe('bill retry runtime persistence', () => {
     await right.initialize()
     await right.close()
     expect(JsonBillRetryRepository.ownerCount).toBe(before)
-    await left.initialize()
-    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
-    await left.close()
+    await expect(left.initialize()).rejects.toThrow(/closed/i)
+    expect(JsonBillRetryRepository.ownerCount).toBe(before)
   })
 
-  it('acquires and releases a JSON owner across pile runtime restarts', async () => {
+  it('closes a pile repository handle on stop and rejects restart with that closed handle', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-runtime-'))
     roots.push(root)
     const before = JsonBillRetryRepository.ownerCount
@@ -104,10 +103,7 @@ describe('bill retry runtime persistence', () => {
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
     await runtime.stop()
     expect(JsonBillRetryRepository.ownerCount).toBe(before)
-    await runtime.start()
-    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
-    await runtime.stop()
-    expect(JsonBillRetryRepository.ownerCount).toBe(before)
+    await expect(runtime.start()).rejects.toThrow(/closed/i)
   })
 
   it('restores a pending bill into a rebuilt runtime before rate verification', async () => {
@@ -247,6 +243,8 @@ describe('bill retry runtime persistence', () => {
     const state = createBillRetryState(bill(Date.now()), 'COMBINED')
     const saving = slow.compareAndSet(state, undefined)
     const closing = slow.close()
+    expect(() => slow.compareAndSet(state, undefined)).toThrow(/closed/i)
+    expect(() => slow.list()).toThrow(/closed/i)
     const replacement = new JsonBillRetryRepository(root)
     const initializing = replacement.initialize()
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)

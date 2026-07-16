@@ -91,6 +91,7 @@ export class PileRuntime {
   private readonly billRepository: BillRetryRepository
   private readonly pendingSettlementBills = new Map<string, BillRetryState>()
   private readonly settlementPersistenceFlights = new Map<string, Promise<void>>()
+  private readonly runtimeOperationFlights = new Set<Promise<unknown>>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -104,10 +105,10 @@ export class PileRuntime {
   private _billingModelValid = false
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
-    void this.onFrame(frame).catch((error: unknown) => this.logError(error, frame))
+    this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
   }
   private readonly onOnlineListener = (): void => {
-    void this.onOnline().catch((error: unknown) => this.logError(error))
+    this.trackRuntimeOperation(this.onOnline().catch((error: unknown) => this.logError(error)))
   }
   private readonly onRecoveringListener = (error: unknown): void => {
     this.logError(error)
@@ -150,7 +151,7 @@ export class PileRuntime {
       gunStatus: (gunCode) => this.guns.get(gunCode)?.gunState.phase === 'charging' ? 1 : 0,
     })
     this.usesPostLoginRecovery = this.transport.setPostLoginRecovery !== undefined
-    this.transport.setPostLoginRecovery?.((signal) => this.onOnline(signal))
+    this.transport.setPostLoginRecovery?.((signal) => this.trackRuntimeOperation(this.onOnline(signal)))
     for (const gunCode of options.gunCodes) {
       this.guns.set(gunCode, new GunRuntime({
         pileCode: options.pileCode,
@@ -239,17 +240,27 @@ export class PileRuntime {
       for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
       this.billTimers.clear()
       this.unbindListeners()
+      const failures: unknown[] = []
+      try {
+        await this.transport.stop()
+      } catch (error) {
+        failures.push(error)
+      }
       const persistenceResults = await Promise.allSettled([
         ...(this.disconnectSettlementFlight ? [this.disconnectSettlementFlight] : []),
         ...this.settlementPersistenceFlights.values(),
+        ...this.runtimeOperationFlights,
       ])
+      failures.push(...persistenceResults
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map(({ reason }) => reason))
       try {
-        await this.transport.stop()
-      } finally {
         await this.billRepository.close?.()
+      } catch (error) {
+        failures.push(error)
       }
-      const failure = persistenceResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-      if (failure) throw failure.reason
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'Pile runtime shutdown failed')
     })
     this.stopFlight = flight
     const clear = (): void => { if (this.stopFlight === flight) this.stopFlight = undefined }
@@ -712,7 +723,7 @@ export class PileRuntime {
       () => {
         if (this.billTimers.get(state.transactionKey) !== timer) return
         this.billTimers.delete(state.transactionKey)
-        void this.sendBill(this.billRetries.get(state.transactionKey) ?? state)
+        this.trackRuntimeOperation(this.sendBill(this.billRetries.get(state.transactionKey) ?? state))
       },
       Math.max(0, state.nextRetryAt - this.now()),
     )
@@ -724,6 +735,12 @@ export class PileRuntime {
       at: this.now(), direction: 'error', type: frame?.type, sequence: frame?.sequence,
       detail: error instanceof Error ? error.message : String(error),
     })
+  }
+
+  private trackRuntimeOperation<T>(flight: Promise<T>): Promise<T> {
+    this.runtimeOperationFlights.add(flight)
+    void flight.finally(() => this.runtimeOperationFlights.delete(flight)).catch(() => undefined)
+    return flight
   }
 
   private recordEvent(event: ProtocolRuntimeEvent): void {

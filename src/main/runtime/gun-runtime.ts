@@ -201,7 +201,12 @@ export class GunRuntime {
     const timer = this.scheduler.set(() => {
       if (this.periodicTimer !== timer || generation !== this.periodicGeneration) return
       this.periodicTimer = undefined
-      void this.periodicTick(generation)
+      void this.periodicTick(generation).catch((error: unknown) => {
+        this.emitDiagnostic({
+          type: 'event',
+          event: { kind: 'periodic-send-failed', at: this.now(), detail: asError(error).message },
+        })
+      })
     }, delay)
     this.periodicTimer = timer
   }
@@ -217,7 +222,7 @@ export class GunRuntime {
         await this.options.send({ type: MessageType.BMS_INFORMATION, body: this.bmsInformation() })
       }
     } catch (error) {
-      this.options.onEvent?.({
+      this.emitDiagnostic({
         type: 'event',
         event: {
           kind: 'periodic-send-failed',

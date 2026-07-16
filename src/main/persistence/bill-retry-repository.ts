@@ -69,18 +69,21 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     this.owner = owner ?? { states: new Map(), stagedSettlements: new Map(), operation: Promise.resolve() }
   }
 
-  async initialize(): Promise<void> {}
+  async initialize(): Promise<void> { this.assertOpen() }
 
   list(): readonly BillRetryState[] {
+    this.assertOpen()
     return [...this.owner.states.values()].map(own)
   }
 
   read(transactionKey: string): BillRetryState | undefined {
+    this.assertOpen()
     const state = this.owner.states.get(transactionKey)
     return state ? own(state) : undefined
   }
 
   compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean> {
+    this.assertOpen()
     const operation = this.owner.operation.then(async () => {
       const current = this.owner.states.get(next.transactionKey)
       if (fingerprint(current) !== fingerprint(expected)) return false
@@ -96,6 +99,7 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   }
 
   stageSettlement(state: BillRetryState): Promise<void> {
+    this.assertOpen()
     const operation = this.owner.operation.then(async () => {
       const staged = new Map(this.owner.stagedSettlements).set(state.transactionKey, own(state))
       await this.persist(this.owner.states, staged)
@@ -106,10 +110,12 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   }
 
   listStagedSettlements(): readonly BillRetryState[] {
+    this.assertOpen()
     return [...this.owner.stagedSettlements.values()].map(own)
   }
 
   clearStagedSettlement(transactionKey: string): Promise<void> {
+    this.assertOpen()
     const operation = this.owner.operation.then(async () => {
       if (!this.owner.stagedSettlements.has(transactionKey)) return
       const staged = new Map(this.owner.stagedSettlements)
@@ -125,6 +131,8 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     states: ReadonlyMap<string, BillRetryState>,
     stagedSettlements: ReadonlyMap<string, BillRetryState>,
   ): Promise<void> { void states; void stagedSettlements }
+
+  protected assertOpen(): void {}
 }
 
 export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
@@ -138,11 +146,11 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     initialized: boolean
     initializeFlight?: Promise<void>
     references: number
-    closing?: Promise<void>
   }>()
   private jsonOwner: (typeof JsonBillRetryRepository.owners) extends Map<string, infer O> ? O : never
   private readonly ownerKey: string
   private released = false
+  private closeFlight?: Promise<void>
 
   static get ownerCount(): number { return this.owners.size }
 
@@ -165,11 +173,11 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   }
 
   override initialize(): Promise<void> {
-    this.acquire()
-    if (this.jsonOwner.initialized && !this.jsonOwner.closing) return Promise.resolve()
+    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
     if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
     const flight = (async () => {
-      await this.jsonOwner.closing
+      await this.jsonOwner.operation
+      this.assertOpen()
       if (this.jsonOwner.initialized) return
       const stored = await this.jsonOwner.repository.load()
       this.jsonOwner.states.clear()
@@ -195,31 +203,24 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   }
 
   async close(): Promise<void> {
-    if (this.released) return this.jsonOwner.closing
-    this.released = true
-    this.jsonOwner.references -= 1
-    if (this.jsonOwner.references !== 0) return
+    if (this.closeFlight) return this.closeFlight
+    if (this.released) return
     const owner = this.jsonOwner
-    const closing = owner.operation.then(() => {
+    const barrier = owner.operation
+    const closing = (async () => {
+      await barrier
+      owner.references -= 1
+      this.released = true
       if (owner.references === 0 && JsonBillRetryRepository.owners.get(this.ownerKey) === owner) {
         JsonBillRetryRepository.owners.delete(this.ownerKey)
       }
-    })
-    owner.closing = closing
-    await closing.finally(() => { if (owner.closing === closing) owner.closing = undefined })
+    })()
+    this.closeFlight = closing
+    await closing
   }
 
-  private acquire(): void {
-    if (!this.released) return
-    let owner = JsonBillRetryRepository.owners.get(this.ownerKey)
-    if (!owner) {
-      owner = this.jsonOwner
-      JsonBillRetryRepository.owners.set(this.ownerKey, owner)
-    }
-    owner.references += 1
-    this.jsonOwner = owner
-    this.owner = owner
-    this.released = false
+  protected override assertOpen(): void {
+    if (this.closeFlight || this.released) throw new Error('Bill retry repository is closed')
   }
 
   protected override persist(

@@ -1141,4 +1141,30 @@ describe('real-time scheduling', () => {
     runtime.stop()
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it.each(['sync', 'async'] as const)('contains %s periodic diagnostic failures at the timer boundary', async (mode) => {
+    vi.useFakeTimers()
+    let sends = 0
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown): void => { unhandled.push(error) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const runtime = new GunRuntime({
+        pileCode: createPileCode('10000000000001'), gunCode: createGunCode('01'), pileType: 'AC',
+        send: async () => { sends += 1; throw new Error('periodic write failed') },
+        onEvent: mode === 'sync'
+          ? () => { throw new Error('sync diagnostic failed') }
+          : async () => { throw new Error('async diagnostic failed') },
+      })
+      runtime.startPeriodic()
+      await vi.advanceTimersByTimeAsync(600_000)
+      await Promise.resolve()
+      expect(sends).toBe(2)
+      expect(unhandled).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(1)
+      runtime.stop()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
 })
