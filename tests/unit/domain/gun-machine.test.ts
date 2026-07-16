@@ -1002,6 +1002,7 @@ describe('charging and stop settlement', () => {
   })
 
   const STOPS: readonly [StopCause, number, boolean][] = [
+    ['platform-stop', 0x40, false],
     ['local-stop', 0x45, false],
     ['unplugged', 0x6b, true],
     ['emergency-stop', 0x72, true],
@@ -1028,6 +1029,14 @@ describe('charging and stop settlement', () => {
     now: number,
     snapshot: BillingSnapshot,
   ): GunCommand {
+    if (cause === 'platform-stop') {
+      return {
+        type: 'remoteStop',
+        now,
+        request: { pileCode: PILE, gunCode: GUN },
+        snapshot,
+      }
+    }
     if (cause === 'local-stop') return { type: 'localStop', now, snapshot }
     if (cause === 'unplugged') return { type: 'unplug', now, snapshot }
     if (cause === 'emergency-stop')
@@ -1065,9 +1074,11 @@ describe('charging and stop settlement', () => {
     expect(transition.state.phase).toBe('idle')
     expect(sent.map((message) => message.type)).toEqual(
       pileType === 'DC'
-        ? abnormal
-          ? [0x19, 0x21, 0x13, 0x3b]
-          : [0x19, 0x13, 0x3b]
+        ? cause === 'platform-stop'
+          ? [0x35, 0x21, 0x19, 0x13, 0x3b]
+          : [0x21, 0x19, 0x13, 0x3b]
+        : cause === 'platform-stop'
+          ? [0x35, 0x13, 0x3b]
         : [0x13, 0x3b],
     )
     expect(sent.find((message) => message.type === 0x13)?.body).toMatchObject({ status: abnormal ? 1 : 2 })
@@ -1080,12 +1091,21 @@ describe('charging and stop settlement', () => {
         outputEnergyTenths: 10,
       })
     }
-    if (pileType === 'DC' && abnormal) {
-      const selected = CHARGER_STOP_FAULTS[
-        cause as keyof typeof CHARGER_STOP_FAULTS
-      ]
+    if (pileType === 'DC') {
+      const targetStop =
+        cause === 'soc-target' ||
+        cause === 'energy-target' ||
+        cause === 'amount-target' ||
+        cause === 'time-target'
+      const manualStop = cause === 'local-stop' || cause === 'platform-stop'
+      const selected = abnormal
+        ? CHARGER_STOP_FAULTS[cause as keyof typeof CHARGER_STOP_FAULTS]
+        : undefined
       expect(sent.find((message) => message.type === 0x21)?.body).toMatchObject({
-        faultStop: 1,
+        conditionReached: targetStop ? 1 : 0,
+        manualStop: manualStop ? 1 : 0,
+        faultStop: abnormal ? 1 : 0,
+        bmsInitiatedStop: 0,
         chargerOvertemperatureFault:
           selected === 'chargerOvertemperatureFault' ? 1 : 0,
         chargingConnectorFault:
@@ -1196,8 +1216,8 @@ describe('charging and stop settlement', () => {
       lastStopReason: 0x71,
     })
     expect(messages(transition.effects).map((message) => message.type)).toEqual([
-      0x19,
       0x21,
+      0x19,
       0x13,
       0x3b,
     ])
@@ -1482,7 +1502,7 @@ describe('DC protocol boundaries', () => {
     expect(stopped.accepted).toBe(true)
     expect(stopped.state.phase).toBe('settlement-pending')
     expect(messages(stopped.effects).map((message) => message.type)).toEqual([
-      MessageType.BMS_CHARGING_END,
+      MessageType.CHARGER_STOP,
       MessageType.REALTIME_DATA,
     ])
   })
@@ -1543,7 +1563,6 @@ describe('safe stop settlement handoff', () => {
     expect(stopped.state.startAttempt).toBeDefined()
     expect(stopped.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
     expect(messages(stopped.effects).map((message) => message.type)).toEqual([
-      MessageType.BMS_CHARGING_END,
       MessageType.CHARGER_STOP,
       MessageType.REALTIME_DATA,
     ])
@@ -1591,6 +1610,30 @@ describe('safe stop settlement handoff', () => {
     expect(finalized.previousState).not.toBe(pending.state)
   })
 
+  it('sends each DC stop-stage frame once across a pending remote settlement', () => {
+    const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const requestedAt = at(10_000)
+    const pending = reduceGun(charging, {
+      type: 'remoteStop',
+      now: requestedAt,
+      request: { pileCode: PILE, gunCode: GUN },
+    })
+    expect(messages(pending.effects).map((message) => message.type)).toEqual([
+      MessageType.REMOTE_STOP_RESPONSE,
+      MessageType.CHARGER_STOP,
+      MessageType.REALTIME_DATA,
+    ])
+    const finalized = reduceGun(pending.state, {
+      type: 'finalizeSettlement',
+      now: requestedAt + 1,
+      snapshot: meteredSnapshot(pending.state, requestedAt),
+    })
+    expect(messages(finalized.effects).map((message) => message.type)).toEqual([
+      MessageType.BMS_CHARGING_END,
+      MessageType.TRANSACTION_RECORD,
+    ])
+  })
+
   it('rejects a bad stop snapshot without rolling back the stop and settles exactly once later', () => {
     const charging = startCharging(state({ pileType: 'DC' }), 'DC')
     const requestedAt = at(10_000)
@@ -1615,8 +1658,19 @@ describe('safe stop settlement handoff', () => {
     expect(finalized.state.phase).toBe('idle')
     expect(finalized.effects.filter((effect) => effect.type === 'persistBill')).toHaveLength(1)
     expect(messages(finalized.effects).map((message) => message.type)).toEqual([
+      MessageType.BMS_CHARGING_END,
       MessageType.TRANSACTION_RECORD,
     ])
+    expect(messages(finalized.effects)[0]?.body).toMatchObject({
+      stopSocPercent: 75,
+      outputEnergyTenths: 10,
+    })
+    expect(
+      finalized.effects.find((effect) => effect.type === 'persistBill')?.bill.record,
+    ).toMatchObject({
+      totalEnergyTenThousandths: 10_000n,
+      totalAmountTenThousandths: 12_600n,
+    })
     expect(
       reduceGun(finalized.state, {
         type: 'finalizeSettlement',
@@ -1645,8 +1699,13 @@ describe('safe stop settlement handoff', () => {
       totalAmountTenThousandths: 0n,
     })
     expect(messages(finalized.effects).map((message) => message.type)).toEqual([
+      MessageType.BMS_CHARGING_END,
       MessageType.TRANSACTION_RECORD,
     ])
+    expect(messages(finalized.effects)[0]?.body).toMatchObject({
+      stopSocPercent: 20,
+      outputEnergyTenths: 0,
+    })
   })
 
   it('rejects early, stale, and repeated settlement deadline callbacks', () => {

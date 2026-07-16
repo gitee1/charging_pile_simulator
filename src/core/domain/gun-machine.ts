@@ -1008,51 +1008,59 @@ function dcStartMessages(state: GunState): GunEffect[] {
   ]
 }
 
-function dcStopMessages(state: GunState, cause: StopCause): GunEffect[] {
+function dcChargingEndMessage(state: GunState): GunEffect {
   const header = dcHeader(state)
   const profile = state.dcProfile
   if (!profile) throw new Error('A DC protocol profile is required')
   const snapshot = state.startAttempt?.snapshot
-  const effects: GunEffect[] = [
-    send({
-      type: MessageType.BMS_CHARGING_END,
-      body: {
-        ...header,
-        ...profile.chargingEnd,
-        stopSocPercent: snapshot?.socPercent ?? 0,
-        chargedMinutes: chargedMinutes(snapshot),
-        outputEnergyTenths: Number(
-          [
-            roundNonnegativeRatio(snapshot?.totalEnergy4 ?? 0n, 1000n),
-            10_000n,
-          ].reduce((minimum, value) => (value < minimum ? value : minimum)),
-        ),
-      },
-    }),
-  ]
-  if (!ABNORMAL_STOPS.has(cause)) return effects
-  effects.push(
-    send({
-      type: MessageType.CHARGER_STOP,
-      body: {
-        ...header,
-        conditionReached: 0,
-        manualStop: 0,
-        faultStop: 1,
-        bmsInitiatedStop: 0,
-        chargerOvertemperatureFault: cause === 'temperature' ? 1 : 0,
-        chargingConnectorFault:
-          cause === 'unplugged' || cause === 'electronic-lock' ? 1 : 0,
-        chargerInternalOvertemperatureFault: 0,
-        energyTransferFault: cause === 'module-fault' ? 1 : 0,
-        emergencyStopFault: cause === 'emergency-stop' ? 1 : 0,
-        otherFault: cause === 'device-fault' ? 1 : 0,
-        currentMismatchError: 0,
-        abnormalVoltageError: 0,
-      },
-    }),
-  )
-  return effects
+  return send({
+    type: MessageType.BMS_CHARGING_END,
+    body: {
+      ...header,
+      ...profile.chargingEnd,
+      stopSocPercent: snapshot?.socPercent ?? 0,
+      chargedMinutes: chargedMinutes(snapshot),
+      outputEnergyTenths: Number(
+        [
+          roundNonnegativeRatio(snapshot?.totalEnergy4 ?? 0n, 1000n),
+          10_000n,
+        ].reduce((minimum, value) => (value < minimum ? value : minimum)),
+      ),
+    },
+  })
+}
+
+function dcChargerStopMessage(state: GunState, cause: StopCause): GunEffect {
+  const targetReached =
+    cause === 'soc-target' ||
+    cause === 'energy-target' ||
+    cause === 'amount-target' ||
+    cause === 'time-target'
+  const manualStop = cause === 'local-stop' || cause === 'platform-stop'
+  const abnormalStop = ABNORMAL_STOPS.has(cause)
+  return send({
+    type: MessageType.CHARGER_STOP,
+    body: {
+      ...dcHeader(state),
+      conditionReached: targetReached ? 1 : 0,
+      manualStop: manualStop ? 1 : 0,
+      faultStop: abnormalStop ? 1 : 0,
+      bmsInitiatedStop: 0,
+      chargerOvertemperatureFault: cause === 'temperature' ? 1 : 0,
+      chargingConnectorFault:
+        cause === 'unplugged' || cause === 'electronic-lock' ? 1 : 0,
+      chargerInternalOvertemperatureFault: 0,
+      energyTransferFault: cause === 'module-fault' ? 1 : 0,
+      emergencyStopFault: cause === 'emergency-stop' ? 1 : 0,
+      otherFault: cause === 'device-fault' ? 1 : 0,
+      currentMismatchError: 0,
+      abnormalVoltageError: 0,
+    },
+  })
+}
+
+function dcStopMessages(state: GunState, cause: StopCause): GunEffect[] {
+  return [dcChargerStopMessage(state, cause), dcChargingEndMessage(state)]
 }
 
 function startupFailureForState(state: GunState): RemoteStartFailure | undefined {
@@ -1407,7 +1415,12 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
         withSnapshot,
         state.pendingStop.settlementAt,
         GUN_STOP_REASON[cause],
-        [{ type: 'cancel', timer: 'settlement-deadline' }],
+        [
+          ...(withSnapshot.pileType === 'DC'
+            ? [dcChargingEndMessage(withSnapshot)]
+            : []),
+          { type: 'cancel', timer: 'settlement-deadline' },
+        ],
       )
       return { ...settled, previousState: ownGunState(state) }
     }
@@ -1732,6 +1745,9 @@ function timerFired(
       state.pendingStop.settlementAt,
       GUN_STOP_REASON[state.pendingStop.cause],
       [
+        ...(withSnapshot.pileType === 'DC'
+          ? [dcChargingEndMessage(withSnapshot)]
+          : []),
         {
           type: 'event',
           event: { kind: 'settlement-timeout', at: now },
@@ -1760,7 +1776,7 @@ function stopCharging(
     const abnormal = ABNORMAL_STOPS.has(cause)
     const immediateProtocolEffects = [
       ...(effectiveState.pileType === 'DC'
-        ? dcStopMessages(effectiveState, cause)
+        ? [dcChargerStopMessage(effectiveState, cause)]
         : []),
       send({
         type: MessageType.REALTIME_DATA,
