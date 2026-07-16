@@ -1,0 +1,291 @@
+import { Buffer } from 'node:buffer'
+
+import type { BillingSnapshot } from '../../core/billing/engine'
+import type { BillingModel } from '../../core/billing/model'
+import {
+  createInitialGunState,
+  reduceGun,
+  type BillRecord,
+  type DcProtocolProfile,
+  type GunCommand,
+  type GunEffect,
+  type GunFault,
+  type GunState,
+  type SupportedMessage,
+} from '../../core/domain/gun-machine'
+import {
+  MessageType,
+  type BmsDemand,
+  type BmsInformation,
+  type GunCode,
+  type HardwareFaults,
+  type PileCode,
+  type RealtimeData,
+} from '../../core/protocol/messages'
+
+export type PeriodicMessage =
+  | SupportedMessage
+  | { readonly type: typeof MessageType.BMS_DEMAND; readonly body: BmsDemand }
+  | { readonly type: typeof MessageType.BMS_INFORMATION; readonly body: BmsInformation }
+
+export interface GunRuntimeOptions {
+  readonly pileCode: PileCode
+  readonly gunCode: GunCode
+  readonly pileType: 'AC' | 'DC'
+  readonly send: (message: PeriodicMessage) => Promise<void>
+  readonly respond?: (sequence: number, message: PeriodicMessage) => Promise<void>
+  readonly billingModel?: BillingModel
+  readonly dcProfile?: DcProtocolProfile
+  readonly onBill?: (bill: BillRecord) => void | Promise<void>
+  readonly onEvent?: (effect: Extract<GunEffect, { type: 'event' }>) => void
+  readonly snapshot?: () => BillingSnapshot | undefined
+}
+
+const HARDWARE_OK: HardwareFaults = {
+  emergencyStop: false,
+  noRectifierModule: false,
+  outletOvertemperature: false,
+  acSurgeProtection: false,
+  dc20Communication: false,
+  fc08Communication: false,
+  meterCommunication: false,
+  cardReaderCommunication: false,
+  rc10Communication: false,
+  fanControlBoard: false,
+  dcFuse: false,
+  highVoltageContactor: false,
+  doorOpen: false,
+}
+
+export class GunRuntime {
+  private periodicTimer?: ReturnType<typeof setTimeout>
+  private readonly domainTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private running = false
+  private cadenceCharging = false
+  private displayTransactionId?: string
+  private displayFault?: GunFault
+  private state: GunState
+
+  constructor(private readonly options: GunRuntimeOptions) {
+    this.state = createInitialGunState({
+      pileCode: options.pileCode,
+      gunCode: options.gunCode,
+      pileType: options.pileType,
+      connected: true,
+      workAllowed: true,
+      unpluggedStartPolicy: 'V16_WAIT_60_SECONDS',
+      authTimeoutMs: 30_000,
+      billingModel: options.billingModel,
+      clockOffsetMs: 0,
+      meterStart4: 0n,
+      initialSocPercent: 20,
+      dcProfile: options.pileType === 'DC' ? (options.dcProfile ?? defaultDcProfile()) : undefined,
+    })
+  }
+
+  get gunState(): GunState {
+    return this.state
+  }
+
+  startPeriodic(): void {
+    if (this.running) return
+    this.running = true
+    this.schedulePeriodic()
+  }
+
+  stop(): void {
+    this.running = false
+    if (this.periodicTimer) clearTimeout(this.periodicTimer)
+    this.periodicTimer = undefined
+    for (const timer of this.domainTimers.values()) clearTimeout(timer)
+    this.domainTimers.clear()
+  }
+
+  setCharging(charging: boolean, transactionId?: string): void {
+    this.cadenceCharging = charging
+    this.displayTransactionId = transactionId ?? this.displayTransactionId
+    if (this.running) this.schedulePeriodic()
+  }
+
+  setFault(fault?: GunFault): void {
+    this.displayFault = fault
+  }
+
+  updateBillingModel(model: BillingModel): void {
+    this.state = { ...this.state, billingModel: model }
+  }
+
+  updateConnected(connected: boolean): void {
+    this.state = { ...this.state, connected }
+  }
+
+  async dispatch(command: GunCommand, responseSequence?: number): Promise<boolean> {
+    const transition = reduceGun(this.state, command)
+    this.state = transition.state
+    this.cadenceCharging = this.state.phase === 'charging'
+    if (this.running) this.schedulePeriodic()
+    await this.applyEffects(transition.effects, responseSequence)
+    return transition.accepted
+  }
+
+  async sendRealtime(): Promise<void> {
+    await this.options.send(this.realtimeMessage())
+  }
+
+  realtimeMessage(): Extract<PeriodicMessage, { type: typeof MessageType.REALTIME_DATA }> {
+    return { type: MessageType.REALTIME_DATA, body: this.realtime() }
+  }
+
+  snapshot(): {
+    readonly charging: boolean
+    readonly transactionId?: string
+    readonly fault?: GunFault
+    readonly phase: GunState['phase']
+  } {
+    return {
+      charging: this.cadenceCharging,
+      transactionId: this.displayTransactionId,
+      fault: this.displayFault,
+      phase: this.state.phase,
+    }
+  }
+
+  private schedulePeriodic(): void {
+    if (this.periodicTimer) clearTimeout(this.periodicTimer)
+    if (!this.running) return
+    const delay = this.cadenceCharging ? 15_000 : 300_000
+    this.periodicTimer = setTimeout(() => void this.periodicTick(), delay)
+  }
+
+  private async periodicTick(): Promise<void> {
+    if (!this.running) return
+    try {
+      await this.sendRealtime()
+      if (this.cadenceCharging && this.options.pileType === 'DC') {
+        await this.options.send({ type: MessageType.BMS_DEMAND, body: this.bmsDemand() })
+        await this.options.send({ type: MessageType.BMS_INFORMATION, body: this.bmsInformation() })
+      }
+    } catch (error) {
+      this.options.onEvent?.({
+        type: 'event',
+        event: {
+          kind: 'periodic-send-failed',
+          at: Date.now(),
+          detail: error instanceof Error ? error.message : String(error),
+        },
+      })
+    } finally {
+      this.schedulePeriodic()
+    }
+  }
+
+  private async applyEffects(effects: readonly GunEffect[], responseSequence?: number): Promise<void> {
+    for (const effect of effects) {
+      if (effect.type === 'send') {
+        const passiveResponse = effect.message.type === MessageType.REMOTE_START_RESPONSE ||
+          effect.message.type === MessageType.REMOTE_STOP_RESPONSE
+        if (passiveResponse && responseSequence !== undefined && this.options.respond) {
+          await this.options.respond(responseSequence, effect.message)
+        } else {
+          await this.options.send(effect.message)
+        }
+      }
+      else if (effect.type === 'persistBill') await this.options.onBill?.(effect.bill)
+      else if (effect.type === 'event') this.options.onEvent?.(effect)
+      else if (effect.type === 'cancel') {
+        const timer = this.domainTimers.get(effect.timer)
+        if (timer) clearTimeout(timer)
+        this.domainTimers.delete(effect.timer)
+      } else {
+        const existing = this.domainTimers.get(effect.timer)
+        if (existing) clearTimeout(existing)
+        const delay = Math.max(0, effect.dueAt - Date.now())
+        const timer = setTimeout(() => {
+          this.domainTimers.delete(effect.timer)
+          void this.dispatch({
+            type: 'timerFired',
+            now: Date.now(),
+            timer: effect.timer,
+            token: effect.token,
+            dueAt: effect.dueAt,
+          })
+        }, delay)
+        this.domainTimers.set(effect.timer, timer)
+      }
+    }
+  }
+
+  private transactionId(): Buffer {
+    return this.state.startAttempt?.transactionId ?? Buffer.alloc(16)
+  }
+
+  private realtime(): RealtimeData {
+    const active = this.state.phase === 'charging' || this.cadenceCharging
+    return {
+      transactionId: this.transactionId(),
+      pileCode: this.options.pileCode,
+      gunCode: this.options.gunCode,
+      status: active ? 3 : this.displayFault ? 1 : 2,
+      gunAtHome: this.state.atHome ? 1 : 0,
+      pluggedIn: this.state.pluggedIn ? 1 : 0,
+      outputVoltageTenths: active ? (this.options.pileType === 'DC' ? 7_500 : 2_200) : 0,
+      outputCurrentTenths: active ? 160 : 0,
+      gunTemperatureCelsius: 25,
+      gunCableCode: 0n,
+      socPercent: this.options.pileType === 'DC' ? 20 : 0,
+      batteryMaxTemperatureCelsius: this.options.pileType === 'DC' ? 30 : -50,
+      chargedMinutes: 0,
+      remainingMinutes: this.options.pileType === 'DC' ? 60 : 0,
+      energyTenThousandths: 0n,
+      lossEnergyTenThousandths: 0n,
+      amountTenThousandths: 0n,
+      hardwareFaults: { ...HARDWARE_OK, emergencyStop: this.state.emergencyStopped },
+    }
+  }
+
+  private bmsDemand(): BmsDemand {
+    return {
+      transactionId: this.transactionId(), pileCode: this.options.pileCode, gunCode: this.options.gunCode,
+      requestedVoltageTenths: 7_500, requestedCurrentTenths: 160, chargingMode: 1,
+      measuredVoltageTenths: 7_500, measuredCurrentTenths: 160,
+      maxCellVoltageHundredths: 420, maxCellVoltageGroup: 1, socPercent: 20,
+      remainingMinutes: 60, chargerOutputVoltageTenths: 7_500,
+      chargerOutputCurrentTenths: 160, chargedMinutes: 0,
+    }
+  }
+
+  private bmsInformation(): BmsInformation {
+    return {
+      transactionId: this.transactionId(), pileCode: this.options.pileCode, gunCode: this.options.gunCode,
+      maxCellVoltageNumber: 1, maxBatteryTemperatureCelsius: 30, maxTemperaturePoint: 1,
+      minBatteryTemperatureCelsius: 25, minTemperaturePoint: 1, cellVoltageStatus: 0,
+      socStatus: 0, chargingOvercurrentStatus: 0, batteryOvertemperatureStatus: 0,
+      insulationStatus: 0, outputConnectorStatus: 0, chargingPermission: 0,
+    }
+  }
+}
+
+function defaultDcProfile(): DcProtocolProfile {
+  return {
+    handshake: {
+      bmsProtocolVersion: Buffer.from([1, 0, 0]), batteryType: 1,
+      ratedCapacityTenthsAh: 1_000, ratedTotalVoltageTenths: 7_500,
+      manufacturer: 'SIM1', batteryPackSerial: Buffer.alloc(4), manufactureYear: 2026,
+      manufactureMonth: 1, manufactureDay: 1, chargeCount: 1n, property: 0,
+      vin: 'SIMULATOR00000001', softwareVersion: Buffer.alloc(8),
+    },
+    parameters: {
+      maxCellVoltageHundredths: 420, maxChargeCurrentTenths: 160,
+      nominalEnergyTenths: 600, maxTotalVoltageTenths: 7_500,
+      maxTemperatureCelsius: 60, socTenthsPercent: 200,
+      currentBatteryVoltageRaw: 7_000, chargerMaxOutputVoltageTenths: 8_000,
+      chargerMinOutputVoltageTenths: 2_000, chargerMaxOutputCurrentTenths: 250,
+      chargerMinOutputCurrentTenths: 0,
+    },
+    chargingEnd: {
+      minCellVoltageHundredths: 300, maxCellVoltageHundredths: 420,
+      minBatteryTemperatureCelsius: 25, maxBatteryTemperatureCelsius: 30,
+      chargerNumber: 1n,
+    },
+  }
+}
