@@ -186,6 +186,29 @@ describe("bill retry write and confirmation semantics", () => {
     ).toHaveLength(1);
   });
 
+  it("bounds a long write failure reason while retaining its mode and truncation diagnosis", () => {
+    const reason = `socket:${"x".repeat(2_048)}`;
+    const failed = advanceBillRetry(
+      createBillRetryState(bill(), "THIRTY_SECOND_THREE_RETRIES"),
+      {
+        type: "writeFailed",
+        now: BASE + 100,
+        mode: "automatic",
+        reason,
+      },
+    );
+    const retained = failed.state.events.at(-1);
+
+    expect(retained?.detail).toHaveLength(1_024);
+    expect(retained?.detail).toMatch(/^automatic:socket:x+/u);
+    expect(retained?.detail).toMatch(/\.\.\.\[truncated\]$/u);
+    expect(
+      deserializeBillRetryState(
+        JSON.parse(JSON.stringify(serializeBillRetryState(failed.state))) as unknown,
+      ),
+    ).toEqual(failed.state);
+  });
+
   it("implements the 30-second restart timeline without burst catch-up", () => {
     let state = createBillRetryState(bill(), "THIRTY_SECOND_THREE_RETRIES");
     state = automaticWrite(state, BASE);
@@ -456,6 +479,72 @@ describe("bill retry write and confirmation semantics", () => {
 });
 
 describe("bill retry persistence boundary", () => {
+  it.each([
+    [
+      "duplicate confirmation",
+      { type: "confirmation", now: BASE + 20_001, result: 0 } as const,
+      "duplicate-confirmation",
+    ],
+    [
+      "manual resend",
+      { type: "manualResend", now: BASE + 20_001 } as const,
+      "manual-bill-resend",
+    ],
+    [
+      "write failure",
+      {
+        type: "writeFailed",
+        now: BASE + 20_001,
+        mode: "manual",
+        reason: "socket closed",
+      } as const,
+      "bill-write-failed",
+    ],
+  ])(
+    "keeps the latest 10000 events after %s and isolates the emitted event",
+    (_name, input, expectedKind) => {
+      const confirmed = advanceBillRetry(
+        createBillRetryState(bill(), "COMBINED"),
+        { type: "confirmation", now: BASE + 1, result: 0 },
+      ).state;
+      let state: BillRetryState = {
+        ...confirmed,
+        events: Array.from({ length: 10_000 }, (_, index) => ({
+          kind: `seed-${index}`,
+          at: BASE + index + 1,
+        })),
+      };
+
+      for (let index = 0; index < 3; index += 1) {
+        const transition = advanceBillRetry(state, {
+          ...input,
+          now: input.now + index,
+        });
+        const latest = transition.state.events.at(-1);
+        const emitted = transition.effects.find(
+          (effect) => effect.type === "event",
+        );
+
+        expect(transition.state.events).toHaveLength(10_000);
+        expect(transition.state.events[0]?.kind).toBe(`seed-${index + 1}`);
+        expect(latest?.kind).toBe(expectedKind);
+        expect(emitted).toMatchObject({ type: "event", event: latest });
+        if (emitted?.type !== "event" || latest === undefined)
+          throw new Error("missing emitted business event");
+        expect(emitted.event).not.toBe(latest);
+        (emitted.event as { kind: string }).kind = "mutated-effect";
+        expect(transition.state.events.at(-1)?.kind).toBe(expectedKind);
+        state = transition.state;
+      }
+
+      expect(
+        deserializeBillRetryState(
+          JSON.parse(JSON.stringify(serializeBillRetryState(state))) as unknown,
+        ),
+      ).toEqual(state);
+    },
+  );
+
   it.each([
     "THIRTY_SECOND_THREE_RETRIES",
     "FIVE_MINUTE_ONE_RETRY",

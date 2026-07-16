@@ -143,15 +143,38 @@ function transition(
   };
 }
 
-function event(kind: string, at: number, detail?: string): BusinessEvent {
-  return detail === undefined ? { kind, at } : { kind, at, detail };
+const EVENT_DETAIL_TRUNCATION_MARKER = "...[truncated]";
+
+function boundedEventString(value: string, limit: number): string {
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit - EVENT_DETAIL_TRUNCATION_MARKER.length)}${EVENT_DETAIL_TRUNCATION_MARKER}`;
+}
+
+function normalizeBusinessEvent(entry: BusinessEvent): BusinessEvent {
+  if (entry.kind.length === 0)
+    throw new TypeError("Business event kind must not be empty");
+  if (!Number.isSafeInteger(entry.at))
+    throw new TypeError("Business event time must be a safe integer");
+  const kind = boundedEventString(entry.kind, MAX_EVENT_KIND_LENGTH);
+  return entry.detail === undefined
+    ? { kind, at: entry.at }
+    : {
+        kind,
+        at: entry.at,
+        detail: boundedEventString(entry.detail, MAX_EVENT_DETAIL_LENGTH),
+      };
 }
 
 function appendEvent(
   state: BillRetryState,
   entry: BusinessEvent,
-): BillRetryState {
-  return { ...state, events: [...state.events, entry] };
+): { readonly state: BillRetryState; readonly event: BusinessEvent } {
+  const normalized = normalizeBusinessEvent(entry);
+  const retained = state.events.slice(-(MAX_PERSISTED_EVENTS - 1));
+  return {
+    state: { ...state, events: [...retained, { ...normalized }] },
+    event: { ...normalized },
+  };
 }
 
 function sendEffect(
@@ -259,17 +282,16 @@ export function advanceBillRetry(
   }
 
   if (input.type === "writeFailed") {
-    const entry = event(
-      "bill-write-failed",
-      input.now,
-      `${input.mode}:${input.reason}`,
-    );
-    const next = appendEvent(
+    const { state: next, event: entry } = appendEvent(
       {
         ...state,
         lastWriteFailureAt: later(state.lastWriteFailureAt, input.now),
       },
-      entry,
+      {
+        kind: "bill-write-failed",
+        at: input.now,
+        detail: `${input.mode}:${input.reason}`,
+      },
     );
     return transition(next, [
       { type: "persist", state: next },
@@ -278,8 +300,10 @@ export function advanceBillRetry(
   }
 
   if (input.type === "manualResend") {
-    const entry = event("manual-bill-resend", input.now);
-    const next = appendEvent(state, entry);
+    const { state: next, event: entry } = appendEvent(state, {
+      kind: "manual-bill-resend",
+      at: input.now,
+    });
     return transition(next, [
       sendEffect(next, "manual"),
       { type: "event", event: entry },
@@ -290,8 +314,7 @@ export function advanceBillRetry(
     if (input.mode === "manual") {
       if (state.manualAttempts >= Number.MAX_SAFE_INTEGER)
         throw new RangeError("manualAttempts cannot exceed MAX_SAFE_INTEGER");
-      const entry = event("manual-bill-write-succeeded", input.now);
-      const next = appendEvent(
+      const { state: next, event: entry } = appendEvent(
         {
           ...state,
           manualAttempts: state.manualAttempts + 1,
@@ -301,7 +324,7 @@ export function advanceBillRetry(
             input.now,
           ),
         },
-        entry,
+        { kind: "manual-bill-write-succeeded", at: input.now },
       );
       return transition(next, [
         { type: "persist", state: next },
@@ -317,14 +340,12 @@ export function advanceBillRetry(
     const lastSentAt = later(state.lastSentAt, input.now);
     const delay = nextDelay(state.strategy, automaticAttempts);
     const exhausted = delay === undefined;
-    const entry = event(
+    const kind =
       state.status === "pending" && exhausted
         ? "automatic-exhausted"
-        : "automatic-bill-write-succeeded",
-      input.now,
-    );
+        : "automatic-bill-write-succeeded";
     if (state.status !== "pending") {
-      const terminal = appendEvent(
+      const { state: terminal, event: entry } = appendEvent(
         {
           ...state,
           automaticAttempts,
@@ -336,14 +357,14 @@ export function advanceBillRetry(
             input.now,
           ),
         },
-        entry,
+        { kind, at: input.now },
       );
       return transition(terminal, [
         { type: "persist", state: terminal },
         { type: "event", event: entry },
       ]);
     }
-    const next = appendEvent(
+    const { state: next, event: entry } = appendEvent(
       {
         ...state,
         automaticAttempts,
@@ -357,7 +378,7 @@ export function advanceBillRetry(
           input.now,
         ),
       },
-      entry,
+      { kind, at: input.now },
     );
     const scheduled =
       delay === undefined ? undefined : lastAutomaticSentAt + delay;
@@ -381,39 +402,36 @@ export function advanceBillRetry(
   }
 
   if (state.status === "confirmed") {
-    const entry = event(
-      "duplicate-confirmation",
-      input.now,
-      `result:${input.result}`,
-    );
-    const next = appendEvent(state, entry);
+    const { state: next, event: entry } = appendEvent(state, {
+      kind: "duplicate-confirmation",
+      at: input.now,
+      detail: `result:${input.result}`,
+    });
     return transition(next, [
       { type: "persist", state: next },
       { type: "event", event: entry },
     ]);
   }
   if (state.status === "rejected") {
-    const entry = event(
-      "confirmation-after-rejection",
-      input.now,
-      `result:${input.result}`,
-    );
-    const next = appendEvent(state, entry);
+    const { state: next, event: entry } = appendEvent(state, {
+      kind: "confirmation-after-rejection",
+      at: input.now,
+      detail: `result:${input.result}`,
+    });
     return transition(next, [
       { type: "persist", state: next },
       { type: "event", event: entry },
     ]);
   }
   const kind = input.result === 0 ? "bill-confirmed" : "bill-rejected";
-  const entry = event(kind, input.now);
-  const next = appendEvent(
+  const { state: next, event: entry } = appendEvent(
     {
       ...state,
       status: input.result === 0 ? "confirmed" : "rejected",
       confirmation: { result: input.result, at: input.now },
       nextRetryAt: undefined,
     },
-    entry,
+    { kind, at: input.now },
   );
   return transition(next, [
     { type: "cancel", transactionKey: next.transactionKey },
