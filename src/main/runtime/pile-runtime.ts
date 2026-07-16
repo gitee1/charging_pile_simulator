@@ -5,6 +5,7 @@ import type { BillingModel } from '../../core/billing/model'
 import {
   advanceBillRetry,
   createBillRetryState,
+  serializeBillRetryState,
   type BillRetryState,
   type BillRetryStrategy,
 } from '../../core/domain/bill-retry'
@@ -88,7 +89,8 @@ export class PileRuntime {
   private readonly transport: PileTransport
   private readonly scheduler: RuntimeScheduler
   private readonly billRepository: BillRetryRepository
-  private readonly pendingSettlementBills = new Map<string, BillRecord>()
+  private readonly pendingSettlementBills = new Map<string, BillRetryState>()
+  private readonly settlementPersistenceFlights = new Map<string, Promise<void>>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -192,6 +194,10 @@ export class PileRuntime {
       await this.billRepository.initialize()
       this.billRetries.clear()
       for (const state of this.billRepository.list()) this.billRetries.set(state.transactionKey, state)
+      this.pendingSettlementBills.clear()
+      for (const state of this.billRepository.listStagedSettlements?.() ?? []) {
+        this.pendingSettlementBills.set(state.transactionKey, state)
+      }
       this.bindListeners()
       this.started = true
       try {
@@ -208,7 +214,7 @@ export class PileRuntime {
             { cause: stopError },
           )
         } finally {
-          this.billRepository.release?.()
+          await this.billRepository.close?.()
         }
         throw error
       }
@@ -233,11 +239,17 @@ export class PileRuntime {
       for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
       this.billTimers.clear()
       this.unbindListeners()
+      const persistenceResults = await Promise.allSettled([
+        ...(this.disconnectSettlementFlight ? [this.disconnectSettlementFlight] : []),
+        ...this.settlementPersistenceFlights.values(),
+      ])
       try {
         await this.transport.stop()
       } finally {
-        this.billRepository.release?.()
+        await this.billRepository.close?.()
       }
+      const failure = persistenceResults.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+      if (failure) throw failure.reason
     })
     this.stopFlight = flight
     const clear = (): void => { if (this.stopFlight === flight) this.stopFlight = undefined }
@@ -570,29 +582,51 @@ export class PileRuntime {
 
   private async persistAndSendBill(bill: BillRecord): Promise<void> {
     const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
-    this.pendingSettlementBills.set(state.transactionKey, bill)
-    const persisted = await this.billRepository.compareAndSet(state, undefined)
-    if (!persisted) {
-      this.pendingSettlementBills.delete(state.transactionKey)
-      throw new Error(`Bill ${state.transactionKey} already exists`)
-    }
-    this.pendingSettlementBills.delete(state.transactionKey)
-    this.billRetries.set(state.transactionKey, state)
+    this.pendingSettlementBills.set(state.transactionKey, state)
+    await this.runSettlementPersistence(state.transactionKey, async () => {
+      await this.billRepository.stageSettlement?.(state)
+      await this.commitStagedSettlement(state)
+    })
   }
 
   private async persistPendingSettlements(signal?: AbortSignal): Promise<void> {
-    for (const [transactionKey, bill] of this.pendingSettlementBills) {
-      if (signal?.aborted) throw new DOMException('Recovery aborted', 'AbortError')
-      const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
-      const existing = this.billRepository.read(transactionKey)
-      if (!existing) {
-        const persisted = await this.billRepository.compareAndSet(state, undefined)
-        if (!persisted) throw new Error(`Bill ${transactionKey} persistence conflicted during recovery`)
-      }
-      const recovered = this.billRepository.read(transactionKey) ?? state
-      this.billRetries.set(transactionKey, recovered)
-      this.pendingSettlementBills.delete(transactionKey)
+    for (const state of this.billRepository.listStagedSettlements?.() ?? []) {
+      this.pendingSettlementBills.set(state.transactionKey, state)
     }
+    for (const [transactionKey, state] of this.pendingSettlementBills) {
+      this.assertRecoveryCurrent(signal)
+      await this.runSettlementPersistence(transactionKey, () => this.commitStagedSettlement(state))
+      this.assertRecoveryCurrent(signal)
+    }
+  }
+
+  private runSettlementPersistence(transactionKey: string, operation: () => Promise<void>): Promise<void> {
+    const existing = this.settlementPersistenceFlights.get(transactionKey)
+    if (existing) return existing
+    const flight = operation()
+    this.settlementPersistenceFlights.set(transactionKey, flight)
+    void flight.finally(() => {
+      if (this.settlementPersistenceFlights.get(transactionKey) === flight) {
+        this.settlementPersistenceFlights.delete(transactionKey)
+      }
+    }).catch(() => undefined)
+    return flight
+  }
+
+  private async commitStagedSettlement(state: BillRetryState): Promise<void> {
+    const persisted = await this.billRepository.compareAndSet(state, undefined)
+    const existing = this.billRepository.read(state.transactionKey)
+    if (!persisted && !sameBillRetryState(existing, state)) {
+      throw new Error(`Bill ${state.transactionKey} persistence conflicted during recovery`)
+    }
+    const recovered = existing ?? state
+    await this.billRepository.clearStagedSettlement?.(state.transactionKey)
+    this.billRetries.set(state.transactionKey, recovered)
+    this.pendingSettlementBills.delete(state.transactionKey)
+  }
+
+  private assertRecoveryCurrent(signal?: AbortSignal): void {
+    if (signal?.aborted) throw new DOMException('Recovery aborted', 'AbortError')
   }
 
   private async sendBill(state: BillRetryState): Promise<void> {
@@ -716,4 +750,9 @@ export class PileRuntime {
       this.eventRing.splice(0, this.eventRing.length - this.protocolEventLimit)
     }
   }
+}
+
+function sameBillRetryState(left: BillRetryState | undefined, right: BillRetryState): boolean {
+  return left !== undefined &&
+    JSON.stringify(serializeBillRetryState(left)) === JSON.stringify(serializeBillRetryState(right))
 }

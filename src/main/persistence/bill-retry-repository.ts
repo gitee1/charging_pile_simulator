@@ -15,26 +15,36 @@ export interface BillRetryRepository {
   list(): readonly BillRetryState[]
   read(transactionKey: string): BillRetryState | undefined
   compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean>
-  release?(): void
+  stageSettlement?(state: BillRetryState): Promise<void>
+  listStagedSettlements?(): readonly BillRetryState[]
+  clearStagedSettlement?(transactionKey: string): Promise<void>
+  close?(): Promise<void>
 }
 
 const storeSchema = z.object({
   schemaVersion: z.literal(1),
   states: z.array(z.unknown()),
-}).superRefine(({ states }, context) => {
-  for (const [index, state] of states.entries()) {
+  stagedSettlements: z.array(z.unknown()).optional(),
+}).superRefine(({ states, stagedSettlements = [] }, context) => {
+  for (const [collection, values] of [['states', states], ['stagedSettlements', stagedSettlements]] as const) {
+    for (const [index, state] of values.entries()) {
     try {
       deserializeBillRetryState(state)
     } catch (error) {
       context.addIssue({
-        code: 'custom', path: ['states', index],
+        code: 'custom', path: [collection, index],
         message: error instanceof Error ? error.message : String(error),
       })
+    }
     }
   }
 })
 
-type StoredBillRetries = { readonly schemaVersion: 1; readonly states: SerializedBillRetryState[] }
+type StoredBillRetries = {
+  readonly schemaVersion: 1
+  readonly states: SerializedBillRetryState[]
+  readonly stagedSettlements: SerializedBillRetryState[]
+}
 
 function own(state: BillRetryState): BillRetryState {
   return deserializeBillRetryState(serializeBillRetryState(state))
@@ -47,11 +57,16 @@ function fingerprint(state: BillRetryState | undefined): string | undefined {
 export class InMemoryBillRetryRepository implements BillRetryRepository {
   protected owner: {
     readonly states: Map<string, BillRetryState>
+    readonly stagedSettlements: Map<string, BillRetryState>
     operation: Promise<void>
   }
 
-  constructor(owner?: { readonly states: Map<string, BillRetryState>; operation: Promise<void> }) {
-    this.owner = owner ?? { states: new Map(), operation: Promise.resolve() }
+  constructor(owner?: {
+    readonly states: Map<string, BillRetryState>
+    readonly stagedSettlements: Map<string, BillRetryState>
+    operation: Promise<void>
+  }) {
+    this.owner = owner ?? { states: new Map(), stagedSettlements: new Map(), operation: Promise.resolve() }
   }
 
   async initialize(): Promise<void> {}
@@ -69,7 +84,10 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     const operation = this.owner.operation.then(async () => {
       const current = this.owner.states.get(next.transactionKey)
       if (fingerprint(current) !== fingerprint(expected)) return false
-      await this.persist(new Map(this.owner.states).set(next.transactionKey, own(next)))
+      await this.persist(
+        new Map(this.owner.states).set(next.transactionKey, own(next)),
+        this.owner.stagedSettlements,
+      )
       this.owner.states.set(next.transactionKey, own(next))
       return true
     })
@@ -77,7 +95,36 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     return operation
   }
 
-  protected async persist(states: ReadonlyMap<string, BillRetryState>): Promise<void> { void states }
+  stageSettlement(state: BillRetryState): Promise<void> {
+    const operation = this.owner.operation.then(async () => {
+      const staged = new Map(this.owner.stagedSettlements).set(state.transactionKey, own(state))
+      await this.persist(this.owner.states, staged)
+      this.owner.stagedSettlements.set(state.transactionKey, own(state))
+    })
+    this.owner.operation = operation.then(() => undefined, () => undefined)
+    return operation
+  }
+
+  listStagedSettlements(): readonly BillRetryState[] {
+    return [...this.owner.stagedSettlements.values()].map(own)
+  }
+
+  clearStagedSettlement(transactionKey: string): Promise<void> {
+    const operation = this.owner.operation.then(async () => {
+      if (!this.owner.stagedSettlements.has(transactionKey)) return
+      const staged = new Map(this.owner.stagedSettlements)
+      staged.delete(transactionKey)
+      await this.persist(this.owner.states, staged)
+      this.owner.stagedSettlements.delete(transactionKey)
+    })
+    this.owner.operation = operation.then(() => undefined, () => undefined)
+    return operation
+  }
+
+  protected async persist(
+    states: ReadonlyMap<string, BillRetryState>,
+    stagedSettlements: ReadonlyMap<string, BillRetryState>,
+  ): Promise<void> { void states; void stagedSettlements }
 }
 
 export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
@@ -85,11 +132,13 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   // protects atomic file replacement, but this does not claim cross-process CAS.
   private static readonly owners = new Map<string, {
     readonly states: Map<string, BillRetryState>
+    readonly stagedSettlements: Map<string, BillRetryState>
     operation: Promise<void>
     readonly repository: JsonRepository<typeof storeSchema>
     initialized: boolean
     initializeFlight?: Promise<void>
     references: number
+    closing?: Promise<void>
   }>()
   private jsonOwner: (typeof JsonBillRetryRepository.owners) extends Map<string, infer O> ? O : never
   private readonly ownerKey: string
@@ -102,7 +151,7 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     let owner = JsonBillRetryRepository.owners.get(key)
     if (!owner) {
       owner = {
-        states: new Map(), operation: Promise.resolve(),
+        states: new Map(), stagedSettlements: new Map(), operation: Promise.resolve(),
         repository: new JsonRepository({ dataRoot, fileName, schema: storeSchema }),
         initialized: false,
         references: 0,
@@ -117,15 +166,22 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
 
   override initialize(): Promise<void> {
     this.acquire()
-    if (this.jsonOwner.initialized) return Promise.resolve()
+    if (this.jsonOwner.initialized && !this.jsonOwner.closing) return Promise.resolve()
     if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
     const flight = (async () => {
+      await this.jsonOwner.closing
+      if (this.jsonOwner.initialized) return
       const stored = await this.jsonOwner.repository.load()
       this.jsonOwner.states.clear()
+      this.jsonOwner.stagedSettlements.clear()
       if (stored) {
         for (const value of stored.states) {
           const state = deserializeBillRetryState(value)
           this.jsonOwner.states.set(state.transactionKey, state)
+        }
+        for (const value of stored.stagedSettlements ?? []) {
+          const state = deserializeBillRetryState(value)
+          this.jsonOwner.stagedSettlements.set(state.transactionKey, state)
         }
       }
       this.jsonOwner.initialized = true
@@ -138,13 +194,19 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     return flight
   }
 
-  release(): void {
-    if (this.released) return
+  async close(): Promise<void> {
+    if (this.released) return this.jsonOwner.closing
     this.released = true
     this.jsonOwner.references -= 1
-    if (this.jsonOwner.references === 0 && JsonBillRetryRepository.owners.get(this.ownerKey) === this.jsonOwner) {
-      JsonBillRetryRepository.owners.delete(this.ownerKey)
-    }
+    if (this.jsonOwner.references !== 0) return
+    const owner = this.jsonOwner
+    const closing = owner.operation.then(() => {
+      if (owner.references === 0 && JsonBillRetryRepository.owners.get(this.ownerKey) === owner) {
+        JsonBillRetryRepository.owners.delete(this.ownerKey)
+      }
+    })
+    owner.closing = closing
+    await closing.finally(() => { if (owner.closing === closing) owner.closing = undefined })
   }
 
   private acquire(): void {
@@ -160,10 +222,14 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     this.released = false
   }
 
-  protected override persist(states: ReadonlyMap<string, BillRetryState>): Promise<void> {
+  protected override persist(
+    states: ReadonlyMap<string, BillRetryState>,
+    stagedSettlements: ReadonlyMap<string, BillRetryState>,
+  ): Promise<void> {
     const value: StoredBillRetries = {
       schemaVersion: 1,
       states: [...states.values()].map(serializeBillRetryState),
+      stagedSettlements: [...stagedSettlements.values()].map(serializeBillRetryState),
     }
     return this.jsonOwner.repository.save(value)
   }

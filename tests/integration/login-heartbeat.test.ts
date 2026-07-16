@@ -206,6 +206,19 @@ describe('TCP login and heartbeat supervision', () => {
     expect(platform.frames.filter(({ type, socket }) => type === 0x03 && socket === secondLogin.socket)).toHaveLength(0)
   })
 
+  it('does not start recovery when an online state observer synchronously stops the connection', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    let recoveries = 0
+    tcp.setPostLoginRecovery(async () => { recoveries += 1 })
+    tcp.on('state', (state) => { if (state === 'online') void tcp.stop() })
+    const started = tcp.start()
+    await expect(started).rejects.toThrow('stopped')
+    expect(recoveries).toBe(0)
+    expect(tcp.state).toBe('disconnected')
+  })
+
   it('rejects login refusal and timeout without leaving resources online', async () => {
     const refused = new FakePlatform()
     refused.loginResult = 1

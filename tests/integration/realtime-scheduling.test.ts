@@ -118,6 +118,37 @@ describe('real-time scheduling', () => {
     expect(events).toContain('snapshot-failed:meter unavailable')
   })
 
+  it.each(['sync', 'async'] as const)('contains %s snapshot diagnostic observer failures', async (mode) => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC',
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      snapshot: () => { throw new Error('meter unavailable') },
+      onEvent: mode === 'sync'
+        ? () => { throw new Error('diagnostic failed') }
+        : async () => { throw new Error('diagnostic failed') },
+      send: async () => undefined,
+    })
+    const now = Date.now()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x45), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
+    await expect(runtime.dispatch({ type: 'unplug', now: now + 2 })).resolves.toBe(true)
+    expect(runtime.gunState.phase).toBe('settlement-pending')
+    await Promise.resolve()
+  })
+
   it('drives startup, auth, unplugged, and settlement deadlines from one injected clock and scheduler', async () => {
     class ManualScheduler {
       now = Date.parse('2037-04-05T06:07:08.000Z')

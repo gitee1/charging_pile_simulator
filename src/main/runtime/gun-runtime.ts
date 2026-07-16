@@ -238,7 +238,7 @@ export class GunRuntime {
     for (const effect of localEffects) {
       try {
         if (effect.type === 'persistBill') await this.options.onBill?.(effect.bill)
-        else if (effect.type === 'event') this.options.onEvent?.(effect)
+        else if (effect.type === 'event') this.emitDiagnostic(effect)
         else if (effect.type === 'cancel') {
           const timer = this.domainTimers.get(effect.timer)
           if (timer !== undefined) this.scheduler.clear(timer)
@@ -289,17 +289,22 @@ export class GunRuntime {
 
   private reportEffectFailure(effect: string, error: unknown): void {
     const failure = asError(error)
+    this.emitDiagnostic({
+      type: 'event',
+      event: {
+        kind: 'effect-application-failed',
+        at: this.now(),
+        detail: `${effect}: ${failure.message}`,
+      },
+    })
+  }
+
+  private emitDiagnostic(effect: Extract<GunEffect, { type: 'event' }>): void {
     try {
-      this.options.onEvent?.({
-        type: 'event',
-        event: {
-          kind: 'effect-application-failed',
-          at: this.now(),
-          detail: `${effect}: ${failure.message}`,
-        },
-      })
+      const result = this.options.onEvent?.(effect)
+      if (isThenable(result)) void Promise.resolve(result).catch(() => undefined)
     } catch {
-      // A diagnostic listener must not hide the original effect failure.
+      // Diagnostics cannot alter the state-machine result or hide its primary error.
     }
   }
 
@@ -381,7 +386,7 @@ export class GunRuntime {
     try {
       supplied = this.options.snapshot?.()
     } catch (error) {
-      this.options.onEvent?.({
+      this.emitDiagnostic({
         type: 'event',
         event: { kind: 'snapshot-failed', at: now, detail: asError(error).message },
       })
@@ -424,6 +429,11 @@ export class GunRuntime {
       insulationStatus: 0, outputConnectorStatus: 0, chargingPermission: 0,
     }
   }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
 }
 
 function asError(value: unknown): Error {

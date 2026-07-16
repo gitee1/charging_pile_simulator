@@ -110,7 +110,7 @@ export class RuntimeManager {
 
   private scheduleSnapshot(id: string, runtime: ManagedRuntime): void {
     if (!this.options.onSnapshot || !runtime.snapshot || this.runtimes.get(id) !== runtime) return
-    this.cancelSnapshot(id)
+    this.cancelSnapshot(id, false)
     const timer = setTimeout(() => {
       this.snapshotTimers.delete(id)
       if (this.runtimes.get(id) !== runtime) return
@@ -139,10 +139,11 @@ export class RuntimeManager {
     this.snapshotTimers.set(id, timer)
   }
 
-  private cancelSnapshot(id: string): void {
+  private cancelSnapshot(id: string, dropFlight = true): void {
     const timer = this.snapshotTimers.get(id)
     if (timer) clearTimeout(timer)
     this.snapshotTimers.delete(id)
+    if (dropFlight) this.snapshotFlights.delete(id)
   }
 
   private reportObserverError(error: unknown): void {

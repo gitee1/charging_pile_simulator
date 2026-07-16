@@ -64,8 +64,8 @@ describe('bill retry runtime persistence', () => {
     ])
     expect([createdLeft, createdRight].sort()).toEqual([false, true])
     expect(right.read(state.transactionKey)).toEqual(left.read(state.transactionKey))
-    left.release()
-    right.release()
+    await left.close()
+    await right.close()
   })
 
   it('reference-counts shared JSON owners and releases the final path owner', async () => {
@@ -75,14 +75,14 @@ describe('bill retry runtime persistence', () => {
     const left = new JsonBillRetryRepository(root)
     const right = new JsonBillRetryRepository(root)
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
-    left.release()
+    await left.close()
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
     await right.initialize()
-    right.release()
+    await right.close()
     expect(JsonBillRetryRepository.ownerCount).toBe(before)
     await left.initialize()
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
-    left.release()
+    await left.close()
   })
 
   it('acquires and releases a JSON owner across pile runtime restarts', async () => {
@@ -136,7 +136,7 @@ describe('bill retry runtime persistence', () => {
     await expect.poll(() => transport.writes.slice(0, 2), { timeout: 5_000 }).toEqual([0x3b, 0x05])
     expect(second.read(pending.transactionKey)).toMatchObject({ automaticAttempts: 1, status: 'pending' })
     await runtime.stop()
-    first.release()
+    await first.close()
   })
 
   it('does not transmit 0x3b when durable bill creation fails', async () => {
@@ -170,6 +170,138 @@ describe('bill retry runtime persistence', () => {
     await expect(gun.dispatch({ type: 'localStop', now: now + 2 })).rejects.toThrow('disk unavailable')
     expect(transport.writes).not.toContain(0x3b)
     expect(gun.gunState.phase).toBe('idle')
+    await runtime.stop()
+  })
+
+  it('recovers a staged settlement from disk in a new runtime and sends one bill', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-settlement-outbox-'))
+    roots.push(root)
+    class FailFormalOnceRepository extends JsonBillRetryRepository {
+      fail = true
+      override compareAndSet(next: Parameters<JsonBillRetryRepository['compareAndSet']>[0], expected?: Parameters<JsonBillRetryRepository['compareAndSet']>[1]): Promise<boolean> {
+        if (this.fail && expected === undefined) {
+          this.fail = false
+          return Promise.reject(new Error('formal CAS unavailable'))
+        }
+        return super.compareAndSet(next, expected)
+      }
+    }
+    class Transport extends EventEmitter {
+      readonly writes: number[] = []
+      constructor(private readonly onlineOnStart: boolean) { super() }
+      async start(): Promise<void> { if (this.onlineOnStart) this.emit('online') }
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> { this.writes.push(type); return this.writes.length - 1 }
+      async writeResponse(): Promise<void> {}
+    }
+    const now = Date.now()
+    const firstRepository = new FailFormalOnceRepository(root)
+    const first = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      now: () => now + 2, transport: new Transport(false), billRetryRepository: firstRepository,
+    })
+    await first.start()
+    const gun = first.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now })
+    await gun.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.from('20260716120000000000000000000003', 'hex'), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await gun.dispatch({ type: 'enterCharging', now: now + 1 })
+    await expect(gun.dispatch({ type: 'localStop', now: now + 2 })).rejects.toThrow('formal CAS unavailable')
+    expect(firstRepository.list()).toHaveLength(0)
+    expect(firstRepository.listStagedSettlements()).toHaveLength(1)
+    await first.stop()
+
+    const transport = new Transport(true)
+    const secondRepository = new JsonBillRetryRepository(root)
+    const second = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      now: () => now + 3, transport, billRetryRepository: secondRepository,
+    })
+    await second.start()
+    await expect.poll(() => transport.writes.includes(0x05)).toBe(true)
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
+    expect(secondRepository.list()).toHaveLength(1)
+    expect(secondRepository.listStagedSettlements()).toHaveLength(0)
+    await second.stop()
+  })
+
+  it('keeps one owner queue while last close overlaps a new same-path acquire', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-owner-closing-'))
+    roots.push(root)
+    let releaseSave!: () => void
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve })
+    class SlowRepository extends JsonBillRetryRepository {
+      protected override async persist(
+        states: Parameters<JsonBillRetryRepository['persist']>[0],
+        staged: Parameters<JsonBillRetryRepository['persist']>[1],
+      ): Promise<void> {
+        await saveGate
+        await super.persist(states, staged)
+      }
+    }
+    const before = JsonBillRetryRepository.ownerCount
+    const slow = new SlowRepository(root)
+    await slow.initialize()
+    const state = createBillRetryState(bill(Date.now()), 'COMBINED')
+    const saving = slow.compareAndSet(state, undefined)
+    const closing = slow.close()
+    const replacement = new JsonBillRetryRepository(root)
+    const initializing = replacement.initialize()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    releaseSave()
+    await expect(saving).resolves.toBe(true)
+    await closing
+    await initializing
+    expect(replacement.read(state.transactionKey)).toEqual(state)
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    await replacement.close()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before)
+  })
+
+  it('shares staged persistence across overlapping recoveries and lets the current one send once', async () => {
+    let releaseCas!: () => void
+    const casGate = new Promise<void>((resolve) => { releaseCas = resolve })
+    class Repository extends InMemoryBillRetryRepository {
+      casCalls = 0
+      override async compareAndSet(next: Parameters<InMemoryBillRetryRepository['compareAndSet']>[0], expected?: Parameters<InMemoryBillRetryRepository['compareAndSet']>[1]): Promise<boolean> {
+        if (expected === undefined) {
+          this.casCalls += 1
+          await casGate
+        }
+        return super.compareAndSet(next, expected)
+      }
+    }
+    class Transport extends EventEmitter {
+      readonly writes: number[] = []
+      recovery?: (signal: AbortSignal) => Promise<void>
+      setPostLoginRecovery(value: (signal: AbortSignal) => Promise<void>): void { this.recovery = value }
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> { this.writes.push(type); return this.writes.length - 1 }
+      async writeResponse(): Promise<void> {}
+    }
+    const repository = new Repository()
+    const staged = createBillRetryState(bill(Date.now() - 10_000), 'COMBINED')
+    await repository.stageSettlement(staged)
+    const transport = new Transport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport, billRetryRepository: repository,
+    })
+    await runtime.start()
+    const a = new AbortController()
+    const b = new AbortController()
+    const first = transport.recovery!(a.signal)
+    await expect.poll(() => repository.casCalls).toBe(1)
+    a.abort()
+    const second = transport.recovery!(b.signal)
+    releaseCas()
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    await second
+    expect(repository.casCalls).toBe(1)
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
     await runtime.stop()
   })
 

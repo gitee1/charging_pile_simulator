@@ -98,6 +98,7 @@ export class TcpClient extends EventEmitter {
   private startReject?: (error: Error) => void
   private startFlight?: Promise<void>
   private postLoginRecovery?: (signal: AbortSignal) => Promise<void>
+  private loginCompletion?: Promise<void>
   private connectionGeneration = 0
   private lifecycle = new AbortController()
   private connectionLifecycle = new AbortController()
@@ -291,8 +292,13 @@ export class TcpClient extends EventEmitter {
       if (this.loginTimer) clearTimeout(this.loginTimer)
       this.loginTimer = undefined
       this.reconnectIndex = 0
+      const signal = this.connectionLifecycle.signal
+      const completion = Promise.resolve().then(() => this.finishLogin(socket, generation, signal))
+      this.loginCompletion = completion
+      void completion.finally(() => {
+        if (this.loginCompletion === completion) this.loginCompletion = undefined
+      }).catch(() => undefined)
       this.setState('online')
-      void this.finishLogin(socket, generation, this.connectionLifecycle.signal)
       return
     }
     if (this._state !== 'online') return
@@ -317,6 +323,7 @@ export class TcpClient extends EventEmitter {
   }
 
   private async finishLogin(socket: Socket, generation: number, signal: AbortSignal): Promise<void> {
+    if (!this.isCurrentConnection(socket, generation, signal) || this._state !== 'online') return
     try {
       await this.postLoginRecovery?.(signal)
     } catch (error) {

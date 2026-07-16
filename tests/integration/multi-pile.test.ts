@@ -290,6 +290,21 @@ describe('multiple pile manager', () => {
     await manager.stopAll()
   })
 
+  it('drops a never-settling snapshot flight from manager ownership when stopped', async () => {
+    vi.useFakeTimers()
+    const manager = new RuntimeManager({
+      snapshotIntervalMs: 10,
+      onSnapshot: () => new Promise<void>(() => undefined),
+      create: () => ({ start: async () => undefined, stop: async () => undefined, snapshot: () => ({ ok: true }) }),
+    })
+    await manager.start('pile')
+    await vi.advanceTimersByTimeAsync(10)
+    const flights = (manager as unknown as { snapshotFlights: Map<string, unknown> }).snapshotFlights
+    expect(flights.size).toBe(1)
+    await manager.stop('pile')
+    expect(flights.size).toBe(0)
+  })
+
   it('isolates a dropped pile, a malformed pile, and a healthy pile using real runtimes', async () => {
     const platform = new FakePlatform()
     const runtimes: PileRuntime[] = []
