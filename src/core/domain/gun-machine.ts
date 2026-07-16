@@ -49,6 +49,7 @@ export type GunPhase =
   | 'waiting-for-plug'
   | 'starting'
   | 'charging'
+  | 'settlement-pending'
 
 export type StartSource = 'remote' | 'card' | 'vin'
 
@@ -131,6 +132,11 @@ export interface StartAttempt {
   readonly snapshot: BillingSnapshot
 }
 
+export interface PendingStop {
+  readonly cause: StopCause
+  readonly requestedAt: number
+}
+
 export interface GunState {
   readonly pileCode: PileCode
   readonly gunCode: GunCode
@@ -153,6 +159,7 @@ export interface GunState {
   readonly fault?: StartupFailure
   readonly authAttempt?: AuthAttempt
   readonly startAttempt?: StartAttempt
+  readonly pendingStop?: PendingStop
   readonly lastStopReason?: StopReason
   readonly timers: Readonly<Partial<Record<GunTimer, TimerRegistration>>>
   readonly nextTimerToken: number
@@ -218,8 +225,9 @@ export type GunCommand =
       type: 'stopCharging'
       now: number
       cause: StopCause
-      snapshot: BillingSnapshot
+      snapshot?: BillingSnapshot
     }
+  | { type: 'finalizeSettlement'; now: number; snapshot: BillingSnapshot }
 
 export interface Transition {
   readonly previousState: GunState
@@ -425,11 +433,24 @@ function validBillingSnapshot(
     ) {
       return false
     }
+    if (
+      bucket.lossEnergy4 < bucket.energy4 ||
+      (bucket.energy4 === 0n &&
+        (bucket.lossEnergy4 !== 0n || bucket.amount4 !== 0n)) ||
+      ((bucket.lossEnergy4 === 0n || bucket.price5 === 0n) &&
+        bucket.amount4 !== 0n)
+    ) {
+      return false
+    }
     totalEnergy4 += bucket.energy4
     totalLossEnergy4 += bucket.lossEnergy4
     totalAmount4 += bucket.amount4
   }
   return (
+    snapshot.totalLossEnergy4 >= snapshot.totalEnergy4 &&
+    (snapshot.totalEnergy4 !== 0n ||
+      (snapshot.totalLossEnergy4 === 0n && snapshot.totalAmount4 === 0n)) &&
+    (snapshot.totalLossEnergy4 !== 0n || snapshot.totalAmount4 === 0n) &&
     totalEnergy4 === snapshot.totalEnergy4 &&
     totalLossEnergy4 === snapshot.totalLossEnergy4 &&
     totalAmount4 === snapshot.totalAmount4
@@ -512,6 +533,7 @@ function ownPileStartRequest(request: PileStartRequest): PileStartRequest {
 function ownGunState(state: GunState): GunState {
   return {
     ...state,
+    pendingStop: state.pendingStop ? { ...state.pendingStop } : undefined,
     timers: Object.fromEntries(
       Object.entries(state.timers).map(([timer, registration]) => [
         timer,
@@ -798,6 +820,7 @@ function settleAttempt(
     meterStart4: record.meterEndTenThousandths,
     startAttempt: undefined,
     authAttempt: undefined,
+    pendingStop: undefined,
     lastStopReason: stopReason,
   }
   return accepted(state, next, [
@@ -981,10 +1004,28 @@ export function createInitialGunState(options: InitialGunOptions): GunState {
     atHome: true,
     pluggedIn: false,
     emergencyStopped: false,
+    pendingStop: undefined,
     timers: {},
     nextTimerToken: 1,
     nextAuthGeneration: 1,
   }
+}
+
+function guardTimedSuccess(
+  state: GunState,
+  effectiveState: GunState,
+  now: number,
+  timer: GunTimer,
+  createdAt: number,
+): Transition | undefined {
+  if (now < createdAt) return rejected(state, '成功事件时间早于当前尝试创建时间')
+  const registration = state.timers[timer]
+  if (!registration) return rejected(state, '成功事件对应定时任务已失效')
+  if (now < registration.dueAt) return undefined
+  const timers = { ...effectiveState.timers }
+  delete timers[timer]
+  const expired = timerFired({ ...effectiveState, timers }, now, timer)
+  return { ...expired, previousState: ownGunState(state) }
 }
 
 export function reduceGun(state: GunState, command: GunCommand): Transition {
@@ -1000,6 +1041,14 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       const plugged = { ...state, pluggedIn: true }
       if (state.phase !== 'waiting-for-plug' || !state.startAttempt)
         return accepted(state, plugged)
+      const timing = guardTimedSuccess(
+        state,
+        plugged,
+        command.now,
+        'unplugged-window',
+        state.startAttempt.createdAt,
+      )
+      if (timing) return timing
       const unsafe = physicalStartupFailure(plugged)
       if (unsafe) {
         return terminateUnsafeAttempt(
@@ -1165,6 +1214,14 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'enterCharging': {
       if (!state.startAttempt || state.phase !== 'starting')
         return rejected(state, '当前不在启动流程')
+      const timing = guardTimedSuccess(
+        state,
+        state,
+        command.now,
+        'startup-deadline',
+        state.startAttempt.createdAt,
+      )
+      if (timing) return timing
       const unsafe = physicalStartupFailure(state)
       if (unsafe) {
         return terminateUnsafeAttempt(
@@ -1200,6 +1257,36 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
         command.cause,
         command.snapshot,
       )
+    case 'finalizeSettlement': {
+      if (!state.startAttempt || !state.pendingStop || state.phase !== 'settlement-pending')
+        return rejected(state, '当前无待完成结算')
+      if (command.now < state.pendingStop.requestedAt)
+        return rejected(state, '结算接收时间早于停止请求时间')
+      const withSnapshot = stateWithSnapshot(
+        state,
+        state.pendingStop.requestedAt,
+        command.snapshot,
+      )
+      if (!withSnapshot)
+        return rejected(state, '最终计费快照不满足停止时刻不变量')
+      const cause = state.pendingStop.cause
+      const protocolEffects = [
+        ...(withSnapshot.pileType === 'DC'
+          ? dcStopMessages(withSnapshot, cause)
+          : []),
+        send({
+          type: MessageType.REALTIME_DATA,
+          body: realtime(withSnapshot, ABNORMAL_STOPS.has(cause) ? 1 : 2),
+        }),
+      ]
+      const settled = settleAttempt(
+        withSnapshot,
+        state.pendingStop.requestedAt,
+        GUN_STOP_REASON[cause],
+        protocolEffects,
+      )
+      return { ...settled, previousState: ownGunState(state) }
+    }
   }
 }
 
@@ -1218,6 +1305,28 @@ function beginRemoteStart(
     state.startAttempt &&
     state.startAttempt.transactionId.equals(request.transactionId)
   ) {
+    const attempt = state.startAttempt
+    const matchingRemoteRequest =
+      attempt.source === 'remote' &&
+      attempt.logicalCard === request.logicalCard &&
+      attempt.physicalCard.equals(request.physicalCard) &&
+      attempt.balance === request.balance &&
+      (state.phase === 'waiting-for-plug' ||
+        state.phase === 'starting' ||
+        state.phase === 'charging')
+    if (!matchingRemoteRequest) {
+      return accepted(state, state, [
+        send(remoteResponse(request, 0, 2)),
+        {
+          type: 'event',
+          event: {
+            kind: 'transaction-conflict',
+            at: now,
+            detail: request.transactionId.toString('hex'),
+          },
+        },
+      ])
+    }
     const waitingForPlug = state.phase === 'waiting-for-plug'
     return accepted(state, state, [
       send(
@@ -1357,6 +1466,14 @@ function authorizationResponse(
   const auth = state.authAttempt
   if (!auth || state.phase !== 'waiting-for-auth')
     return rejected(state, '当前未等待鉴权')
+  const timing = guardTimedSuccess(
+    state,
+    state,
+    now,
+    'auth-deadline',
+    auth.createdAt,
+  )
+  if (timing) return timing
   if (response.pileCode !== state.pileCode || response.gunCode !== state.gunCode)
     return rejected(state, '鉴权应答桩号或枪号不匹配')
   if (response.result === 0) {
@@ -1452,7 +1569,27 @@ function stopCharging(
   leadingEffects: readonly GunEffect[] = [],
 ): Transition {
   const withSnapshot = stateWithSnapshot(effectiveState, now, snapshot)
-  if (!withSnapshot) return rejected(previousState, '停止前缺少同一时刻的有效计费快照')
+  if (!withSnapshot) {
+    return accepted(
+      previousState,
+      {
+        ...effectiveState,
+        phase: 'settlement-pending',
+        pendingStop: { cause, requestedAt: now },
+      },
+      [
+        ...leadingEffects,
+        {
+          type: 'event',
+          event: {
+            kind: 'settlement-pending',
+            at: now,
+            detail: cause,
+          },
+        },
+      ],
+    )
+  }
   effectiveState = withSnapshot
   const reason = GUN_STOP_REASON[cause]
   const abnormal = ABNORMAL_STOPS.has(cause)
