@@ -135,8 +135,8 @@ export class TcpClient extends EventEmitter {
   }
 
   start(): Promise<void> {
-    if (this._state === 'online') return Promise.resolve()
     if (this.startFlight) return this.startFlight
+    if (this._state === 'online') return Promise.resolve()
     if (!this.stopped) return Promise.reject(new Error('TCP client startup is already active'))
     this.stopped = false
     this.lifecycle = new AbortController()

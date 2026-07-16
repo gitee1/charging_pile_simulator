@@ -159,6 +159,21 @@ describe('TCP login and heartbeat supervision', () => {
     expect(clientSocket(tcp).listenerCount('data')).toBe(1)
   })
 
+  it('shares the startup flight while post-login recovery is still running', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    let releaseRecovery!: () => void
+    const recovery = new Promise<void>((resolve) => { releaseRecovery = resolve })
+    tcp.setPostLoginRecovery(() => recovery)
+    const first = tcp.start()
+    await waitFor(() => tcp.state === 'online', 'authenticated recovery state')
+    const duplicate = tcp.start()
+    expect(duplicate).toBe(first)
+    releaseRecovery()
+    await Promise.all([first, duplicate])
+  })
+
   it('rejects login refusal and timeout without leaving resources online', async () => {
     const refused = new FakePlatform()
     refused.loginResult = 1
