@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import type { BillingSnapshot } from '../../../src/core/billing/engine'
 import type { BillingModel } from '../../../src/core/billing/model'
@@ -21,9 +21,11 @@ import {
   createInitialGunState,
   GUN_STOP_REASON,
   reduceGun,
+  TRANSACTION_LEDGER_LIMIT,
   type DcProtocolProfile,
   type GunEffect,
   type GunCommand,
+  type GunFault,
   type InitialGunOptions,
   type GunState,
   type StopCause,
@@ -159,7 +161,11 @@ function messages(effects: readonly GunEffect[]) {
 
 function scheduled(
   effects: readonly GunEffect[],
-  timer: 'auth-deadline' | 'unplugged-window' | 'startup-deadline',
+  timer:
+    | 'auth-deadline'
+    | 'unplugged-window'
+    | 'startup-deadline'
+    | 'settlement-deadline',
 ) {
   const effect = effects.find(
     (candidate) => candidate.type === 'schedule' && candidate.timer === timer,
@@ -171,7 +177,11 @@ function scheduled(
 
 function fireTimer(
   current: GunState,
-  timer: 'auth-deadline' | 'unplugged-window' | 'startup-deadline',
+  timer:
+    | 'auth-deadline'
+    | 'unplugged-window'
+    | 'startup-deadline'
+    | 'settlement-deadline',
   now?: number,
 ): GunCommand {
   const registration = current.timers[timer]
@@ -181,6 +191,12 @@ function fireTimer(
     ...registration,
     now: now ?? registration.dueAt,
   }
+}
+
+function transactionFromIndex(index: number): Buffer {
+  const transactionId = Buffer.alloc(16)
+  transactionId.writeUInt32BE(index, 12)
+  return transactionId
 }
 
 function authorizationCommand(
@@ -239,6 +255,15 @@ function meteredSnapshot(
 }
 
 describe('physical gun state', () => {
+  it('exposes only injectable on-site faults to setFault', () => {
+    expectTypeOf<GunFault>().toEqualTypeOf<
+      'device-fault' | 'module-fault' | 'temperature' | 'electronic-lock'
+    >()
+    expectTypeOf<Extract<GunCommand, { type: 'setFault' }>['fault']>().toEqualTypeOf<
+      GunFault
+    >()
+  })
+
   it.each(['AC', 'DC'] as const)('starts an %s gun idle, at home and unplugged', (pileType) => {
     const initial = state({ pileType })
     expect(initial).toMatchObject({
@@ -1456,7 +1481,10 @@ describe('DC protocol boundaries', () => {
     })
     expect(stopped.accepted).toBe(true)
     expect(stopped.state.phase).toBe('settlement-pending')
-    expect(messages(stopped.effects)).toEqual([])
+    expect(messages(stopped.effects).map((message) => message.type)).toEqual([
+      MessageType.BMS_CHARGING_END,
+      MessageType.REALTIME_DATA,
+    ])
   })
 
   it('encodes every produced send effect with the registered real codec', () => {
@@ -1510,10 +1538,18 @@ describe('safe stop settlement handoff', () => {
     expect(stopped.state).toMatchObject({
       phase: 'settlement-pending',
       ...fact,
-      pendingStop: { requestedAt: at(10_000) },
+      pendingStop: { requestedAt: at(10_000), settlementAt: at(10_000) },
     })
     expect(stopped.state.startAttempt).toBeDefined()
     expect(stopped.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+    expect(messages(stopped.effects).map((message) => message.type)).toEqual([
+      MessageType.BMS_CHARGING_END,
+      MessageType.CHARGER_STOP,
+      MessageType.REALTIME_DATA,
+    ])
+    expect(scheduled(stopped.effects, 'settlement-deadline')).toMatchObject({
+      dueAt: at(40_000),
+    })
     expect(stopped.effects).toContainEqual(
       expect.objectContaining({
         type: 'event',
@@ -1536,15 +1572,21 @@ describe('safe stop settlement handoff', () => {
       type: MessageType.REMOTE_STOP_RESPONSE,
       body: { pileCode: PILE, gunCode: GUN, result: 1, failureReason: 0 },
     })
+    expect(messages(pending.effects).map((message) => message.type)).toEqual([
+      MessageType.REMOTE_STOP_RESPONSE,
+      MessageType.REALTIME_DATA,
+    ])
     const finalized = reduceGun(pending.state, {
       type: 'finalizeSettlement',
       now: requestedAt + 1,
       snapshot: meteredSnapshot(pending.state, requestedAt),
     })
     expect(messages(finalized.effects).map((message) => message.type)).toEqual([
-      MessageType.REALTIME_DATA,
       MessageType.TRANSACTION_RECORD,
     ])
+    expect(finalized.effects).toContainEqual(
+      expect.objectContaining({ type: 'cancel', timer: 'settlement-deadline' }),
+    )
     expect(finalized.previousState).toEqual(pending.state)
     expect(finalized.previousState).not.toBe(pending.state)
   })
@@ -1573,8 +1615,6 @@ describe('safe stop settlement handoff', () => {
     expect(finalized.state.phase).toBe('idle')
     expect(finalized.effects.filter((effect) => effect.type === 'persistBill')).toHaveLength(1)
     expect(messages(finalized.effects).map((message) => message.type)).toEqual([
-      MessageType.BMS_CHARGING_END,
-      MessageType.REALTIME_DATA,
       MessageType.TRANSACTION_RECORD,
     ])
     expect(
@@ -1585,6 +1625,109 @@ describe('safe stop settlement handoff', () => {
       } as GunCommand).accepted,
     ).toBe(false)
   })
+
+  it('closes with the last trusted snapshot at the exact 30-second deadline', () => {
+    const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const requestedAt = at(10_000)
+    const pending = reduceGun(charging, { type: 'localStop', now: requestedAt })
+    const deadline = scheduled(pending.effects, 'settlement-deadline')
+    const richer = meteredSnapshot(pending.state, requestedAt)
+    const finalized = reduceGun(pending.state, {
+      type: 'finalizeSettlement',
+      now: deadline.dueAt,
+      snapshot: richer,
+    })
+    const bill = finalized.effects.find((effect) => effect.type === 'persistBill')
+    expect(finalized.state.phase).toBe('idle')
+    expect(bill?.bill.record).toMatchObject({
+      endTime: new Date(requestedAt + 28_800_000),
+      totalEnergyTenThousandths: 0n,
+      totalAmountTenThousandths: 0n,
+    })
+    expect(messages(finalized.effects).map((message) => message.type)).toEqual([
+      MessageType.TRANSACTION_RECORD,
+    ])
+  })
+
+  it('rejects early, stale, and repeated settlement deadline callbacks', () => {
+    const charging = startCharging(state())
+    const first = reduceGun(charging, { type: 'localStop', now: at(10_000) })
+    const registration = first.state.timers['settlement-deadline']
+    if (!registration) throw new Error('missing settlement deadline registration')
+    expect(
+      reduceGun(first.state, {
+        type: 'timerFired',
+        ...registration,
+        now: registration.dueAt - 1,
+      }).accepted,
+    ).toBe(false)
+    expect(
+      reduceGun(first.state, {
+        type: 'timerFired',
+        ...registration,
+        token: registration.token + 1,
+        now: registration.dueAt,
+      }).accepted,
+    ).toBe(false)
+    const settled = reduceGun(
+      first.state,
+      fireTimer(first.state, 'settlement-deadline'),
+    )
+    expect(settled.effects.filter((effect) => effect.type === 'persistBill')).toHaveLength(1)
+    expect(
+      reduceGun(settled.state, {
+        type: 'timerFired',
+        ...registration,
+        now: registration.dueAt + 1,
+      }).accepted,
+    ).toBe(false)
+  })
+
+  it.each(['unplug', 'localStop', 'remoteStop'] as const)(
+    'clamps reverse-time %s settlement to the last trusted snapshot',
+    (kind) => {
+      const initial = startCharging(state())
+      const snapshotAt = at(8_000)
+      const charging = reduceGun(initial, {
+        type: 'meterSnapshot',
+        now: snapshotAt,
+        snapshot: meteredSnapshot(initial, snapshotAt),
+      }).state
+      const command: GunCommand =
+        kind === 'unplug'
+          ? { type: 'unplug', now: at(1_000) }
+          : kind === 'localStop'
+            ? { type: 'localStop', now: at(1_000) }
+            : {
+                type: 'remoteStop',
+                now: at(1_000),
+                request: { pileCode: PILE, gunCode: GUN },
+              }
+      const pending = reduceGun(charging, command)
+      expect(pending.accepted).toBe(true)
+      expect(pending.state.pendingStop).toEqual({
+        cause:
+          kind === 'unplug'
+            ? 'unplugged'
+            : kind === 'localStop'
+              ? 'local-stop'
+              : 'platform-stop',
+        requestedAt: at(1_000),
+        settlementAt: snapshotAt,
+      })
+      expect(scheduled(pending.effects, 'settlement-deadline').dueAt).toBe(at(38_000))
+      const finalized = reduceGun(pending.state, {
+        type: 'finalizeSettlement',
+        now: at(9_000),
+        snapshot: meteredSnapshot(pending.state, snapshotAt),
+      })
+      expect(finalized.accepted).toBe(true)
+      expect(finalized.state.phase).toBe('idle')
+      expect(
+        finalized.effects.find((effect) => effect.type === 'persistBill')?.bill.record.endTime,
+      ).toEqual(new Date(snapshotAt + 28_800_000))
+    },
+  )
 })
 
 describe('deadline success races', () => {
@@ -1770,4 +1913,178 @@ describe('duplicate transaction identity', () => {
       )
     },
   )
+
+  it('replays the exact prior remote response after the order has settled', () => {
+    const charging = startCharging(state())
+    const stopped = reduceGun(charging, {
+      type: 'localStop',
+      now: at(10_000),
+      snapshot: meteredSnapshot(charging, at(10_000)),
+    }).state
+    const duplicate = reduceGun(stopped, {
+      type: 'remoteStart',
+      now: at(11_000),
+      request: remoteRequest(),
+    })
+    expect(stopped.transactionLedger).toContainEqual({
+      transactionId: TRANSACTION,
+      source: 'remote',
+      remoteRequest: {
+        logicalCard: LOGICAL_CARD,
+        physicalCard: PHYSICAL_CARD,
+        balance: 100_000n,
+      },
+      remoteResponse: { result: 1, failureReason: 0 },
+    })
+    expect(duplicate.state.phase).toBe('idle')
+    expect(duplicate.state.startAttempt).toBeUndefined()
+    expect(duplicate.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+    expect(duplicate.effects.some((effect) => effect.type === 'schedule')).toBe(false)
+    expect(messages(duplicate.effects)).toEqual([
+      {
+        type: MessageType.REMOTE_START_RESPONSE,
+        body: expect.objectContaining({ result: 1, failureReason: 0 }),
+      },
+    ])
+  })
+
+  it.each(['immediate-failure', 'unplugged-timeout', 'startup-timeout'] as const)(
+    'does not create another bill for a remote %s replay',
+    (kind) => {
+      let current = state({
+        unpluggedStartPolicy:
+          kind === 'immediate-failure'
+            ? 'STRICT_IMMEDIATE_FAILURE'
+            : 'V16_WAIT_60_SECONDS',
+      })
+      if (kind === 'startup-timeout') {
+        current = reduceGun(current, { type: 'plugIn', now: at(100) }).state
+      }
+      const first = reduceGun(current, {
+        type: 'remoteStart',
+        now: at(1_000),
+        request: remoteRequest(),
+      })
+      const completed =
+        kind === 'immediate-failure'
+          ? first
+          : reduceGun(
+              first.state,
+              fireTimer(
+                first.state,
+                kind === 'startup-timeout'
+                  ? 'startup-deadline'
+                  : 'unplugged-window',
+              ),
+            )
+      const replay = reduceGun(completed.state, {
+        type: 'remoteStart',
+        now: at(100_000),
+        request: remoteRequest(),
+      })
+      expect(replay.state.phase).toBe('idle')
+      expect(replay.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+      expect(messages(replay.effects)).toEqual([
+        {
+          type: MessageType.REMOTE_START_RESPONSE,
+          body: expect.objectContaining({
+            result: kind === 'startup-timeout' ? 1 : 0,
+            failureReason: kind === 'startup-timeout' ? 0 : 5,
+          }),
+        },
+      ])
+    },
+  )
+
+  it('does not repeat an already-charging failure bill', () => {
+    const charging = startCharging(state())
+    const request = remoteRequest({ transactionId: Buffer.from(OTHER_TRANSACTION) })
+    const first = reduceGun(charging, { type: 'remoteStart', now: at(4_000), request })
+    expect(first.effects.filter((effect) => effect.type === 'persistBill')).toHaveLength(1)
+    const replay = reduceGun(first.state, { type: 'remoteStart', now: at(5_000), request })
+    expect(replay.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+    expect(messages(replay.effects)).toEqual([
+      {
+        type: MessageType.REMOTE_START_RESPONSE,
+        body: expect.objectContaining({ result: 0, failureReason: 2 }),
+      },
+    ])
+  })
+
+  it.each(['card', 'vin'] as const)(
+    'rejects remote reuse after a completed %s transaction without a second bill',
+    (method) => {
+      const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
+      const waiting = reduceGun(plugged, {
+        type: 'beginAuthorization',
+        now: at(1_000),
+        method,
+        request: authRequest(method),
+      }).state
+      const starting = reduceGun(
+        waiting,
+        authorizationCommand(waiting, at(2_000), authResponse()),
+      ).state
+      const completed = reduceGun(starting, {
+        type: 'startupFailed',
+        now: at(3_000),
+        failure: 'other',
+      }).state
+      const duplicate = reduceGun(completed, {
+        type: 'remoteStart',
+        now: at(4_000),
+        request: remoteRequest(),
+      })
+      expect(duplicate.state.phase).toBe('idle')
+      expect(duplicate.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+      expect(messages(duplicate.effects)).toContainEqual({
+        type: MessageType.REMOTE_START_RESPONSE,
+        body: expect.objectContaining({ result: 0, failureReason: 2 }),
+      })
+    },
+  )
+
+  it('rejects a card authorization response that reuses a settled remote transaction', () => {
+    const charging = startCharging(state())
+    const idle = reduceGun(charging, {
+      type: 'localStop',
+      now: at(10_000),
+      snapshot: meteredSnapshot(charging, at(10_000)),
+    }).state
+    const waiting = reduceGun(idle, {
+      type: 'beginAuthorization',
+      now: at(11_000),
+      method: 'card',
+      request: authRequest('card'),
+    }).state
+    const collision = reduceGun(
+      waiting,
+      authorizationCommand(waiting, at(12_000), authResponse()),
+    )
+    expect(collision.state.phase).toBe('idle')
+    expect(collision.state.startAttempt).toBeUndefined()
+    expect(collision.effects.some((effect) => effect.type === 'persistBill')).toBe(false)
+    expect(collision.effects).toContainEqual(
+      expect.objectContaining({
+        type: 'event',
+        event: expect.objectContaining({ kind: 'transaction-conflict' }),
+      }),
+    )
+  })
+
+  it('keeps a bounded FIFO ledger of recent transaction identities', () => {
+    let current = state({ unpluggedStartPolicy: 'STRICT_IMMEDIATE_FAILURE' })
+    for (let index = 0; index <= TRANSACTION_LEDGER_LIMIT; index += 1) {
+      current = reduceGun(current, {
+        type: 'remoteStart',
+        now: at(1_000 + index),
+        request: remoteRequest({ transactionId: transactionFromIndex(index) }),
+      }).state
+    }
+    expect(current.transactionLedger).toHaveLength(TRANSACTION_LEDGER_LIMIT)
+    expect(current.transactionLedger[0]?.transactionId).toEqual(transactionFromIndex(1))
+    expect(current.transactionLedger.at(-1)?.transactionId).toEqual(
+      transactionFromIndex(TRANSACTION_LEDGER_LIMIT),
+    )
+  })
 })

@@ -36,6 +36,7 @@ export type GunTimer =
   | 'auth-deadline'
   | 'unplugged-window'
   | 'startup-deadline'
+  | 'settlement-deadline'
 
 export interface TimerRegistration {
   readonly timer: GunTimer
@@ -52,6 +53,29 @@ export type GunPhase =
   | 'settlement-pending'
 
 export type StartSource = 'remote' | 'card' | 'vin'
+
+export type GunFault =
+  | 'device-fault'
+  | 'module-fault'
+  | 'temperature'
+  | 'electronic-lock'
+
+// Per-gun FIFO keeps functional-test replays deterministic without unbounded runtime growth.
+export const TRANSACTION_LEDGER_LIMIT = 256
+
+export interface TransactionLedgerEntry {
+  readonly transactionId: Buffer
+  readonly source: StartSource
+  readonly remoteRequest?: {
+    readonly logicalCard: string
+    readonly physicalCard: Buffer
+    readonly balance: bigint
+  }
+  readonly remoteResponse?: {
+    readonly result: 0 | 1
+    readonly failureReason: 0 | 1 | 2 | 3 | 4 | 5
+  }
+}
 
 export type StopCause =
   | 'local-stop'
@@ -135,6 +159,7 @@ export interface StartAttempt {
 export interface PendingStop {
   readonly cause: StopCause
   readonly requestedAt: number
+  readonly settlementAt: number
 }
 
 export interface GunState {
@@ -156,10 +181,11 @@ export interface GunState {
   readonly atHome: boolean
   readonly pluggedIn: boolean
   readonly emergencyStopped: boolean
-  readonly fault?: StartupFailure
+  readonly fault?: GunFault
   readonly authAttempt?: AuthAttempt
   readonly startAttempt?: StartAttempt
   readonly pendingStop?: PendingStop
+  readonly transactionLedger: readonly TransactionLedgerEntry[]
   readonly lastStopReason?: StopReason
   readonly timers: Readonly<Partial<Record<GunTimer, TimerRegistration>>>
   readonly nextTimerToken: number
@@ -191,7 +217,7 @@ export type GunCommand =
   | {
       type: 'setFault'
       now: number
-      fault: StartupFailure
+      fault: GunFault
       snapshot?: BillingSnapshot
     }
   | { type: 'clearFault'; now: number }
@@ -530,10 +556,99 @@ function ownPileStartRequest(request: PileStartRequest): PileStartRequest {
   }
 }
 
+function ownTransactionLedgerEntry(
+  entry: TransactionLedgerEntry,
+): TransactionLedgerEntry {
+  return {
+    transactionId: copyBuffer(entry.transactionId),
+    source: entry.source,
+    remoteRequest: entry.remoteRequest
+      ? {
+          ...entry.remoteRequest,
+          physicalCard: copyBuffer(entry.remoteRequest.physicalCard),
+        }
+      : undefined,
+    remoteResponse: entry.remoteResponse ? { ...entry.remoteResponse } : undefined,
+  }
+}
+
+function transactionEntry(
+  state: GunState,
+  transactionId: Buffer,
+): TransactionLedgerEntry | undefined {
+  return state.transactionLedger.find((entry) =>
+    entry.transactionId.equals(transactionId),
+  )
+}
+
+function recordTransaction(
+  state: GunState,
+  entry: TransactionLedgerEntry,
+): GunState {
+  const owned = ownTransactionLedgerEntry(entry)
+  const existingIndex = state.transactionLedger.findIndex((candidate) =>
+    candidate.transactionId.equals(entry.transactionId),
+  )
+  const transactionLedger = state.transactionLedger.map(ownTransactionLedgerEntry)
+  if (existingIndex >= 0) {
+    transactionLedger[existingIndex] = owned
+  } else {
+    transactionLedger.push(owned)
+    if (transactionLedger.length > TRANSACTION_LEDGER_LIMIT) transactionLedger.shift()
+  }
+  return { ...state, transactionLedger }
+}
+
+function recordRemoteTransaction(
+  state: GunState,
+  request: RemoteStartRequest,
+  result: 0 | 1,
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5,
+): GunState {
+  return recordTransaction(state, {
+    transactionId: request.transactionId,
+    source: 'remote',
+    remoteRequest: {
+      logicalCard: request.logicalCard,
+      physicalCard: request.physicalCard,
+      balance: request.balance,
+    },
+    remoteResponse: { result, failureReason },
+  })
+}
+
+function matchingRemoteTransaction(
+  entry: TransactionLedgerEntry,
+  request: RemoteStartRequest,
+): boolean {
+  return (
+    entry.source === 'remote' &&
+    entry.remoteRequest?.logicalCard === request.logicalCard &&
+    entry.remoteRequest.physicalCard.equals(request.physicalCard) &&
+    entry.remoteRequest.balance === request.balance &&
+    entry.remoteResponse !== undefined
+  )
+}
+
+function updateRemoteResponse(
+  state: GunState,
+  transactionId: Buffer,
+  result: 0 | 1,
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5,
+): GunState {
+  const entry = transactionEntry(state, transactionId)
+  if (!entry || entry.source !== 'remote' || !entry.remoteRequest) return state
+  return recordTransaction(state, {
+    ...entry,
+    remoteResponse: { result, failureReason },
+  })
+}
+
 function ownGunState(state: GunState): GunState {
   return {
     ...state,
     pendingStop: state.pendingStop ? { ...state.pendingStop } : undefined,
+    transactionLedger: state.transactionLedger.map(ownTransactionLedgerEntry),
     timers: Object.fromEntries(
       Object.entries(state.timers).map(([timer, registration]) => [
         timer,
@@ -1005,6 +1120,7 @@ export function createInitialGunState(options: InitialGunOptions): GunState {
     pluggedIn: false,
     emergencyStopped: false,
     pendingStop: undefined,
+    transactionLedger: [],
     timers: {},
     nextTimerToken: 1,
     nextAuthGeneration: 1,
@@ -1059,7 +1175,12 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
           'unplugged-window',
         )
       }
-      const next = { ...plugged, phase: 'starting' as const }
+      const next = updateRemoteResponse(
+        { ...plugged, phase: 'starting' as const },
+        state.startAttempt.transactionId,
+        1,
+        0,
+      )
       return accepted(state, next, [
         { type: 'cancel', timer: 'unplugged-window' },
         send(responseForAttempt(next, 1, 0)),
@@ -1260,30 +1381,33 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'finalizeSettlement': {
       if (!state.startAttempt || !state.pendingStop || state.phase !== 'settlement-pending')
         return rejected(state, '当前无待完成结算')
-      if (command.now < state.pendingStop.requestedAt)
+      if (command.now < state.pendingStop.settlementAt)
         return rejected(state, '结算接收时间早于停止请求时间')
+      const deadline = state.timers['settlement-deadline']
+      if (!deadline) return rejected(state, '结算截止任务已失效')
+      if (command.now >= deadline.dueAt) {
+        const timers = { ...state.timers }
+        delete timers['settlement-deadline']
+        const expired = timerFired(
+          { ...state, timers },
+          command.now,
+          'settlement-deadline',
+        )
+        return { ...expired, previousState: ownGunState(state) }
+      }
       const withSnapshot = stateWithSnapshot(
         state,
-        state.pendingStop.requestedAt,
+        state.pendingStop.settlementAt,
         command.snapshot,
       )
       if (!withSnapshot)
         return rejected(state, '最终计费快照不满足停止时刻不变量')
       const cause = state.pendingStop.cause
-      const protocolEffects = [
-        ...(withSnapshot.pileType === 'DC'
-          ? dcStopMessages(withSnapshot, cause)
-          : []),
-        send({
-          type: MessageType.REALTIME_DATA,
-          body: realtime(withSnapshot, ABNORMAL_STOPS.has(cause) ? 1 : 2),
-        }),
-      ]
       const settled = settleAttempt(
         withSnapshot,
-        state.pendingStop.requestedAt,
+        state.pendingStop.settlementAt,
         GUN_STOP_REASON[cause],
-        protocolEffects,
+        [{ type: 'cancel', timer: 'settlement-deadline' }],
       )
       return { ...settled, previousState: ownGunState(state) }
     }
@@ -1301,20 +1425,9 @@ function beginRemoteStart(
   if (request.gunCode !== state.gunCode) {
     return accepted(state, state, [send(remoteResponse(request, 0, 1))])
   }
-  if (
-    state.startAttempt &&
-    state.startAttempt.transactionId.equals(request.transactionId)
-  ) {
-    const attempt = state.startAttempt
-    const matchingRemoteRequest =
-      attempt.source === 'remote' &&
-      attempt.logicalCard === request.logicalCard &&
-      attempt.physicalCard.equals(request.physicalCard) &&
-      attempt.balance === request.balance &&
-      (state.phase === 'waiting-for-plug' ||
-        state.phase === 'starting' ||
-        state.phase === 'charging')
-    if (!matchingRemoteRequest) {
+  const seen = transactionEntry(state, request.transactionId)
+  if (seen) {
+    if (!matchingRemoteTransaction(seen, request)) {
       return accepted(state, state, [
         send(remoteResponse(request, 0, 2)),
         {
@@ -1327,20 +1440,17 @@ function beginRemoteStart(
         },
       ])
     }
-    const waitingForPlug = state.phase === 'waiting-for-plug'
+    const response = seen.remoteResponse
+    if (!response) throw new Error('Remote ledger entry is missing its response')
     return accepted(state, state, [
-      send(
-        remoteResponse(
-          request,
-          waitingForPlug ? 0 : 1,
-          waitingForPlug ? 5 : 0,
-        ),
-      ),
+      send(remoteResponse(request, response.result, response.failureReason)),
     ])
   }
   const failure = startupFailureForState(state)
   if (failure === 'no-billing-model') {
-    return accepted(state, state, [send(remoteResponse(request, 0, 3))])
+    return accepted(state, recordRemoteTransaction(state, request, 0, 3), [
+      send(remoteResponse(request, 0, 3)),
+    ])
   }
   const attempt = startAttempt(state, {
     source: 'remote',
@@ -1353,7 +1463,12 @@ function beginRemoteStart(
   })
   const withAttempt: GunState = { ...state, startAttempt: attempt }
   if (!failure) {
-    const next = { ...withAttempt, phase: 'starting' as const }
+    const next = recordRemoteTransaction(
+      { ...withAttempt, phase: 'starting' as const },
+      request,
+      1,
+      0,
+    )
     return accepted(state, next, [
       send(remoteResponse(request, 1, 0)),
       { type: 'schedule', timer: 'startup-deadline', dueAt: now + 90_000 },
@@ -1369,7 +1484,12 @@ function beginRemoteStart(
   ) {
     return accepted(
       state,
-      { ...withAttempt, phase: 'waiting-for-plug' },
+      recordRemoteTransaction(
+        { ...withAttempt, phase: 'waiting-for-plug' },
+        request,
+        0,
+        policy.failureReason,
+      ),
       [
         failureResponse,
         { type: 'schedule', timer: 'unplugged-window', dueAt: now + 60_000 },
@@ -1377,14 +1497,26 @@ function beginRemoteStart(
     )
   }
   if (failure === 'already-charging') {
-    return accepted(state, state, [
+    return accepted(
+      state,
+      recordRemoteTransaction(state, request, 0, policy.failureReason),
+      [
       failureResponse,
       ...failedAttemptEffects(state, attempt, now, policy.stopReason),
-    ])
+      ],
+    )
   }
-  const settled = settleAttempt(withAttempt, now, policy.stopReason, [
-    failureResponse,
-  ])
+  const settled = settleAttempt(
+    recordRemoteTransaction(
+      withAttempt,
+      request,
+      0,
+      policy.failureReason,
+    ),
+    now,
+    policy.stopReason,
+    [failureResponse],
+  )
   return { ...settled, previousState: ownGunState(state) }
 }
 
@@ -1494,6 +1626,23 @@ function authorizationResponse(
     )
   }
   if (!state.billingModel) return rejected(state, '当前无有效计费模型')
+  if (transactionEntry(state, response.transactionId)) {
+    return accepted(
+      state,
+      { ...state, phase: 'idle', authAttempt: undefined },
+      [
+        { type: 'cancel', timer: 'auth-deadline' },
+        {
+          type: 'event',
+          event: {
+            kind: 'transaction-conflict',
+            at: now,
+            detail: response.transactionId.toString('hex'),
+          },
+        },
+      ],
+    )
+  }
   const attempt = startAttempt(state, {
     source: auth.method,
     now,
@@ -1503,12 +1652,15 @@ function authorizationResponse(
     vin: auth.request.vin,
     balance: response.balance,
   })
-  const starting: GunState = {
-    ...state,
-    phase: 'starting',
-    authAttempt: undefined,
-    startAttempt: attempt,
-  }
+  const starting = recordTransaction(
+    {
+      ...state,
+      phase: 'starting',
+      authAttempt: undefined,
+      startAttempt: attempt,
+    },
+    { transactionId: response.transactionId, source: auth.method },
+  )
   const unsafe = physicalStartupFailure(starting)
   if (unsafe) {
     return terminateUnsafeAttempt(
@@ -1557,6 +1709,36 @@ function timerFired(
       },
     ])
   }
+  if (
+    timer === 'settlement-deadline' &&
+    state.phase === 'settlement-pending' &&
+    state.pendingStop &&
+    state.startAttempt
+  ) {
+    const snapshot = ownSnapshot(state.startAttempt.snapshot)
+    snapshot.endTime = protocolDate(
+      state.pendingStop.settlementAt,
+      state.startAttempt.clockOffsetMs,
+      'settlementDeadline.endTime',
+    )
+    const withSnapshot = stateWithSnapshot(
+      state,
+      state.pendingStop.settlementAt,
+      snapshot,
+    )
+    if (!withSnapshot) return rejected(state, '最后可信计费快照无法完成结算')
+    return settleAttempt(
+      withSnapshot,
+      state.pendingStop.settlementAt,
+      GUN_STOP_REASON[state.pendingStop.cause],
+      [
+        {
+          type: 'event',
+          event: { kind: 'settlement-timeout', at: now },
+        },
+      ],
+    )
+  }
   return rejected(state, '定时任务与当前状态不匹配')
 }
 
@@ -1568,17 +1750,33 @@ function stopCharging(
   snapshot: BillingSnapshot | undefined,
   leadingEffects: readonly GunEffect[] = [],
 ): Transition {
-  const withSnapshot = stateWithSnapshot(effectiveState, now, snapshot)
+  const attempt = effectiveState.startAttempt
+  if (!attempt) return rejected(previousState, '当前无启动尝试')
+  const lastSnapshotAt =
+    attempt.snapshot.endTime.getTime() - attempt.clockOffsetMs
+  const settlementAt = Math.max(now, attempt.createdAt, lastSnapshotAt)
+  const withSnapshot = stateWithSnapshot(effectiveState, settlementAt, snapshot)
   if (!withSnapshot) {
+    const abnormal = ABNORMAL_STOPS.has(cause)
+    const immediateProtocolEffects = [
+      ...(effectiveState.pileType === 'DC'
+        ? dcStopMessages(effectiveState, cause)
+        : []),
+      send({
+        type: MessageType.REALTIME_DATA,
+        body: realtime(effectiveState, abnormal ? 1 : 2),
+      }),
+    ]
     return accepted(
       previousState,
       {
         ...effectiveState,
         phase: 'settlement-pending',
-        pendingStop: { cause, requestedAt: now },
+        pendingStop: { cause, requestedAt: now, settlementAt },
       },
       [
         ...leadingEffects,
+        ...immediateProtocolEffects,
         {
           type: 'event',
           event: {
@@ -1586,6 +1784,11 @@ function stopCharging(
             at: now,
             detail: cause,
           },
+        },
+        {
+          type: 'schedule',
+          timer: 'settlement-deadline',
+          dueAt: settlementAt + 30_000,
         },
       ],
     )
@@ -1603,7 +1806,7 @@ function stopCharging(
       body: realtime(effectiveState, status),
     }),
   ]
-  const settled = settleAttempt(effectiveState, now, reason, [
+  const settled = settleAttempt(effectiveState, settlementAt, reason, [
     ...leadingEffects,
     ...protocolEffects,
   ])
