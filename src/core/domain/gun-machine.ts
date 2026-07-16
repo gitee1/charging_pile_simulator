@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 
 import type { BillingSnapshot } from '../billing/engine'
 import { protocolDate } from '../billing/clock'
+import { Fraction } from '../billing/fraction'
 import { copyBillingModel, type BillingModel } from '../billing/model'
 import {
   bmsChargingEndCodec,
@@ -162,6 +163,12 @@ export interface PendingStop {
   readonly settlementAt: number
 }
 
+export interface RecentRemoteStop {
+  readonly transactionId: Buffer
+  readonly result: 1
+  readonly failureReason: 0
+}
+
 export interface GunState {
   readonly pileCode: PileCode
   readonly gunCode: GunCode
@@ -186,6 +193,7 @@ export interface GunState {
   readonly startAttempt?: StartAttempt
   readonly pendingStop?: PendingStop
   readonly transactionLedger: readonly TransactionLedgerEntry[]
+  readonly recentRemoteStop?: RecentRemoteStop
   readonly lastStopReason?: StopReason
   readonly timers: Readonly<Partial<Record<GunTimer, TimerRegistration>>>
   readonly nextTimerToken: number
@@ -392,8 +400,96 @@ function ownSnapshot(snapshot: BillingSnapshot): BillingSnapshot {
 }
 
 const BILLING_BUCKETS = ['sharp', 'peak', 'flat', 'valley'] as const
+const BILLING_RATE_FIELDS = {
+  sharp: ['sharpElectricityRate', 'sharpServiceRate'],
+  peak: ['peakElectricityRate', 'peakServiceRate'],
+  flat: ['flatElectricityRate', 'flatServiceRate'],
+  valley: ['valleyElectricityRate', 'valleyServiceRate'],
+} as const satisfies Readonly<
+  Record<
+    (typeof BILLING_BUCKETS)[number],
+    readonly [keyof BillingModel, keyof BillingModel]
+  >
+>
 const UINT32_MAX = 0xffff_ffffn
 const UINT40_MAX = 0xff_ffff_ffffn
+const WATT_MS_PER_ENERGY4 = 360_000n
+const HALF_ENERGY4_WATT_MS = WATT_MS_PER_ENERGY4 / 2n
+const LOSS4_DENOMINATOR = 36_000_000n
+const AMOUNT4_DENOMINATOR = 3_600_000_000_000n
+
+function firstWattMillisecondsAtLeast(
+  start: bigint,
+  end: bigint,
+  target: bigint,
+  serialize: (wattMilliseconds: bigint) => bigint,
+): bigint {
+  let low = start
+  let high = end
+  while (low < high) {
+    const middle = low + (high - low) / 2n
+    if (serialize(middle) >= target) high = middle
+    else low = middle + 1n
+  }
+  return low
+}
+
+function validBucketEconomics(
+  model: Readonly<BillingModel>,
+  name: (typeof BILLING_BUCKETS)[number],
+  bucket: BillingSnapshot['buckets'][(typeof BILLING_BUCKETS)[number]],
+): boolean {
+  const [electricityField, serviceField] = BILLING_RATE_FIELDS[name]
+  const price5 = BigInt(model[electricityField] as bigint) +
+    BigInt(model[serviceField] as bigint)
+  if (bucket.price5 !== price5) return false
+
+  const energyStart =
+    bucket.energy4 === 0n
+      ? 0n
+      : bucket.energy4 * WATT_MS_PER_ENERGY4 - HALF_ENERGY4_WATT_MS
+  const energyEnd =
+    bucket.energy4 * WATT_MS_PER_ENERGY4 + HALF_ENERGY4_WATT_MS
+  const lossMultiplier = BigInt(100 + model.lossPercent)
+  const serializeLoss = (wattMilliseconds: bigint) =>
+    new Fraction(
+      wattMilliseconds * lossMultiplier,
+      LOSS4_DENOMINATOR,
+    ).roundHalfUp(1n)
+  const serializeAmount = (wattMilliseconds: bigint) =>
+    new Fraction(
+      wattMilliseconds * lossMultiplier * price5,
+      AMOUNT4_DENOMINATOR,
+    ).roundHalfUp(1n)
+
+  const lossStart = firstWattMillisecondsAtLeast(
+    energyStart,
+    energyEnd,
+    bucket.lossEnergy4,
+    serializeLoss,
+  )
+  const lossEnd = firstWattMillisecondsAtLeast(
+    energyStart,
+    energyEnd,
+    bucket.lossEnergy4 + 1n,
+    serializeLoss,
+  )
+  const amountStart = firstWattMillisecondsAtLeast(
+    energyStart,
+    energyEnd,
+    bucket.amount4,
+    serializeAmount,
+  )
+  const amountEnd = firstWattMillisecondsAtLeast(
+    energyStart,
+    energyEnd,
+    bucket.amount4 + 1n,
+    serializeAmount,
+  )
+  const jointStart = lossStart > amountStart ? lossStart : amountStart
+  const jointEnd = lossEnd < amountEnd ? lossEnd : amountEnd
+  return jointStart < jointEnd
+}
 
 function validBillingSnapshot(
   state: GunState,
@@ -459,24 +555,12 @@ function validBillingSnapshot(
     ) {
       return false
     }
-    if (
-      bucket.lossEnergy4 < bucket.energy4 ||
-      (bucket.energy4 === 0n &&
-        (bucket.lossEnergy4 !== 0n || bucket.amount4 !== 0n)) ||
-      ((bucket.lossEnergy4 === 0n || bucket.price5 === 0n) &&
-        bucket.amount4 !== 0n)
-    ) {
-      return false
-    }
+    if (!validBucketEconomics(attempt.model, name, bucket)) return false
     totalEnergy4 += bucket.energy4
     totalLossEnergy4 += bucket.lossEnergy4
     totalAmount4 += bucket.amount4
   }
   return (
-    snapshot.totalLossEnergy4 >= snapshot.totalEnergy4 &&
-    (snapshot.totalEnergy4 !== 0n ||
-      (snapshot.totalLossEnergy4 === 0n && snapshot.totalAmount4 === 0n)) &&
-    (snapshot.totalLossEnergy4 !== 0n || snapshot.totalAmount4 === 0n) &&
     totalEnergy4 === snapshot.totalEnergy4 &&
     totalLossEnergy4 === snapshot.totalLossEnergy4 &&
     totalAmount4 === snapshot.totalAmount4
@@ -594,7 +678,15 @@ function recordTransaction(
     transactionLedger[existingIndex] = owned
   } else {
     transactionLedger.push(owned)
-    if (transactionLedger.length > TRANSACTION_LEDGER_LIMIT) transactionLedger.shift()
+    if (transactionLedger.length > TRANSACTION_LEDGER_LIMIT) {
+      const activeTransactionId = state.startAttempt?.transactionId
+      const removableIndex = transactionLedger.findIndex(
+        (candidate) =>
+          !activeTransactionId ||
+          !candidate.transactionId.equals(activeTransactionId),
+      )
+      if (removableIndex >= 0) transactionLedger.splice(removableIndex, 1)
+    }
   }
   return { ...state, transactionLedger }
 }
@@ -648,6 +740,12 @@ function ownGunState(state: GunState): GunState {
   return {
     ...state,
     pendingStop: state.pendingStop ? { ...state.pendingStop } : undefined,
+    recentRemoteStop: state.recentRemoteStop
+      ? {
+          ...state.recentRemoteStop,
+          transactionId: copyBuffer(state.recentRemoteStop.transactionId),
+        }
+      : undefined,
     transactionLedger: state.transactionLedger.map(ownTransactionLedgerEntry),
     timers: Object.fromEntries(
       Object.entries(state.timers).map(([timer, registration]) => [
@@ -1129,6 +1227,7 @@ export function createInitialGunState(options: InitialGunOptions): GunState {
     emergencyStopped: false,
     pendingStop: undefined,
     transactionLedger: [],
+    recentRemoteStop: undefined,
     timers: {},
     nextTimerToken: 1,
     nextAuthGeneration: 1,
@@ -1419,6 +1518,13 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
           ...(withSnapshot.pileType === 'DC'
             ? [dcChargingEndMessage(withSnapshot)]
             : []),
+          send({
+            type: MessageType.REALTIME_DATA,
+            body: realtime(
+              withSnapshot,
+              ABNORMAL_STOPS.has(cause) ? 1 : 2,
+            ),
+          }),
           { type: 'cancel', timer: 'settlement-deadline' },
         ],
       )
@@ -1474,7 +1580,11 @@ function beginRemoteStart(
     vin: '',
     balance: request.balance,
   })
-  const withAttempt: GunState = { ...state, startAttempt: attempt }
+  const withAttempt: GunState = {
+    ...state,
+    startAttempt: attempt,
+    recentRemoteStop: undefined,
+  }
   if (!failure) {
     const next = recordRemoteTransaction(
       { ...withAttempt, phase: 'starting' as const },
@@ -1556,10 +1666,29 @@ function remoteStop(
     return accepted(state, state, [response(0, 1)])
   if (request.gunCode !== state.gunCode)
     return accepted(state, state, [response(0, 1)])
+  const recent = state.recentRemoteStop
+  const repeatsPendingStop =
+    state.phase === 'settlement-pending' &&
+    state.startAttempt !== undefined &&
+    recent?.transactionId.equals(state.startAttempt.transactionId)
+  const repeatsSettledStop =
+    state.phase === 'idle' && state.startAttempt === undefined && recent !== undefined
+  if (repeatsPendingStop || repeatsSettledStop) {
+    return accepted(state, state, [response(1, 0)])
+  }
   if (state.phase !== 'charging')
     return accepted(state, state, [response(0, 2)])
+  const transactionId = state.startAttempt?.transactionId
+  if (!transactionId) return accepted(state, state, [response(0, 3)])
   return stopCharging(
-    state,
+    {
+      ...state,
+      recentRemoteStop: {
+        transactionId: copyBuffer(transactionId),
+        result: 1,
+        failureReason: 0,
+      },
+    },
     state,
     now,
     'platform-stop',
@@ -1671,6 +1800,7 @@ function authorizationResponse(
       phase: 'starting',
       authAttempt: undefined,
       startAttempt: attempt,
+      recentRemoteStop: undefined,
     },
     { transactionId: response.transactionId, source: auth.method },
   )
@@ -1748,6 +1878,13 @@ function timerFired(
         ...(withSnapshot.pileType === 'DC'
           ? [dcChargingEndMessage(withSnapshot)]
           : []),
+        send({
+          type: MessageType.REALTIME_DATA,
+          body: realtime(
+            withSnapshot,
+            ABNORMAL_STOPS.has(state.pendingStop.cause) ? 1 : 2,
+          ),
+        }),
         {
           type: 'event',
           event: { kind: 'settlement-timeout', at: now },
