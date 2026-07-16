@@ -416,10 +416,7 @@ export class TcpClient extends EventEmitter {
     const socket = this.socket
     if (!socket) return
     if (this.reconnectDelaysMs.length === 0) {
-      this.terminateSocket(socket)
-      this.setState('disconnected')
-      this.rejectStartup(error)
-      this.emitObservers('startupError', error)
+      this.failTerminalStartup(error)
       return
     }
     this.emitRecovering(error)
@@ -446,8 +443,7 @@ export class TcpClient extends EventEmitter {
     const canRecover = this._state === 'online' || this.connectionIsRecovery || this.reconnectDelaysMs.length > 0
     this.terminateSocket(socket)
     if (!canRecover) {
-      this.setState('disconnected')
-      this.rejectStartup(error)
+      this.failTerminalStartup(error)
       return
     }
     this.emitRecovering(error)
@@ -466,8 +462,7 @@ export class TcpClient extends EventEmitter {
     if (this.stopped) return
     if (this.reconnectTimer) return
     if (this.reconnectDelaysMs.length === 0) {
-      this.setState('disconnected')
-      this.rejectStartup(error)
+      this.failTerminalStartup(error)
       return
     }
     this.setState('recovering')
@@ -500,6 +495,18 @@ export class TcpClient extends EventEmitter {
     this.setState('recovering')
   }
 
+  private failTerminalStartup(error: Error): void {
+    this.stopped = true
+    this.lifecycle.abort()
+    this.connectionLifecycle.abort()
+    const socket = this.socket
+    if (socket) this.terminateSocket(socket)
+    this.clearTimers()
+    this.setState('disconnected')
+    this.rejectStartup(error)
+    this.emitObservers('startupError', error)
+  }
+
   private terminateSocket(socket: Socket): void {
     if (this.socket !== socket) return
     this.socket = undefined
@@ -529,13 +536,27 @@ export class TcpClient extends EventEmitter {
   private emitObservers(event: string, ...arguments_: unknown[]): void {
     for (const listener of this.rawListeners(event)) {
       try {
-        Reflect.apply(listener, this, arguments_)
-      } catch (error) {
-        if (event === 'observerError') continue
-        for (const diagnostic of this.rawListeners('observerError')) {
-          try { Reflect.apply(diagnostic, this, [{ event, error }]) } catch { /* diagnostics cannot recurse */ }
+        const result = Reflect.apply(listener, this, arguments_)
+        if (result !== null && (typeof result === 'object' || typeof result === 'function') &&
+          typeof (result as { then?: unknown }).then === 'function') {
+          void Promise.resolve(result).catch((error: unknown) => this.reportObserverError(event, error))
         }
+      } catch (error) {
+        this.reportObserverError(event, error)
       }
+    }
+  }
+
+  private reportObserverError(event: string, error: unknown): void {
+    if (event === 'observerError') return
+    for (const diagnostic of this.rawListeners('observerError')) {
+      try {
+        const result = Reflect.apply(diagnostic, this, [{ event, error }])
+        if (result !== null && (typeof result === 'object' || typeof result === 'function') &&
+          typeof (result as { then?: unknown }).then === 'function') {
+          void Promise.resolve(result).catch(() => undefined)
+        }
+      } catch { /* diagnostics cannot recurse */ }
     }
   }
 

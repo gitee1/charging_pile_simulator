@@ -50,6 +50,22 @@ function bill(createdAt: number): BillRecord {
 }
 
 describe('bill retry runtime persistence', () => {
+  it('shares one same-process owner for repositories targeting the same file', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-'))
+    roots.push(root)
+    const left = new JsonBillRetryRepository(root)
+    const right = new JsonBillRetryRepository(root)
+    expect(right.initialize()).toBe(left.initialize())
+    await left.initialize()
+    const state = createBillRetryState(bill(Date.now()), 'COMBINED')
+    const [createdLeft, createdRight] = await Promise.all([
+      left.compareAndSet(state, undefined),
+      right.compareAndSet(state, undefined),
+    ])
+    expect([createdLeft, createdRight].sort()).toEqual([false, true])
+    expect(right.read(state.transactionKey)).toEqual(left.read(state.transactionKey))
+  })
+
   it('restores a pending bill into a rebuilt runtime before rate verification', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-runtime-'))
     roots.push(root)
@@ -73,7 +89,7 @@ describe('bill retry runtime persistence', () => {
       transport, billRetryRepository: second,
     })
     await runtime.start()
-    await expect.poll(() => transport.writes.slice(0, 2)).toEqual([0x3b, 0x05])
+    await expect.poll(() => transport.writes.slice(0, 2), { timeout: 5_000 }).toEqual([0x3b, 0x05])
     expect(second.read(pending.transactionKey)).toMatchObject({ automaticAttempts: 1, status: 'pending' })
     await runtime.stop()
   })

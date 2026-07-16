@@ -102,7 +102,9 @@ describe('TCP login and heartbeat supervision', () => {
     const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
     const observerErrors: Array<{ event: string; error: unknown }> = []
     tcp.on('observerError', (entry) => observerErrors.push(entry as { event: string; error: unknown }))
+    tcp.on('observerError', async () => { throw new Error('observer error observer failed') })
     tcp.on('protocolFrame', () => { throw new Error('frame observer failed') })
+    tcp.on('protocolFrame', async () => { throw new Error('async frame observer failed') })
     tcp.on('state', () => { throw new Error('state observer failed') })
 
     await tcp.start()
@@ -110,6 +112,7 @@ describe('TCP login and heartbeat supervision', () => {
     expect(tcp.state).toBe('online')
     expect(observerErrors.some(({ event }) => event === 'protocolFrame')).toBe(true)
     expect(observerErrors.some(({ event }) => event === 'state')).toBe(true)
+    await waitFor(() => observerErrors.filter(({ event }) => event === 'protocolFrame').length >= 2, 'async observer error')
   })
 
   it('wraps the pile active sequence and resets it for a new connection', () => {
@@ -191,6 +194,43 @@ describe('TCP login and heartbeat supervision', () => {
     })
     await expect(silentClient.start()).rejects.toThrow(/login timeout/i)
     expect(silentClient.state).toBe('disconnected')
+  })
+
+  it('can start again without stop after terminal login rejection and timeout', async () => {
+    const refused = new FakePlatform()
+    refused.loginResult = 1
+    platforms.push(refused)
+    const refusedClient = client(await refused.listen(), { reconnectDelaysMs: [] })
+    const rejected = refusedClient.start()
+    await expect(rejected).rejects.toThrow(/login rejected/i)
+    refused.loginResult = 0
+    await refusedClient.start()
+    expect(refusedClient.state).toBe('online')
+
+    const silent = new FakePlatform()
+    silent.autoLogin = false
+    platforms.push(silent)
+    const timed = client(await silent.listen(), { loginTimeoutMs: 20, reconnectDelaysMs: [] })
+    const timeout = timed.start()
+    await expect(timeout).rejects.toThrow(/login timeout/i)
+    silent.autoLogin = true
+    await timed.start()
+    expect(timed.state).toBe('online')
+  })
+
+  it('can start again after terminal post-login recovery failure', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { reconnectDelaysMs: [] })
+    let fail = true
+    tcp.setPostLoginRecovery(async () => {
+      if (fail) throw new Error('recovery failed')
+    })
+    const first = tcp.start()
+    await expect(first).rejects.toThrow('recovery failed')
+    fail = false
+    await tcp.start()
+    expect(tcp.state).toBe('online')
   })
 
   it('does not clear an outstanding heartbeat for wrong identity or sequence', async () => {

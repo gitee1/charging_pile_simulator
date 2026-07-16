@@ -73,6 +73,7 @@ export class GunRuntime {
   private readonly domainTimers = new Map<string, unknown>()
   private readonly scheduler: RuntimeScheduler
   private running = false
+  private periodicGeneration = 0
   private cadenceCharging = false
   private billingEngine?: BillingEngine
   private billingAt?: number
@@ -106,6 +107,7 @@ export class GunRuntime {
   startPeriodic(): void {
     if (this.running) return
     this.running = true
+    this.periodicGeneration += 1
     this.schedulePeriodic()
   }
 
@@ -117,6 +119,7 @@ export class GunRuntime {
 
   stopPeriodic(): void {
     this.running = false
+    this.periodicGeneration += 1
     if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     this.periodicTimer = undefined
   }
@@ -193,15 +196,18 @@ export class GunRuntime {
     if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     if (!this.running) return
     const delay = this.cadenceCharging ? 15_000 : 300_000
-    this.periodicTimer = this.scheduler.set(() => void this.periodicTick(), delay)
+    const generation = this.periodicGeneration
+    this.periodicTimer = this.scheduler.set(() => void this.periodicTick(generation), delay)
   }
 
-  private async periodicTick(): Promise<void> {
-    if (!this.running) return
+  private async periodicTick(generation: number): Promise<void> {
+    if (!this.running || generation !== this.periodicGeneration) return
     try {
       await this.sendRealtime()
+      if (!this.running || generation !== this.periodicGeneration) return
       if (this.cadenceCharging && this.options.pileType === 'DC') {
         await this.options.send({ type: MessageType.BMS_DEMAND, body: this.bmsDemand() })
+        if (!this.running || generation !== this.periodicGeneration) return
         await this.options.send({ type: MessageType.BMS_INFORMATION, body: this.bmsInformation() })
       }
     } catch (error) {
@@ -214,7 +220,7 @@ export class GunRuntime {
         },
       })
     } finally {
-      this.schedulePeriodic()
+      if (this.running && generation === this.periodicGeneration) this.schedulePeriodic()
     }
   }
 

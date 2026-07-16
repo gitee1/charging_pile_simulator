@@ -89,8 +89,12 @@ export class PileRuntime {
   private readonly scheduler: RuntimeScheduler
   private readonly billRepository: BillRetryRepository
   private modelRequestOutstanding = false
+  private disconnectSettlementFlight?: Promise<void>
   private started = false
   private startFlight?: Promise<void>
+  private queuedStartFlight?: Promise<void>
+  private stopFlight?: Promise<void>
+  private lifecycleTail = Promise.resolve()
   private listenersBound = false
   private readonly usesPostLoginRecovery: boolean
   private lastSnapshotAt = 0
@@ -163,7 +167,6 @@ export class PileRuntime {
         }),
       }))
     }
-    this.bindListeners()
   }
 
   get billingModelValid(): boolean {
@@ -178,10 +181,13 @@ export class PileRuntime {
     return this.billTimers.size
   }
 
-  async start(): Promise<void> {
-    if (this.started) return
-    if (this.startFlight) return this.startFlight
-    this.startFlight = (async () => {
+  start(): Promise<void> {
+    if (this.stopFlight && this.queuedStartFlight) return this.queuedStartFlight
+    if (!this.stopFlight && this.startFlight) return this.startFlight
+    if (this.started && !this.stopFlight) return Promise.resolve()
+    const queuedAfterStop = this.stopFlight !== undefined
+    const flight = this.enqueueLifecycle(async () => {
+      if (this.started) return
       await this.billRepository.initialize()
       this.billRetries.clear()
       for (const state of this.billRepository.list()) this.billRetries.set(state.transactionKey, state)
@@ -191,25 +197,49 @@ export class PileRuntime {
         await this.transport.start()
       } catch (error) {
         this.started = false
+        this.unbindListeners()
+        await this.transport.stop().catch((stopError: unknown) => {
+          throw new AggregateError([error, stopError], 'Pile runtime start and cleanup failed')
+        })
         throw error
       }
-    })().finally(() => { this.startFlight = undefined })
-    return this.startFlight
+    })
+    this.startFlight = flight
+    if (queuedAfterStop) this.queuedStartFlight = flight
+    const clear = (): void => {
+      if (this.startFlight === flight) this.startFlight = undefined
+      if (this.queuedStartFlight === flight) this.queuedStartFlight = undefined
+    }
+    void flight.then(clear, clear)
+    return flight
   }
 
-  async stop(): Promise<void> {
-    if (!this.started) return
-    this.started = false
-    for (const gun of this.guns.values()) gun.stop()
-    for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
-    this.billTimers.clear()
+  stop(): Promise<void> {
+    if (this.stopFlight) return this.stopFlight
+    if (!this.started && !this.startFlight) return Promise.resolve()
+    const flight = this.enqueueLifecycle(async () => {
+      if (!this.started && !this.listenersBound) return
+      this.started = false
+      for (const gun of this.guns.values()) gun.stop()
+      for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
+      this.billTimers.clear()
+      this.unbindListeners()
+      await this.transport.stop()
+    })
+    this.stopFlight = flight
+    const clear = (): void => { if (this.stopFlight === flight) this.stopFlight = undefined }
+    void flight.then(clear, clear)
+    return flight
+  }
+
+  private unbindListeners(): void {
+    if (!this.listenersBound) return
     this.transport.off('frame', this.onFrameListener)
     this.transport.off('online', this.onOnlineListener)
     this.transport.off('recovering', this.onRecoveringListener)
     this.transport.off('protocolError', this.onProtocolErrorListener)
     this.transport.off('protocolFrame', this.onProtocolFrameListener)
     this.listenersBound = false
-    await this.transport.stop()
   }
 
   async beginAuthorization(gunCode: GunCode, method: 'card' | 'vin', credential: Buffer | string): Promise<boolean> {
@@ -281,6 +311,16 @@ export class PileRuntime {
 
   private async onOnline(): Promise<void> {
     if (!this.started) return
+    const settlement = this.disconnectSettlementFlight
+    if (settlement) {
+      try {
+        await settlement
+      } catch (error) {
+        this.logError(new Error('Disconnect settlement failed before recovery', { cause: error }))
+      } finally {
+        if (this.disconnectSettlementFlight === settlement) this.disconnectSettlementFlight = undefined
+      }
+    }
     this._billingModelValid = false
     this.modelRequestOutstanding = false
     for (const gun of this.guns.values()) gun.updateConnected(true)
@@ -320,13 +360,23 @@ export class PileRuntime {
 
   private onDisconnected(): void {
     this._billingModelValid = false
+    for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
+    this.billTimers.clear()
+    const settlements: Promise<unknown>[] = []
     for (const gun of this.guns.values()) {
       gun.updateConnected(false)
       gun.stopPeriodic()
       if (this.options.disconnectPolicy === 'STOP_IMMEDIATELY' && gun.gunState.phase === 'charging') {
-        void gun.dispatch({ type: 'stopCharging', now: this.now(), cause: 'disconnect' })
-          .catch((error: unknown) => this.logError(error))
+        settlements.push(gun.dispatch({ type: 'stopCharging', now: this.now(), cause: 'disconnect' })
+          .catch((error: unknown) => { this.logError(error); throw error }))
       }
+    }
+    if (settlements.length > 0) {
+      const prior = this.disconnectSettlementFlight ?? Promise.resolve()
+      this.disconnectSettlementFlight = prior.catch(() => undefined).then(async () => {
+        await Promise.all(settlements)
+      })
+      void this.disconnectSettlementFlight.catch(() => undefined)
     }
   }
 
@@ -571,6 +621,12 @@ export class PileRuntime {
     this.transport.on('protocolError', this.onProtocolErrorListener)
     this.transport.on('protocolFrame', this.onProtocolFrameListener)
     this.listenersBound = true
+  }
+
+  private enqueueLifecycle(operation: () => Promise<void>): Promise<void> {
+    const current = this.lifecycleTail.catch(() => undefined).then(operation)
+    this.lifecycleTail = current.then(() => undefined, () => undefined)
+    return current
   }
 
   private restoreBill(state: BillRetryState): void {

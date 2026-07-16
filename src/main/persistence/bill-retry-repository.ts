@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import path from 'node:path'
 
 import {
   deserializeBillRetryState,
@@ -7,6 +8,7 @@ import {
   type SerializedBillRetryState,
 } from '../../core/domain/bill-retry'
 import { JsonRepository } from './json-repository'
+import { normalizeTargetKey } from './json-repository'
 
 export interface BillRetryRepository {
   initialize(): Promise<void>
@@ -42,29 +44,35 @@ function fingerprint(state: BillRetryState | undefined): string | undefined {
 }
 
 export class InMemoryBillRetryRepository implements BillRetryRepository {
-  protected readonly states = new Map<string, BillRetryState>()
-  private operation = Promise.resolve()
+  protected readonly owner: {
+    readonly states: Map<string, BillRetryState>
+    operation: Promise<void>
+  }
+
+  constructor(owner?: { readonly states: Map<string, BillRetryState>; operation: Promise<void> }) {
+    this.owner = owner ?? { states: new Map(), operation: Promise.resolve() }
+  }
 
   async initialize(): Promise<void> {}
 
   list(): readonly BillRetryState[] {
-    return [...this.states.values()].map(own)
+    return [...this.owner.states.values()].map(own)
   }
 
   read(transactionKey: string): BillRetryState | undefined {
-    const state = this.states.get(transactionKey)
+    const state = this.owner.states.get(transactionKey)
     return state ? own(state) : undefined
   }
 
   compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean> {
-    const operation = this.operation.then(async () => {
-      const current = this.states.get(next.transactionKey)
+    const operation = this.owner.operation.then(async () => {
+      const current = this.owner.states.get(next.transactionKey)
       if (fingerprint(current) !== fingerprint(expected)) return false
-      await this.persist(new Map(this.states).set(next.transactionKey, own(next)))
-      this.states.set(next.transactionKey, own(next))
+      await this.persist(new Map(this.owner.states).set(next.transactionKey, own(next)))
+      this.owner.states.set(next.transactionKey, own(next))
       return true
     })
-    this.operation = operation.then(() => undefined, () => undefined)
+    this.owner.operation = operation.then(() => undefined, () => undefined)
     return operation
   }
 
@@ -72,25 +80,52 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
 }
 
 export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
-  private readonly repository: JsonRepository<typeof storeSchema>
-  private initialized = false
+  // One normalized file path owns one in-process CAS queue. JsonRepository still
+  // protects atomic file replacement, but this does not claim cross-process CAS.
+  private static readonly owners = new Map<string, {
+    readonly states: Map<string, BillRetryState>
+    operation: Promise<void>
+    readonly repository: JsonRepository<typeof storeSchema>
+    initialized: boolean
+    initializeFlight?: Promise<void>
+  }>()
+  private readonly jsonOwner: (typeof JsonBillRetryRepository.owners) extends Map<string, infer O> ? O : never
 
   constructor(dataRoot: string, fileName = 'bill-retries.json') {
-    super()
-    this.repository = new JsonRepository({ dataRoot, fileName, schema: storeSchema })
+    const key = normalizeTargetKey(path.resolve(dataRoot, fileName), process.platform)
+    let owner = JsonBillRetryRepository.owners.get(key)
+    if (!owner) {
+      owner = {
+        states: new Map(), operation: Promise.resolve(),
+        repository: new JsonRepository({ dataRoot, fileName, schema: storeSchema }),
+        initialized: false,
+      }
+      JsonBillRetryRepository.owners.set(key, owner)
+    }
+    super(owner)
+    this.jsonOwner = owner
   }
 
-  override async initialize(): Promise<void> {
-    if (this.initialized) return
-    const stored = await this.repository.load()
-    this.states.clear()
-    if (stored) {
-      for (const value of stored.states) {
-        const state = deserializeBillRetryState(value)
-        this.states.set(state.transactionKey, state)
+  override initialize(): Promise<void> {
+    if (this.jsonOwner.initialized) return Promise.resolve()
+    if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
+    const flight = (async () => {
+      const stored = await this.jsonOwner.repository.load()
+      this.jsonOwner.states.clear()
+      if (stored) {
+        for (const value of stored.states) {
+          const state = deserializeBillRetryState(value)
+          this.jsonOwner.states.set(state.transactionKey, state)
+        }
       }
+      this.jsonOwner.initialized = true
+    })()
+    this.jsonOwner.initializeFlight = flight
+    const clear = (): void => {
+      if (this.jsonOwner.initializeFlight === flight) this.jsonOwner.initializeFlight = undefined
     }
-    this.initialized = true
+    void flight.then(clear, clear)
+    return flight
   }
 
   protected override persist(states: ReadonlyMap<string, BillRetryState>): Promise<void> {
@@ -98,6 +133,6 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
       schemaVersion: 1,
       states: [...states.values()].map(serializeBillRetryState),
     }
-    return this.repository.save(value)
+    return this.jsonOwner.repository.save(value)
   }
 }

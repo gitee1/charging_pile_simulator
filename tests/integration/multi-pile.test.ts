@@ -155,6 +155,35 @@ describe('multiple pile manager', () => {
     expect(manager.size).toBe(0)
   })
 
+  it('shares one stopAll flight through completion and rejection', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const manager = new RuntimeManager({
+      create: () => ({ start: async () => undefined, stop: () => gate }),
+    })
+    await manager.start('pile')
+    const first = manager.stopAll()
+    const duplicate = manager.stopAll()
+    expect(duplicate).toBe(first)
+    let settled = false
+    void duplicate.finally(() => { settled = true })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    release()
+    await Promise.all([first, duplicate])
+
+    const failure = new Error('stop failed')
+    const failing = new RuntimeManager({
+      create: () => ({ start: async () => undefined, stop: async () => { throw failure } }),
+    })
+    await failing.start('pile')
+    const failedFirst = failing.stopAll()
+    const failedDuplicate = failing.stopAll()
+    expect(failedDuplicate).toBe(failedFirst)
+    await expect(failedFirst).rejects.toBe(failure)
+    await expect(failedDuplicate).rejects.toBe(failure)
+  })
+
   it('publishes bounded snapshots and cancels the publisher when a pile stops', async () => {
     vi.useFakeTimers()
     const snapshots: Array<{ id: string; value: unknown }> = []
@@ -202,6 +231,32 @@ describe('multiple pile manager', () => {
     await vi.advanceTimersByTimeAsync(30)
     expect(snapshots).toBe(3)
     expect(observerErrors).toHaveLength(3)
+    await manager.stopAll()
+  })
+
+  it('contains runtime snapshot failures and continues later ticks', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const observerErrors: unknown[] = []
+    const published: unknown[] = []
+    const manager = new RuntimeManager({
+      snapshotIntervalMs: 10,
+      onSnapshot: (_id, snapshot) => published.push(snapshot),
+      onObserverError: (error) => observerErrors.push(error),
+      create: () => ({
+        start: async () => undefined,
+        stop: async () => undefined,
+        snapshot: () => {
+          calls += 1
+          if (calls === 1) throw new Error('snapshot failed')
+          return { calls }
+        },
+      }),
+    })
+    await manager.start('pile')
+    await vi.advanceTimersByTimeAsync(20)
+    expect(observerErrors).toHaveLength(1)
+    expect(published).toEqual([{ calls: 2 }])
     await manager.stopAll()
   })
 

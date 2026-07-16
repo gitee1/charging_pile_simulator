@@ -34,6 +34,7 @@ export class RuntimeManager {
   private readonly capacity: number
   private readonly snapshotIntervalMs: number
   private stoppingAll = false
+  private stopAllFlight?: Promise<void>
 
   constructor(private readonly options: RuntimeManagerOptions) {
     this.capacity = options.capacity ?? 10
@@ -73,11 +74,18 @@ export class RuntimeManager {
     })
   }
 
-  async stopAll(): Promise<void> {
-    if (this.stoppingAll) {
-      await Promise.allSettled([...this.operations.values()])
-      return
+  stopAll(): Promise<void> {
+    if (this.stopAllFlight) return this.stopAllFlight
+    const flight = this.stopAllOnce()
+    this.stopAllFlight = flight
+    const clear = (): void => {
+      if (this.stopAllFlight === flight) this.stopAllFlight = undefined
     }
+    void flight.then(clear, clear)
+    return flight
+  }
+
+  private async stopAllOnce(): Promise<void> {
     this.stoppingAll = true
     try {
       const operationResults = await Promise.allSettled([...this.operations.values()])
@@ -105,13 +113,13 @@ export class RuntimeManager {
     const timer = setTimeout(() => {
       this.snapshotTimers.delete(id)
       if (this.runtimes.get(id) !== runtime) return
-      const snapshot = runtime.snapshot?.()
-      if (snapshot !== undefined) {
-        try {
+      try {
+        const snapshot = runtime.snapshot?.()
+        if (snapshot !== undefined) {
           this.options.onSnapshot?.(id, snapshot)
-        } catch (error) {
-          try { this.options.onObserverError?.(error) } catch { /* diagnostic observers are isolated */ }
         }
+      } catch (error) {
+        try { this.options.onObserverError?.(error) } catch { /* diagnostic observers are isolated */ }
       }
       this.scheduleSnapshot(id, runtime)
     }, this.snapshotIntervalMs)

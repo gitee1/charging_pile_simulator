@@ -155,12 +155,18 @@ describe('gun isolation', () => {
     await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))?.automaticAttempts).toBe(1))
     expect(scheduler.retryCount()).toBe(1)
 
-    transport.emit('online')
-    await vi.waitFor(() => expect(scheduler.cleared.some(({ delay }) => delay === 30_000)).toBe(true))
-    expect(scheduler.retryCount()).toBe(1)
+    const oldRetry = scheduler.latest(30_000)
+    transport.emit('recovering', new Error('offline'))
+    expect(scheduler.retryCount()).toBe(0)
     const sends = transport.writes.filter((type) => type === 0x3b).length
-    await scheduler.fireClearedRetry()
+    scheduler.now += 30_000
+    oldRetry.callback()
+    await Promise.resolve()
     expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(sends)
+    transport.emit('online')
+    await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))?.automaticAttempts).toBe(2))
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(sends + 1)
+    expect(scheduler.retryCount()).toBe(1)
     expect(scheduler.retryCount()).toBe(1)
     transport.emit('frame', {
       sequence: 4, encryption: 0, type: 0x40,
