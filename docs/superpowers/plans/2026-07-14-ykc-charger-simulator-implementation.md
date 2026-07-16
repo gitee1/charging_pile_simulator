@@ -754,6 +754,10 @@ git add src/main/runtime/scenario-runner.ts src/main/persistence tests/unit
 git commit -m "feat: add scenarios and protocol exports"
 ```
 
+### UI Implementation Confirmation Gate
+
+After Task 11 is complete and before Task 12 starts, pause implementation and ask the user to confirm the UI technology/component selection, visual direction, and key page layouts. Do not implement renderer UI code until the user confirms this gate.
+
 ### Task 12: Build Secure Electron Shell And Typed IPC
 
 **Files:**
