@@ -272,6 +272,7 @@ describe('gun isolation', () => {
     })
 
     await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle'))
+    await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))).toBeDefined())
     const retry = runtime.billRetries.get(transactionId.toString('hex'))
     expect(retry).toBeDefined()
     expect(retry?.automaticAttempts).toBe(0)

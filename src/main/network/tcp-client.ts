@@ -46,7 +46,7 @@ export interface TcpProtocolFrameEvent {
   readonly rawHex: string
   readonly type?: number
   readonly sequence?: number
-  readonly crc: 'valid' | 'invalid'
+  readonly crc: 'valid' | 'invalid' | 'not-checked'
   readonly pileCode?: PileCode
   readonly gunCode?: GunCode
   readonly error?: string
@@ -96,6 +96,8 @@ export class TcpClient extends EventEmitter {
   private stopped = true
   private startResolve?: () => void
   private startReject?: (error: Error) => void
+  private startFlight?: Promise<void>
+  private postLoginRecovery?: () => Promise<void>
   private lifecycle = new AbortController()
   private connectionLifecycle = new AbortController()
   private socketListeners?: SocketListeners
@@ -134,19 +136,25 @@ export class TcpClient extends EventEmitter {
 
   start(): Promise<void> {
     if (this._state === 'online') return Promise.resolve()
-    if (!this.stopped) {
-      return new Promise((resolve, reject) => {
-        this.once('online', resolve)
-        this.once('startupError', reject)
-      })
-    }
+    if (this.startFlight) return this.startFlight
+    if (!this.stopped) return Promise.reject(new Error('TCP client startup is already active'))
     this.stopped = false
     this.lifecycle = new AbortController()
-    return new Promise<void>((resolve, reject) => {
+    const flight = new Promise<void>((resolve, reject) => {
       this.startResolve = resolve
       this.startReject = reject
       this.connect(false)
     })
+    this.startFlight = flight
+    void flight.then(
+      () => { if (this.startFlight === flight) this.startFlight = undefined },
+      () => { if (this.startFlight === flight) this.startFlight = undefined },
+    )
+    return flight
+  }
+
+  setPostLoginRecovery(recovery: () => Promise<void>): void {
+    this.postLoginRecovery = recovery
   }
 
   async stop(): Promise<void> {
@@ -243,11 +251,13 @@ export class TcpClient extends EventEmitter {
       if (!result.ok) {
         const raw = result.candidate ?? result.discarded
         this.emitProtocolFrame({
-          direction: 'rx', raw, crc: 'invalid', error: result.error.code,
+          direction: 'rx', raw,
+          crc: result.error.code === 'CRC_MISMATCH' ? 'invalid' : 'not-checked',
+          error: result.error.code,
           sequence: raw.length >= 4 ? raw.readUInt16LE(2) : undefined,
           type: raw.length >= 6 ? raw[5] : undefined,
         })
-        this.emit('protocolError', result.error)
+        this.emitObservers('protocolError', result.error)
         this.recover(new Error(`Malformed platform frame: ${result.error.code}`))
         return
       }
@@ -280,9 +290,7 @@ export class TcpClient extends EventEmitter {
       this.loginTimer = undefined
       this.reconnectIndex = 0
       this.setState('online')
-      this.resolveStartup()
-      this.emit('online')
-      for (const gunCode of this.options.gunCodes) void this.heartbeat(gunCode)
+      void this.finishLogin()
       return
     }
     if (this._state !== 'online') return
@@ -296,14 +304,27 @@ export class TcpClient extends EventEmitter {
         ) {
           this.outstanding.delete(response.gunCode)
         } else {
-          this.emit('protocolError', new Error('Heartbeat response identity mismatch'))
+          this.emitObservers('protocolError', new Error('Heartbeat response identity mismatch'))
         }
       } catch (error) {
-        this.emit('protocolError', error)
+        this.emitObservers('protocolError', error)
       }
       return
     }
-    this.emit('frame', frame)
+    this.emitObservers('frame', frame)
+  }
+
+  private async finishLogin(): Promise<void> {
+    try {
+      await this.postLoginRecovery?.()
+    } catch (error) {
+      this.recover(asError(error))
+      return
+    }
+    if (this._state !== 'online' || this.stopped) return
+    this.resolveStartup()
+    this.emitObservers('online')
+    for (const gunCode of this.options.gunCodes) void this.heartbeat(gunCode)
   }
 
   private async heartbeat(gunCode: GunCode): Promise<void> {
@@ -372,7 +393,7 @@ export class TcpClient extends EventEmitter {
   private emitProtocolFrame(input: {
     readonly direction: 'rx' | 'tx'
     readonly raw: Buffer
-    readonly crc: 'valid' | 'invalid'
+    readonly crc: 'valid' | 'invalid' | 'not-checked'
     readonly sequence?: number
     readonly type?: number
     readonly body?: Buffer
@@ -386,7 +407,7 @@ export class TcpClient extends EventEmitter {
       type: input.type, sequence: input.sequence, crc: input.crc, error: input.error,
       ...identity,
     })
-    this.emit('protocolFrame', event)
+    this.emitObservers('protocolFrame', event)
   }
 
   private failAuthentication(error: Error): void {
@@ -398,7 +419,7 @@ export class TcpClient extends EventEmitter {
       this.terminateSocket(socket)
       this.setState('disconnected')
       this.rejectStartup(error)
-      this.emit('startupError', error)
+      this.emitObservers('startupError', error)
       return
     }
     this.emitRecovering(error)
@@ -408,7 +429,7 @@ export class TcpClient extends EventEmitter {
 
   private onSocketFailure(socket: Socket, error: Error): void {
     if (this.stopped || this.socket !== socket) return
-    this.emit('networkError', error)
+    this.emitObservers('networkError', error)
     this.handleSocketTermination(socket, error)
   }
 
@@ -422,7 +443,7 @@ export class TcpClient extends EventEmitter {
 
   private handleSocketTermination(socket: Socket, error: Error): void {
     if (this.stopped || this.socket !== socket) return
-    const canRecover = this._state === 'online' || this.connectionIsRecovery
+    const canRecover = this._state === 'online' || this.connectionIsRecovery || this.reconnectDelaysMs.length > 0
     this.terminateSocket(socket)
     if (!canRecover) {
       this.setState('disconnected')
@@ -457,7 +478,7 @@ export class TcpClient extends EventEmitter {
       this.reconnectTimer = undefined
       this.connect(true)
     }, delay)
-    this.emit('reconnectScheduled', delay)
+    this.emitObservers('reconnectScheduled', delay)
   }
 
   private clearConnectionTimers(): void {
@@ -475,7 +496,7 @@ export class TcpClient extends EventEmitter {
   }
 
   private emitRecovering(error: Error): void {
-    this.emit('recovering', error)
+    this.emitObservers('recovering', error)
     this.setState('recovering')
   }
 
@@ -502,7 +523,20 @@ export class TcpClient extends EventEmitter {
   private setState(state: TcpClientState): void {
     if (this._state === state) return
     this._state = state
-    this.emit('state', state)
+    this.emitObservers('state', state)
+  }
+
+  private emitObservers(event: string, ...arguments_: unknown[]): void {
+    for (const listener of this.rawListeners(event)) {
+      try {
+        Reflect.apply(listener, this, arguments_)
+      } catch (error) {
+        if (event === 'observerError') continue
+        for (const diagnostic of this.rawListeners('observerError')) {
+          try { Reflect.apply(diagnostic, this, [{ event, error }]) } catch { /* diagnostics cannot recurse */ }
+        }
+      }
+    }
   }
 
   private resolveStartup(): void {

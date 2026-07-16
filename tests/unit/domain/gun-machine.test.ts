@@ -992,6 +992,7 @@ describe('charging and stop settlement', () => {
   it('matches the V1.6 13.1 stop table on PDF physical pages 42-44', () => {
     expect(GUN_STOP_REASON).toEqual({
       'platform-stop': 0x40,
+      disconnect: 0x83,
       'soc-target': 0x41,
       'energy-target': 0x42,
       'amount-target': 0x43,

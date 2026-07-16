@@ -96,6 +96,22 @@ describe('TCP login and heartbeat supervision', () => {
     expect(events[0]!.rawHex).toBe(firstRaw)
   })
 
+  it('contains throwing protocol and state observers without interrupting login', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    const observerErrors: Array<{ event: string; error: unknown }> = []
+    tcp.on('observerError', (entry) => observerErrors.push(entry as { event: string; error: unknown }))
+    tcp.on('protocolFrame', () => { throw new Error('frame observer failed') })
+    tcp.on('state', () => { throw new Error('state observer failed') })
+
+    await tcp.start()
+    await platform.waitForFrames(3)
+    expect(tcp.state).toBe('online')
+    expect(observerErrors.some(({ event }) => event === 'protocolFrame')).toBe(true)
+    expect(observerErrors.some(({ event }) => event === 'state')).toBe(true)
+  })
+
   it('wraps the pile active sequence and resets it for a new connection', () => {
     const sequence = new ActiveSequence()
     expect(sequence.take()).toBe(0)
@@ -124,6 +140,23 @@ describe('TCP login and heartbeat supervision', () => {
       { pileCode, gunCode: gunCodes[0], gunStatus: 0 },
       { pileCode, gunCode: gunCodes[1], gunStatus: 0 },
     ])
+  })
+
+  it('shares one startup flight and can start again after stop without listener leaks', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    const first = tcp.start()
+    const duplicate = tcp.start()
+    expect(duplicate).toBe(first)
+    await Promise.all([first, duplicate])
+    const firstSocket = clientSocket(tcp)
+    expect(firstSocket.listenerCount('data')).toBe(1)
+    await tcp.stop()
+    expect(firstSocket.listenerCount('data')).toBe(0)
+    await tcp.start()
+    await waitFor(() => platform.frames.filter(({ type }) => type === 0x01).length === 2, 'second login')
+    expect(clientSocket(tcp).listenerCount('data')).toBe(1)
   })
 
   it('rejects login refusal and timeout without leaving resources online', async () => {
@@ -252,6 +285,25 @@ describe('TCP login and heartbeat supervision', () => {
     platform.autoLogin = true
     await expect(startup).resolves.toBe(true)
     expect(platform.frames.filter((frame) => frame.type === 0x01).map((frame) => frame.sequence)).toEqual([0, 0])
+  })
+
+  it('applies configured reconnect backoff to an initial connect error', async () => {
+    const unavailable = new FakePlatform()
+    const port = await unavailable.listen()
+    await unavailable.close()
+    const delays: number[] = []
+    const tcp = client(port, {
+      reconnectDelaysMs: [17, 29],
+      reconnectScheduler: {
+        set: (_callback, delay) => { delays.push(delay); return Symbol('retry') },
+        clear: () => undefined,
+      },
+    })
+    const startup = tcp.start()
+    await waitFor(() => tcp.state === 'recovering', 'initial reconnect schedule')
+    expect(delays).toEqual([17])
+    await tcp.stop()
+    await expect(startup).rejects.toThrow('stopped')
   })
 
   it('keeps recovery context across rejected and timed-out reconnect logins', async () => {

@@ -9,6 +9,7 @@ export interface RuntimeManagerOptions {
   readonly capacity?: number
   readonly snapshotIntervalMs?: number
   readonly onSnapshot?: (id: string, snapshot: unknown) => void
+  readonly onObserverError?: (error: unknown) => void
 }
 
 export class RuntimeCapacityError extends Error {
@@ -18,12 +19,21 @@ export class RuntimeCapacityError extends Error {
   }
 }
 
+export class RuntimeStoppingError extends Error {
+  constructor() {
+    super('Runtime manager is shutting down')
+    this.name = 'RuntimeStoppingError'
+  }
+}
+
 export class RuntimeManager {
   private readonly runtimes = new Map<string, ManagedRuntime>()
   private readonly starts = new Map<string, Promise<void>>()
   private readonly snapshotTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly operations = new Map<string, Promise<void>>()
   private readonly capacity: number
   private readonly snapshotIntervalMs: number
+  private stoppingAll = false
 
   constructor(private readonly options: RuntimeManagerOptions) {
     this.capacity = options.capacity ?? 10
@@ -33,47 +43,56 @@ export class RuntimeManager {
     }
   }
 
-  async start(id: string): Promise<void> {
-    if (this.runtimes.has(id)) return
+  start(id: string): Promise<void> {
+    if (this.stoppingAll) return Promise.reject(new RuntimeStoppingError())
     const active = this.starts.get(id)
-    if (active) return active
-    if (this.runtimes.size + this.starts.size >= this.capacity) {
-      throw new RuntimeCapacityError(this.capacity)
-    }
-    const runtime = this.options.create(id)
-    const flight = runtime.start().then(
-      () => {
+    if (active && !this.operations.has(id)) return active
+    return this.enqueue(id, async () => {
+      if (this.runtimes.has(id)) return
+      if (this.runtimes.size + this.starts.size >= this.capacity) {
+        throw new RuntimeCapacityError(this.capacity)
+      }
+      const runtime = this.options.create(id)
+      const flight = runtime.start().then(() => {
         this.runtimes.set(id, runtime)
         this.scheduleSnapshot(id, runtime)
-      },
-      (error: unknown) => {
-        throw error
-      },
-    ).finally(() => this.starts.delete(id))
-    this.starts.set(id, flight)
-    return flight
+      }).finally(() => this.starts.delete(id))
+      this.starts.set(id, flight)
+      return flight
+    })
   }
 
-  async stop(id: string): Promise<void> {
-    await this.starts.get(id)
-    const runtime = this.runtimes.get(id)
-    if (!runtime) return
-    this.runtimes.delete(id)
-    this.cancelSnapshot(id)
-    await runtime.stop()
+  stop(id: string): Promise<void> {
+    return this.enqueue(id, async () => {
+      await this.starts.get(id)
+      const runtime = this.runtimes.get(id)
+      if (!runtime) return
+      this.runtimes.delete(id)
+      this.cancelSnapshot(id)
+      await runtime.stop()
+    })
   }
 
   async stopAll(): Promise<void> {
-    const startResults = await Promise.allSettled([...this.starts.values()])
-    const entries = [...this.runtimes.entries()]
-    this.runtimes.clear()
-    for (const id of this.snapshotTimers.keys()) this.cancelSnapshot(id)
-    const stopResults = await Promise.allSettled(entries.map(([, runtime]) => runtime.stop()))
-    const failures = [...startResults, ...stopResults]
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map(({ reason }) => reason)
-    if (failures.length === 1) throw failures[0]
-    if (failures.length > 1) throw new AggregateError(failures, 'Multiple runtime shutdown operations failed')
+    if (this.stoppingAll) {
+      await Promise.allSettled([...this.operations.values()])
+      return
+    }
+    this.stoppingAll = true
+    try {
+      const operationResults = await Promise.allSettled([...this.operations.values()])
+      const entries = [...this.runtimes.entries()]
+      this.runtimes.clear()
+      for (const id of this.snapshotTimers.keys()) this.cancelSnapshot(id)
+      const stopResults = await Promise.allSettled(entries.map(([, runtime]) => runtime.stop()))
+      const failures = [...operationResults, ...stopResults]
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map(({ reason }) => reason)
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'Multiple runtime shutdown operations failed')
+    } finally {
+      this.stoppingAll = false
+    }
   }
 
   get size(): number {
@@ -87,7 +106,13 @@ export class RuntimeManager {
       this.snapshotTimers.delete(id)
       if (this.runtimes.get(id) !== runtime) return
       const snapshot = runtime.snapshot?.()
-      if (snapshot !== undefined) this.options.onSnapshot?.(id, snapshot)
+      if (snapshot !== undefined) {
+        try {
+          this.options.onSnapshot?.(id, snapshot)
+        } catch (error) {
+          try { this.options.onObserverError?.(error) } catch { /* diagnostic observers are isolated */ }
+        }
+      }
       this.scheduleSnapshot(id, runtime)
     }, this.snapshotIntervalMs)
     this.snapshotTimers.set(id, timer)
@@ -97,5 +122,16 @@ export class RuntimeManager {
     const timer = this.snapshotTimers.get(id)
     if (timer) clearTimeout(timer)
     this.snapshotTimers.delete(id)
+  }
+
+  private enqueue(id: string, operation: () => Promise<void>): Promise<void> {
+    const previous = this.operations.get(id) ?? Promise.resolve()
+    const current = previous.catch(() => undefined).then(operation)
+    this.operations.set(id, current)
+    const cleanup = (): void => {
+      if (this.operations.get(id) === current) this.operations.delete(id)
+    }
+    void current.then(cleanup, cleanup)
+    return current
   }
 }

@@ -10,6 +10,7 @@ import {
   MessageType,
   remoteStartRequestCodec,
   remoteStopRequestCodec,
+  remoteStopResponseCodec,
   realtimeRequestCodec,
 } from '../../src/core/protocol/messages'
 import { GunRuntime } from '../../src/main/runtime/gun-runtime'
@@ -20,6 +21,39 @@ afterEach(() => {
 })
 
 describe('real-time scheduling', () => {
+  it('derives snapshots from authoritative gun state', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      send: async () => undefined,
+    })
+    const transactionId = Buffer.alloc(16, 0x5a)
+    const now = Date.now()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId, pileCode, gunCode,
+      logicalCard: '0000000000000001' as never,
+      physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
+    expect(runtime.snapshot()).toMatchObject({
+      charging: true,
+      transactionId: transactionId.toString('hex'),
+      phase: 'charging',
+    })
+    await runtime.dispatch({ type: 'setFault', now: now + 2, fault: 'module-fault' })
+    expect(runtime.snapshot()).toMatchObject({ charging: false, fault: 'module-fault', phase: 'idle' })
+    await runtime.dispatch({ type: 'clearFault', now: now + 3 })
+    expect(runtime.snapshot()).toMatchObject({ charging: false, fault: undefined, phase: 'idle' })
+  })
   it('preserves state and diagnostics when local bill persistence itself fails', async () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')
@@ -275,6 +309,118 @@ describe('real-time scheduling', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('rebinds exactly one transport listener set across start-stop-start', async () => {
+    class Transport extends EventEmitter {
+      starts = 0
+      stops = 0
+      async start(): Promise<void> { this.starts += 1 }
+      async stop(): Promise<void> { this.stops += 1 }
+      async writeActive(): Promise<number> { return 0 }
+      async writeResponse(): Promise<void> {}
+    }
+    const transport = new Transport()
+    const runtime = new PileRuntime({
+      pileCode: createPileCode('10000000000001'), pileType: 'AC',
+      gunCodes: [createGunCode('01')], transport, billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+    })
+    await Promise.all([runtime.start(), runtime.start()])
+    expect(transport.starts).toBe(1)
+    expect(transport.listenerCount('frame')).toBe(1)
+    await runtime.stop()
+    expect(transport.listenerCount('frame')).toBe(0)
+    await runtime.start()
+    expect(transport.starts).toBe(2)
+    expect(transport.listenerCount('frame')).toBe(1)
+    await Promise.all([runtime.stop(), runtime.stop()])
+    expect(transport.stops).toBe(2)
+    expect(transport.listenerCount('frame')).toBe(0)
+  })
+
+  it('continues domain charging offline and recovers active data before rate verification', async () => {
+    class Transport extends EventEmitter {
+      readonly writes: number[] = []
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> { this.writes.push(type); return this.writes.length - 1 }
+      async writeResponse(): Promise<void> {}
+    }
+    const transport = new Transport()
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport,
+      disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    const now = Date.now()
+    await gun.dispatch({ type: 'plugIn', now })
+    await gun.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 7), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await gun.dispatch({ type: 'enterCharging', now: now + 1 })
+    transport.emit('recovering', new Error('offline'))
+    expect(gun.gunState.phase).toBe('charging')
+    transport.writes.length = 0
+    transport.emit('online')
+    await vi.waitFor(() => expect(transport.writes.slice(0, 2)).toEqual([0x13, 0x05]))
+    await runtime.stop()
+  })
+
+  it('settles an active order with 0x83 under stop-immediately disconnect policy', async () => {
+    class Transport extends EventEmitter {
+      offline = false
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(): Promise<number> { if (this.offline) throw new Error('offline'); return 0 }
+      async writeResponse(): Promise<void> {}
+    }
+    const transport = new Transport()
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport,
+      now: () => now + 2,
+      disconnectPolicy: 'STOP_IMMEDIATELY', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    const now = Date.now()
+    await gun.dispatch({ type: 'plugIn', now })
+    await gun.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 8), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } }).catch(() => undefined)
+    await gun.dispatch({ type: 'enterCharging', now: now + 1 })
+    transport.offline = true
+    transport.emit('recovering', new Error('offline'))
+    await vi.waitFor(() => expect(gun.gunState.phase).toBe('idle'))
+    await vi.waitFor(() => expect([...runtime.billRetries.values()][0]?.bill.record.stopReason).toBe(0x83))
+    await runtime.stop()
+  })
+
   it('keeps remote and local starts gated until the billing model verifies', async () => {
     class Transport extends EventEmitter {
       readonly writes: Array<{ sequence: number; type: number; body: Buffer }> = []
@@ -509,7 +655,12 @@ describe('real-time scheduling', () => {
       sequence: 3, encryption: 0, type: 0x36,
       body: remoteStopRequestCodec.encode({ pileCode, gunCode: createGunCode('02') }),
     })
-    await vi.waitFor(() => expect(runtime.protocolEvents.filter(({ direction }) => direction === 'error').length).toBeGreaterThanOrEqual(2))
+    await vi.waitFor(() => expect(runtime.protocolEvents.filter(({ direction }) => direction === 'error').length).toBeGreaterThanOrEqual(1))
+    const wrongStop = transport.writes.find(({ sequence, type }) => sequence === 3 && type === 0x35)
+    expect(wrongStop).toBeDefined()
+    expect(remoteStopResponseCodec.decode(wrongStop!.body)).toMatchObject({
+      pileCode, gunCode: createGunCode('02'), result: 0, failureReason: 1,
+    })
     expect(runtime.billingModelValid).toBe(true)
 
     await runtime.plugIn(gunCode)
@@ -572,6 +723,44 @@ describe('real-time scheduling', () => {
     await vi.advanceTimersByTimeAsync(250)
     expect(runtime.snapshot()).toBeDefined()
     await runtime.stop()
+  })
+
+  it('delivers every protocol event to the sink while exposing a bounded owned ring', async () => {
+    class Transport extends EventEmitter {
+      readonly protocolFrameEvents = true
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(): Promise<number> { return 0 }
+      async writeResponse(): Promise<void> {}
+    }
+    const transport = new Transport()
+    const sinkEvents: unknown[] = []
+    const runtime = new PileRuntime({
+      pileCode: createPileCode('10000000000001'), pileType: 'AC',
+      gunCodes: [createGunCode('01')], transport, billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      protocolEventLimit: 3,
+      protocolEventSink: { append: (event) => void sinkEvents.push(event) },
+    })
+    for (let sequence = 0; sequence < 5; sequence += 1) {
+      transport.emit('protocolFrame', {
+        at: sequence, direction: 'tx', rawHex: `0${sequence}`, sequence,
+        type: MessageType.HEARTBEAT_REQUEST, crc: 'valid',
+      })
+    }
+    expect(sinkEvents).toHaveLength(5)
+    expect(runtime.protocolEvents.map(({ sequence }) => sequence)).toEqual([2, 3, 4])
+    const exposed = runtime.protocolEvents as unknown as Array<{ detail?: string }>
+    exposed[0]!.detail = 'mutated'
+    exposed.push({ detail: 'injected' })
+    expect(runtime.protocolEvents).toHaveLength(3)
+    expect(runtime.protocolEvents[0]?.detail).not.toBe('mutated')
   })
 
   it('records an online initialization write failure instead of leaking a rejected listener promise', async () => {

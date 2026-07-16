@@ -91,6 +91,7 @@ export type StopCause =
   | 'amount-target'
   | 'time-target'
   | 'platform-stop'
+  | 'disconnect'
 
 export type SupportedMessage =
   | { type: typeof MessageType.PILE_START_REQUEST; body: PileStartRequest }
@@ -309,6 +310,7 @@ export const GUN_STOP_REASON = {
   'amount-target': 0x43,
   'time-target': 0x44,
   'platform-stop': 0x40,
+  disconnect: 0x83,
 } as const satisfies Readonly<Record<StopCause, StopReason>>
 
 const ABNORMAL_STOPS = new Set<StopCause>([
@@ -318,6 +320,7 @@ const ABNORMAL_STOPS = new Set<StopCause>([
   'device-fault',
   'temperature',
   'electronic-lock',
+  'disconnect',
 ])
 
 function copyBuffer(value: Buffer): Buffer {

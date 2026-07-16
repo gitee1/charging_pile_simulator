@@ -74,8 +74,6 @@ export class GunRuntime {
   private readonly scheduler: RuntimeScheduler
   private running = false
   private cadenceCharging = false
-  private displayTransactionId?: string
-  private displayFault?: GunFault
   private billingEngine?: BillingEngine
   private billingAt?: number
   private state: GunState
@@ -112,21 +110,25 @@ export class GunRuntime {
   }
 
   stop(): void {
-    this.running = false
-    if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
-    this.periodicTimer = undefined
+    this.stopPeriodic()
     for (const timer of this.domainTimers.values()) this.scheduler.clear(timer)
     this.domainTimers.clear()
   }
 
+  stopPeriodic(): void {
+    this.running = false
+    if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
+    this.periodicTimer = undefined
+  }
+
   setCharging(charging: boolean, transactionId?: string): void {
     this.cadenceCharging = charging
-    this.displayTransactionId = transactionId ?? this.displayTransactionId
+    void transactionId
     if (this.running) this.schedulePeriodic()
   }
 
   setFault(fault?: GunFault): void {
-    this.displayFault = fault
+    void fault
   }
 
   updateBillingModel(model: BillingModel): void {
@@ -165,6 +167,14 @@ export class GunRuntime {
     return { type: MessageType.REALTIME_DATA, body: this.realtime() }
   }
 
+  dcDemandMessage(): Extract<PeriodicMessage, { type: typeof MessageType.BMS_DEMAND }> {
+    return { type: MessageType.BMS_DEMAND, body: this.bmsDemand() }
+  }
+
+  dcInformationMessage(): Extract<PeriodicMessage, { type: typeof MessageType.BMS_INFORMATION }> {
+    return { type: MessageType.BMS_INFORMATION, body: this.bmsInformation() }
+  }
+
   snapshot(): {
     readonly charging: boolean
     readonly transactionId?: string
@@ -172,9 +182,9 @@ export class GunRuntime {
     readonly phase: GunState['phase']
   } {
     return {
-      charging: this.cadenceCharging,
-      transactionId: this.displayTransactionId,
-      fault: this.displayFault,
+      charging: this.state.phase === 'charging',
+      transactionId: this.state.startAttempt?.transactionId.toString('hex'),
+      fault: this.state.fault,
       phase: this.state.phase,
     }
   }
@@ -210,6 +220,7 @@ export class GunRuntime {
 
   private async applyEffects(effects: readonly GunEffect[], responseSequence?: number): Promise<void> {
     const failures: Error[] = []
+    let billPersistenceSucceeded = true
     const localEffects = effects.filter((effect) => effect.type !== 'send')
     const sendEffects = effects.filter((effect): effect is Extract<GunEffect, { type: 'send' }> => effect.type === 'send')
     for (const effect of localEffects) {
@@ -238,6 +249,7 @@ export class GunRuntime {
           this.domainTimers.set(effect.timer, timer)
         }
       } catch (error) {
+        if (effect.type === 'persistBill') billPersistenceSucceeded = false
         const failure = asError(error)
         failures.push(failure)
         this.reportEffectFailure(effect.type, failure)
@@ -245,6 +257,7 @@ export class GunRuntime {
     }
     for (const effect of sendEffects) {
       try {
+        if (effect.message.type === MessageType.TRANSACTION_RECORD && !billPersistenceSucceeded) continue
         const passiveResponse = effect.message.type === MessageType.REMOTE_START_RESPONSE ||
           effect.message.type === MessageType.REMOTE_STOP_RESPONSE
         if (passiveResponse && responseSequence !== undefined && this.options.respond) {
@@ -292,7 +305,7 @@ export class GunRuntime {
       transactionId: this.transactionId(),
       pileCode: this.options.pileCode,
       gunCode: this.options.gunCode,
-      status: active ? 3 : this.displayFault ? 1 : 2,
+      status: active ? 3 : this.state.fault ? 1 : 2,
       gunAtHome: this.state.atHome ? 1 : 0,
       pluggedIn: this.state.pluggedIn ? 1 : 0,
       outputVoltageTenths: active ? (this.options.pileType === 'DC' ? 7_500 : 2_200) : 0,

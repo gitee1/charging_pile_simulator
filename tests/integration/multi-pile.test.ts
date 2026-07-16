@@ -102,6 +102,59 @@ describe('multiple pile manager', () => {
     await manager.stopAll()
   })
 
+  it('serializes stop then replacement start for the same pile', async () => {
+    const events: string[] = []
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((resolve) => { releaseStop = resolve })
+    let generation = 0
+    const manager = new RuntimeManager({
+      create: () => {
+        const current = ++generation
+        return {
+          start: async () => void events.push(`start-${current}`),
+          stop: async () => {
+            events.push(`stop-begin-${current}`)
+            await stopGate
+            events.push(`stop-end-${current}`)
+          },
+        }
+      },
+    })
+    await manager.start('same')
+    const stopping = manager.stop('same')
+    await vi.waitFor(() => expect(events).toContain('stop-begin-1'))
+    const restarting = manager.start('same')
+    await Promise.resolve()
+    expect(events).not.toContain('start-2')
+    releaseStop()
+    await Promise.all([stopping, restarting])
+    expect(events).toEqual(['start-1', 'stop-begin-1', 'stop-end-1', 'start-2'])
+    await manager.stopAll()
+  })
+
+  it('rejects new starts during stopAll and returns with no live runtimes', async () => {
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((resolve) => { releaseStop = resolve })
+    const events: string[] = []
+    const manager = new RuntimeManager({
+      create: (id) => ({
+        start: async () => void events.push(`start-${id}`),
+        stop: async () => {
+          events.push(`stop-${id}`)
+          if (id === 'old') await stopGate
+        },
+      }),
+    })
+    await manager.start('old')
+    const stoppingAll = manager.stopAll()
+    await vi.waitFor(() => expect(events).toContain('stop-old'))
+    await expect(manager.start('new')).rejects.toThrow('shutting down')
+    expect(events).not.toContain('start-new')
+    releaseStop()
+    await stoppingAll
+    expect(manager.size).toBe(0)
+  })
+
   it('publishes bounded snapshots and cancels the publisher when a pile stops', async () => {
     vi.useFakeTimers()
     const snapshots: Array<{ id: string; value: unknown }> = []
@@ -126,6 +179,30 @@ describe('multiple pile manager', () => {
     await vi.advanceTimersByTimeAsync(500)
     expect(snapshots).toHaveLength(1)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('contains snapshot observer failures and keeps publishing', async () => {
+    vi.useFakeTimers()
+    let snapshots = 0
+    const observerErrors: unknown[] = []
+    const manager = new RuntimeManager({
+      snapshotIntervalMs: 10,
+      onSnapshot: () => {
+        snapshots += 1
+        throw new Error('renderer gone')
+      },
+      onObserverError: (error) => observerErrors.push(error),
+      create: () => ({
+        start: async () => undefined,
+        stop: async () => undefined,
+        snapshot: () => ({ online: true }),
+      }),
+    })
+    await manager.start('pile')
+    await vi.advanceTimersByTimeAsync(30)
+    expect(snapshots).toBe(3)
+    expect(observerErrors).toHaveLength(3)
+    await manager.stopAll()
   })
 
   it('isolates a dropped pile, a malformed pile, and a healthy pile using real runtimes', async () => {
@@ -170,7 +247,7 @@ describe('multiple pile manager', () => {
       expect(finalErrors[1]).toBeGreaterThan(baselineErrors[1])
       expect(finalErrors[2]).toBe(baselineErrors[2])
       expect(runtimes[1]!.protocolEvents).toContainEqual(expect.objectContaining({
-        direction: 'in', crc: 'invalid', rawHex: '670102', detail: 'BAD_START',
+        direction: 'in', crc: 'not-checked', rawHex: '670102', detail: 'BAD_START',
       }))
       expect(clients.map(({ state }) => state)).toEqual(['online', 'online', 'online'])
       expect(platform.frames.filter(({ type, body }) =>
