@@ -73,6 +73,73 @@ function meteredSnapshot(state: GunState, now: number): BillingSnapshot {
 }
 
 describe('gun isolation', () => {
+  it.each([
+    ['AC', 0x35],
+    ['DC', 0x21],
+    ['DC', 0x19],
+    ['AC', 0x13],
+  ] as const)('keeps a %s bill durable when the stop flow starts failing at 0x%s', async (pileType, failureType) => {
+    class FailingTransport extends EventEmitter implements PileTransport {
+      readonly writes: number[] = []
+      failing = false
+      armed = false
+      async start(): Promise<void> { this.emit('online') }
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> {
+        this.writes.push(type)
+        if (this.armed && type === failureType) this.failing = true
+        if (this.failing) throw new Error(`offline at 0x${type.toString(16)}`)
+        return this.writes.length - 1
+      }
+      async writeResponse(_sequence: number, type: number): Promise<void> {
+        this.writes.push(type)
+        if (this.armed && type === failureType) this.failing = true
+        if (this.failing) throw new Error(`offline at 0x${type.toString(16)}`)
+      }
+    }
+    const pileCode = createPileCode('10000000000009')
+    const gunCode = createGunCode('01')
+    const transactionId = Buffer.from('99999999999999999999999999999999', 'hex')
+    const transport = new FailingTransport()
+    const runtime = new PileRuntime({ pileCode, pileType, gunCodes: [gunCode], transport, billingModel: model })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 1, encryption: 0, type: 0x06,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    transport.emit('frame', {
+      sequence: 2, encryption: 0, type: 0x34,
+      body: remoteStartRequestCodec.encode({
+        transactionId, pileCode, gunCode, logicalCard: '0000000000000001' as never,
+        physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      }),
+    })
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
+    expect(await runtime.enterCharging(gunCode)).toBe(true)
+    transport.armed = true
+    transport.emit('frame', {
+      sequence: 3, encryption: 0, type: 0x36,
+      body: remoteStopRequestCodec.encode({ pileCode, gunCode }),
+    })
+
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle'))
+    const retry = runtime.billRetries.get(transactionId.toString('hex'))
+    expect(retry).toBeDefined()
+    expect(retry?.automaticAttempts).toBe(0)
+    await vi.waitFor(() => expect(runtime.protocolEvents.some(({ direction, detail }) =>
+      direction === 'error' && detail?.includes('offline at'))).toBe(true))
+
+    transport.failing = false
+    transport.armed = false
+    transport.emit('recovering', new Error('test reconnect'))
+    transport.emit('online')
+    await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))?.automaticAttempts).toBe(1))
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(2)
+    await runtime.stop()
+  })
+
   it('settles a live remote TCP stop with one nonzero billing snapshot shared by 0x13 and 0x3B', async () => {
     const platform = new FakePlatform()
     let now = Date.parse('2026-01-01T00:00:00.000Z')

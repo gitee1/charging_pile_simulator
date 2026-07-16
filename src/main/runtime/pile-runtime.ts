@@ -26,7 +26,7 @@ import {
   type PileCode,
 } from '../../core/protocol/messages'
 import { TcpClient, type TcpProtocolFrameEvent } from '../network/tcp-client'
-import { GunRuntime, type PeriodicMessage } from './gun-runtime'
+import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   readonly protocolFrameEvents?: boolean
@@ -50,6 +50,7 @@ export interface PileRuntimeOptions {
   readonly chargingPowerWatts?: bigint
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
+  readonly scheduler?: RuntimeScheduler
 }
 
 export interface ProtocolRuntimeEvent {
@@ -68,8 +69,9 @@ export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
   readonly protocolEvents: ProtocolRuntimeEvent[] = []
   readonly billRetries = new Map<string, BillRetryState>()
-  private readonly billTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly billTimers = new Map<string, unknown>()
   private readonly transport: PileTransport
+  private readonly scheduler: RuntimeScheduler
   private modelRequestOutstanding = false
   private started = false
   private lastSnapshotAt = 0
@@ -102,6 +104,10 @@ export class PileRuntime {
     if (options.gunCodes.length < 1 || options.gunCodes.length > 8) {
       throw new RangeError('A pile must have from one to eight guns')
     }
+    this.scheduler = options.scheduler ?? {
+      set: (callback, delayMs) => setTimeout(callback, delayMs),
+      clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    }
     this.transport = options.transport ?? new TcpClient({
       host: options.host ?? '127.0.0.1',
       port: options.port ?? 0,
@@ -120,6 +126,7 @@ export class PileRuntime {
         chargingPowerWatts: options.chargingPowerWatts,
         billingSpeed: options.billingSpeed,
         batteryCapacityWh: options.batteryCapacityWh,
+        scheduler: this.scheduler,
         send: (message) => this.send(message),
         respond: (sequence, message) => this.writeResponse(sequence, message),
         onBill: (bill) => this.persistAndSendBill(bill),
@@ -154,7 +161,7 @@ export class PileRuntime {
     if (!this.started) return
     this.started = false
     for (const gun of this.guns.values()) gun.stop()
-    for (const timer of this.billTimers.values()) clearTimeout(timer)
+    for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()
     this.transport.off('frame', this.onFrameListener)
     this.transport.off('online', this.onOnlineListener)
@@ -432,15 +439,17 @@ export class PileRuntime {
   private commitBillTransition(previous: BillRetryState, transition: ReturnType<typeof advanceBillRetry>): void {
     this.billRetries.set(previous.transactionKey, transition.state)
     const timer = this.billTimers.get(previous.transactionKey)
-    if (timer) clearTimeout(timer)
+    if (timer !== undefined) this.scheduler.clear(timer)
     const schedule = transition.effects.find((effect) => effect.type === 'schedule')
     if (schedule) this.restoreBill(transition.state)
   }
 
   private restoreBill(state: BillRetryState): void {
     if (state.status !== 'pending' || state.nextRetryAt === undefined) return
-    const timer = setTimeout(() => void this.sendBill(this.billRetries.get(state.transactionKey) ?? state),
-      Math.max(0, state.nextRetryAt - this.now()))
+    const timer = this.scheduler.set(
+      () => void this.sendBill(this.billRetries.get(state.transactionKey) ?? state),
+      Math.max(0, state.nextRetryAt - this.now()),
+    )
     this.billTimers.set(state.transactionKey, timer)
   }
 

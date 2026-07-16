@@ -20,6 +20,156 @@ afterEach(() => {
 })
 
 describe('real-time scheduling', () => {
+  it('preserves state and diagnostics when local bill persistence itself fails', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const events: string[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      send: async () => undefined,
+      onBill: async () => { throw new Error('disk unavailable') },
+      onEvent: ({ event }) => events.push(`${event.kind}:${event.detail ?? ''}`),
+    })
+    await runtime.dispatch({ type: 'plugIn', now: Date.now() })
+    await runtime.dispatch({
+      type: 'remoteStart', now: Date.now(), request: {
+        transactionId: Buffer.from('11111111111111111111111111111111', 'hex'),
+        pileCode, gunCode, logicalCard: '0000000000000001' as never,
+        physicalCard: Buffer.alloc(8), balance: 1_000n,
+      },
+    })
+    await runtime.dispatch({ type: 'enterCharging', now: Date.now() })
+
+    await expect(runtime.dispatch({ type: 'localStop', now: Date.now() + 1 })).rejects.toThrow('disk unavailable')
+    expect(runtime.gunState.phase).toBe('idle')
+    expect(events).toContain('effect-application-failed:persistBill: disk unavailable')
+  })
+
+  it('drives startup, auth, unplugged, and settlement deadlines from one injected clock and scheduler', async () => {
+    class ManualScheduler {
+      now = Date.parse('2037-04-05T06:07:08.000Z')
+      fired = 0
+      private next = 1
+      private readonly tasks = new Map<number, { dueAt: number; callback: () => void }>()
+      private readonly cleared: Array<() => void> = []
+      readonly api = {
+        set: (callback: () => void, delayMs: number): unknown => {
+          const handle = this.next++
+          this.tasks.set(handle, { dueAt: this.now + delayMs, callback })
+          return handle
+        },
+        clear: (handle: unknown): void => {
+          const task = this.tasks.get(handle as number)
+          if (task) this.cleared.push(task.callback)
+          this.tasks.delete(handle as number)
+        },
+      }
+      async advanceTo(target: number): Promise<void> {
+        this.now = target
+        const due = [...this.tasks.entries()].filter(([, task]) => task.dueAt <= target)
+        for (const [handle, task] of due) {
+          this.tasks.delete(handle)
+          this.fired += 1
+          task.callback()
+        }
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+      async fireLastCleared(): Promise<void> {
+        this.cleared.at(-1)?.()
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+    }
+    const model = {
+      modelCode: '0001' as never,
+      sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+      peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+      flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+      valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+      lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+    }
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const request = (transactionByte: number) => ({
+      transactionId: Buffer.alloc(16, transactionByte), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    })
+    const create = () => {
+      const scheduler = new ManualScheduler()
+      const runtime = new GunRuntime({
+        pileCode, gunCode, pileType: 'AC', billingModel: model,
+        now: () => scheduler.now, scheduler: scheduler.api,
+        send: async () => undefined,
+      })
+      return { scheduler, runtime }
+    }
+
+    const startup = create()
+    await startup.runtime.dispatch({ type: 'plugIn', now: startup.scheduler.now })
+    await startup.runtime.dispatch({ type: 'remoteStart', now: startup.scheduler.now, request: request(1) })
+    await startup.scheduler.advanceTo(startup.scheduler.now + 89_999)
+    expect(startup.runtime.gunState.phase).toBe('starting')
+    await startup.scheduler.advanceTo(startup.scheduler.now + 1)
+    await vi.waitFor(() => expect(startup.runtime.gunState.phase).toBe('idle'))
+    expect(startup.scheduler.fired).toBe(1)
+
+    const auth = create()
+    await auth.runtime.dispatch({ type: 'plugIn', now: auth.scheduler.now })
+    await auth.runtime.dispatch({ type: 'beginAuthorization', now: auth.scheduler.now, method: 'card', request: {
+      pileCode, gunCode, startMethod: 1, passwordRequired: 0, physicalCard: Buffer.alloc(8),
+      passwordMd5: Buffer.alloc(16), vin: '',
+    } })
+    await auth.scheduler.advanceTo(auth.scheduler.now + 29_999)
+    expect(auth.runtime.gunState.authAttempt).toBeDefined()
+    await auth.scheduler.advanceTo(auth.scheduler.now + 1)
+    await vi.waitFor(() => expect(auth.runtime.gunState.authAttempt).toBeUndefined())
+    expect(auth.scheduler.fired).toBe(1)
+
+    const unplugged = create()
+    await unplugged.runtime.dispatch({ type: 'remoteStart', now: unplugged.scheduler.now, request: request(2) })
+    await unplugged.scheduler.advanceTo(unplugged.scheduler.now + 59_999)
+    expect(unplugged.runtime.gunState.phase).toBe('waiting-for-plug')
+    await unplugged.scheduler.advanceTo(unplugged.scheduler.now + 1)
+    await vi.waitFor(() => expect(unplugged.runtime.gunState.phase).toBe('idle'))
+    expect(unplugged.scheduler.fired).toBe(1)
+
+    const settlement = create()
+    await settlement.runtime.dispatch({ type: 'plugIn', now: settlement.scheduler.now })
+    await settlement.runtime.dispatch({ type: 'remoteStart', now: settlement.scheduler.now, request: request(3) })
+    await settlement.runtime.dispatch({ type: 'enterCharging', now: settlement.scheduler.now })
+    const stale = settlement.runtime.gunState.startAttempt!.snapshot
+    settlement.scheduler.now += 1_000
+    await settlement.runtime.dispatch({ type: 'localStop', now: settlement.scheduler.now, snapshot: stale })
+    expect(settlement.runtime.gunState.phase).toBe('settlement-pending')
+    await settlement.scheduler.advanceTo(settlement.scheduler.now + 29_999)
+    expect(settlement.runtime.gunState.phase).toBe('settlement-pending')
+    await settlement.scheduler.advanceTo(settlement.scheduler.now + 1)
+    await vi.waitFor(() => expect(settlement.runtime.gunState.phase).toBe('idle'))
+    expect(settlement.scheduler.fired).toBe(1)
+    await settlement.scheduler.advanceTo(settlement.scheduler.now + 60_000)
+    expect(settlement.scheduler.fired).toBe(1)
+
+    const cancelled = create()
+    const originalStart = cancelled.scheduler.now
+    await cancelled.runtime.dispatch({ type: 'remoteStart', now: originalStart, request: request(4) })
+    cancelled.scheduler.now += 10_000
+    await cancelled.runtime.dispatch({ type: 'plugIn', now: cancelled.scheduler.now })
+    expect(cancelled.runtime.gunState.phase).toBe('starting')
+    cancelled.scheduler.now = originalStart + 60_000
+    await cancelled.scheduler.fireLastCleared()
+    expect(cancelled.runtime.gunState.phase).toBe('starting')
+    expect(cancelled.scheduler.fired).toBe(0)
+    cancelled.runtime.stop()
+  })
+
   it('uses five minutes while idle and fifteen seconds while charging', async () => {
     vi.useFakeTimers()
     const sent: number[] = []
@@ -173,6 +323,7 @@ describe('real-time scheduling', () => {
   })
 
   it('reuses platform request sequences for valid remote start and stop responses', async () => {
+    let now = Date.parse('2031-02-03T04:05:06.000Z')
     class Transport extends EventEmitter {
       readonly writes: Array<{ sequence: number; type: number; body: Buffer; active: boolean }> = []
       private nextActive = 0
@@ -198,14 +349,16 @@ describe('real-time scheduling', () => {
       valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
       lossPercent: 0 as never, periods: Array(48).fill(0) as never,
     }
-    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model })
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model,
+      now: () => now,
+    })
     await runtime.start()
     transport.emit('frame', {
       sequence: 90, encryption: 0, type: 0x06,
       body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
     })
-    const gun = runtime.guns.get(gunCode)!
-    await gun.dispatch({ type: 'plugIn', now: Date.now() })
+    await runtime.plugIn(gunCode)
     const activeBeforeStart = transport.writes.filter(({ active }) => active).length
     transport.emit('frame', {
       sequence: 700,
@@ -224,7 +377,9 @@ describe('real-time scheduling', () => {
     expect(transport.writes.find(({ type }) => type === 0x33)).toMatchObject({ sequence: 700, active: false })
     expect(transport.writes.filter(({ active }) => active).length).toBe(activeBeforeStart)
 
-    await gun.dispatch({ type: 'enterCharging', now: Date.now() + 1 })
+    now += 1
+    await runtime.enterCharging(gunCode)
+    now += 1_000
     const writesBeforeStop = transport.writes.length
     transport.emit('frame', {
       sequence: 701,
@@ -234,7 +389,8 @@ describe('real-time scheduling', () => {
     })
     await vi.waitFor(() => expect(transport.writes.some(({ type }) => type === 0x35)).toBe(true))
     expect(transport.writes.find(({ type }) => type === 0x35)).toMatchObject({ sequence: 701, active: false })
-    await vi.waitFor(() => expect(transport.writes.slice(writesBeforeStop).map(({ type }) => type)).toEqual([0x35, 0x13, 0x3b]))
+    await vi.waitFor(() => expect([...runtime.billRetries.values()][0]?.automaticAttempts).toBe(1))
+    expect(transport.writes.slice(writesBeforeStop).map(({ type }) => type)).toEqual([0x35, 0x13, 0x3b])
     await runtime.stop()
   })
 

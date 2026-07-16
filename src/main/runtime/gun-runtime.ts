@@ -29,6 +29,11 @@ export type PeriodicMessage =
   | { readonly type: typeof MessageType.BMS_DEMAND; readonly body: BmsDemand }
   | { readonly type: typeof MessageType.BMS_INFORMATION; readonly body: BmsInformation }
 
+export interface RuntimeScheduler {
+  set(callback: () => void, delayMs: number): unknown
+  clear(handle: unknown): void
+}
+
 export interface GunRuntimeOptions {
   readonly pileCode: PileCode
   readonly gunCode: GunCode
@@ -44,6 +49,7 @@ export interface GunRuntimeOptions {
   readonly chargingPowerWatts?: bigint
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
+  readonly scheduler?: RuntimeScheduler
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -63,8 +69,9 @@ const HARDWARE_OK: HardwareFaults = {
 }
 
 export class GunRuntime {
-  private periodicTimer?: ReturnType<typeof setTimeout>
-  private readonly domainTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private periodicTimer?: unknown
+  private readonly domainTimers = new Map<string, unknown>()
+  private readonly scheduler: RuntimeScheduler
   private running = false
   private cadenceCharging = false
   private displayTransactionId?: string
@@ -74,6 +81,10 @@ export class GunRuntime {
   private state: GunState
 
   constructor(private readonly options: GunRuntimeOptions) {
+    this.scheduler = options.scheduler ?? {
+      set: (callback, delayMs) => setTimeout(callback, delayMs),
+      clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    }
     this.state = createInitialGunState({
       pileCode: options.pileCode,
       gunCode: options.gunCode,
@@ -102,9 +113,9 @@ export class GunRuntime {
 
   stop(): void {
     this.running = false
-    if (this.periodicTimer) clearTimeout(this.periodicTimer)
+    if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     this.periodicTimer = undefined
-    for (const timer of this.domainTimers.values()) clearTimeout(timer)
+    for (const timer of this.domainTimers.values()) this.scheduler.clear(timer)
     this.domainTimers.clear()
   }
 
@@ -135,10 +146,13 @@ export class GunRuntime {
     }
     this.cadenceCharging = this.state.phase === 'charging'
     if (this.running) this.schedulePeriodic()
-    await this.applyEffects(transition.effects, responseSequence)
-    if (previousPhase === 'charging' && this.state.phase !== 'charging') {
-      this.billingEngine = undefined
-      this.billingAt = undefined
+    try {
+      await this.applyEffects(transition.effects, responseSequence)
+    } finally {
+      if (previousPhase === 'charging' && this.state.phase !== 'charging') {
+        this.billingEngine = undefined
+        this.billingAt = undefined
+      }
     }
     return transition.accepted
   }
@@ -166,10 +180,10 @@ export class GunRuntime {
   }
 
   private schedulePeriodic(): void {
-    if (this.periodicTimer) clearTimeout(this.periodicTimer)
+    if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     if (!this.running) return
     const delay = this.cadenceCharging ? 15_000 : 300_000
-    this.periodicTimer = setTimeout(() => void this.periodicTick(), delay)
+    this.periodicTimer = this.scheduler.set(() => void this.periodicTick(), delay)
   }
 
   private async periodicTick(): Promise<void> {
@@ -185,7 +199,7 @@ export class GunRuntime {
         type: 'event',
         event: {
           kind: 'periodic-send-failed',
-          at: Date.now(),
+          at: this.now(),
           detail: error instanceof Error ? error.message : String(error),
         },
       })
@@ -195,8 +209,41 @@ export class GunRuntime {
   }
 
   private async applyEffects(effects: readonly GunEffect[], responseSequence?: number): Promise<void> {
-    for (const effect of effects) {
-      if (effect.type === 'send') {
+    const failures: Error[] = []
+    const localEffects = effects.filter((effect) => effect.type !== 'send')
+    const sendEffects = effects.filter((effect): effect is Extract<GunEffect, { type: 'send' }> => effect.type === 'send')
+    for (const effect of localEffects) {
+      try {
+        if (effect.type === 'persistBill') await this.options.onBill?.(effect.bill)
+        else if (effect.type === 'event') this.options.onEvent?.(effect)
+        else if (effect.type === 'cancel') {
+          const timer = this.domainTimers.get(effect.timer)
+          if (timer !== undefined) this.scheduler.clear(timer)
+          this.domainTimers.delete(effect.timer)
+        } else {
+          const existing = this.domainTimers.get(effect.timer)
+          if (existing !== undefined) this.scheduler.clear(existing)
+          const delay = Math.max(0, effect.dueAt - this.now())
+          const timer = this.scheduler.set(() => {
+            this.domainTimers.delete(effect.timer)
+            void this.dispatch({
+              type: 'timerFired',
+              now: this.now(),
+              timer: effect.timer,
+              token: effect.token,
+              dueAt: effect.dueAt,
+            }).catch((error: unknown) => this.reportEffectFailure('timerFired', error))
+          }, delay)
+          this.domainTimers.set(effect.timer, timer)
+        }
+      } catch (error) {
+        const failure = asError(error)
+        failures.push(failure)
+        this.reportEffectFailure(effect.type, failure)
+      }
+    }
+    for (const effect of sendEffects) {
+      try {
         const passiveResponse = effect.message.type === MessageType.REMOTE_START_RESPONSE ||
           effect.message.type === MessageType.REMOTE_STOP_RESPONSE
         if (passiveResponse && responseSequence !== undefined && this.options.respond) {
@@ -204,29 +251,29 @@ export class GunRuntime {
         } else {
           await this.options.send(effect.message)
         }
+      } catch (error) {
+        const failure = asError(error)
+        failures.push(failure)
+        this.reportEffectFailure(`send-0x${effect.message.type.toString(16)}`, failure)
       }
-      else if (effect.type === 'persistBill') await this.options.onBill?.(effect.bill)
-      else if (effect.type === 'event') this.options.onEvent?.(effect)
-      else if (effect.type === 'cancel') {
-        const timer = this.domainTimers.get(effect.timer)
-        if (timer) clearTimeout(timer)
-        this.domainTimers.delete(effect.timer)
-      } else {
-        const existing = this.domainTimers.get(effect.timer)
-        if (existing) clearTimeout(existing)
-        const delay = Math.max(0, effect.dueAt - Date.now())
-        const timer = setTimeout(() => {
-          this.domainTimers.delete(effect.timer)
-          void this.dispatch({
-            type: 'timerFired',
-            now: Date.now(),
-            timer: effect.timer,
-            token: effect.token,
-            dueAt: effect.dueAt,
-          })
-        }, delay)
-        this.domainTimers.set(effect.timer, timer)
-      }
+    }
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, 'Multiple gun runtime effects failed')
+  }
+
+  private reportEffectFailure(effect: string, error: unknown): void {
+    const failure = asError(error)
+    try {
+      this.options.onEvent?.({
+        type: 'event',
+        event: {
+          kind: 'effect-application-failed',
+          at: this.now(),
+          detail: `${effect}: ${failure.message}`,
+        },
+      })
+    } catch {
+      // A diagnostic listener must not hide the original effect failure.
     }
   }
 
@@ -342,6 +389,10 @@ export class GunRuntime {
       insulationStatus: 0, outputConnectorStatus: 0, chargingPermission: 0,
     }
   }
+}
+
+function asError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value))
 }
 
 function defaultDcProfile(): DcProtocolProfile {
