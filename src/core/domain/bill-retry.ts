@@ -1,0 +1,469 @@
+import { copyBillingModel, type BillingModel } from "../billing/model";
+import {
+  createLossPercent,
+  createModelCode,
+  createRawRate,
+  MessageType,
+  transactionRecordCodec,
+  type PeriodValue,
+} from "../protocol/messages";
+import type {
+  BillRecord,
+  BusinessEvent,
+  SupportedMessage,
+} from "./gun-machine";
+
+export type BillRetryStrategy =
+  "THIRTY_SECOND_THREE_RETRIES" | "FIVE_MINUTE_ONE_RETRY" | "COMBINED";
+
+export type BillRetryStatus =
+  "pending" | "confirmed" | "rejected" | "exhausted";
+
+export interface BillConfirmation {
+  readonly result: 0 | 1;
+  readonly at: number;
+}
+
+export interface BillRetryState {
+  readonly transactionKey: string;
+  readonly bill: BillRecord;
+  readonly strategy: BillRetryStrategy;
+  readonly status: BillRetryStatus;
+  readonly automaticAttempts: number;
+  readonly manualAttempts: number;
+  readonly firstSendDeadlineAt: number;
+  readonly firstSentAt?: number;
+  readonly lastSentAt?: number;
+  readonly nextRetryAt?: number;
+  readonly lastWriteFailureAt?: number;
+  readonly confirmation?: BillConfirmation;
+  readonly events: readonly BusinessEvent[];
+}
+
+export type BillRetryEvent =
+  | { readonly type: "automaticSendDue"; readonly now: number }
+  | { readonly type: "restore"; readonly now: number }
+  | {
+      readonly type: "writeSucceeded";
+      readonly now: number;
+      readonly mode: "automatic" | "manual";
+    }
+  | {
+      readonly type: "writeFailed";
+      readonly now: number;
+      readonly mode: "automatic" | "manual";
+      readonly reason: string;
+    }
+  | {
+      readonly type: "confirmation";
+      readonly now: number;
+      readonly result: 0 | 1;
+    }
+  | { readonly type: "manualResend"; readonly now: number };
+
+export type BillRetryEffect =
+  | {
+      readonly type: "send";
+      readonly transactionKey: string;
+      readonly message: Extract<
+        SupportedMessage,
+        { type: typeof MessageType.TRANSACTION_RECORD }
+      >;
+      readonly mode: "automatic" | "manual";
+    }
+  | {
+      readonly type: "schedule";
+      readonly transactionKey: string;
+      readonly dueAt: number;
+    }
+  | { readonly type: "cancel"; readonly transactionKey: string }
+  | { readonly type: "persist"; readonly state: BillRetryState }
+  | { readonly type: "event"; readonly event: BusinessEvent };
+
+export interface BillRetryTransition {
+  readonly state: BillRetryState;
+  readonly effects: readonly BillRetryEffect[];
+}
+
+const AUTOMATIC_LIMIT: Readonly<Record<BillRetryStrategy, number>> = {
+  THIRTY_SECOND_THREE_RETRIES: 4,
+  FIVE_MINUTE_ONE_RETRY: 2,
+  COMBINED: 5,
+};
+
+function ownBill(bill: BillRecord): BillRecord {
+  return {
+    createdAt: bill.createdAt,
+    clockOffsetMs: bill.clockOffsetMs,
+    model: copyBillingModel(bill.model),
+    record: transactionRecordCodec.decode(
+      transactionRecordCodec.encode(bill.record),
+    ),
+  };
+}
+
+function ownState(state: BillRetryState): BillRetryState {
+  return {
+    ...state,
+    bill: ownBill(state.bill),
+    confirmation: state.confirmation ? { ...state.confirmation } : undefined,
+    events: state.events.map((event) => ({ ...event })),
+  };
+}
+
+function transition(
+  state: BillRetryState,
+  effects: readonly BillRetryEffect[] = [],
+): BillRetryTransition {
+  const owned = ownState(state);
+  return {
+    state: owned,
+    effects: effects.map((effect) =>
+      effect.type === "persist"
+        ? { type: "persist", state: owned }
+        : effect.type === "send"
+          ? {
+              ...effect,
+              message: {
+                type: effect.message.type,
+                body: transactionRecordCodec.decode(
+                  transactionRecordCodec.encode(effect.message.body),
+                ),
+              },
+            }
+          : effect.type === "event"
+            ? { type: "event", event: { ...effect.event } }
+            : { ...effect },
+    ),
+  };
+}
+
+function event(kind: string, at: number, detail?: string): BusinessEvent {
+  return detail === undefined ? { kind, at } : { kind, at, detail };
+}
+
+function appendEvent(
+  state: BillRetryState,
+  entry: BusinessEvent,
+): BillRetryState {
+  return { ...state, events: [...state.events, entry] };
+}
+
+function sendEffect(
+  state: BillRetryState,
+  mode: "automatic" | "manual",
+): BillRetryEffect {
+  return {
+    type: "send",
+    transactionKey: state.transactionKey,
+    mode,
+    message: { type: MessageType.TRANSACTION_RECORD, body: state.bill.record },
+  };
+}
+
+function nextDelay(
+  strategy: BillRetryStrategy,
+  completedAttempts: number,
+): number | undefined {
+  if (completedAttempts >= AUTOMATIC_LIMIT[strategy]) return undefined;
+  if (strategy === "FIVE_MINUTE_ONE_RETRY") return 300_000;
+  if (strategy === "COMBINED" && completedAttempts === 4) return 210_000;
+  return 30_000;
+}
+
+export function createBillRetryState(
+  bill: BillRecord,
+  strategy: BillRetryStrategy,
+): BillRetryState {
+  const ownedBill = ownBill(bill);
+  return ownState({
+    transactionKey: ownedBill.record.transactionId.toString("hex"),
+    bill: ownedBill,
+    strategy,
+    status: "pending",
+    automaticAttempts: 0,
+    manualAttempts: 0,
+    firstSendDeadlineAt: ownedBill.createdAt + 30_000,
+    nextRetryAt: ownedBill.createdAt,
+    events: [],
+  });
+}
+
+export function advanceBillRetry(
+  stateInput: BillRetryState,
+  input: BillRetryEvent,
+): BillRetryTransition {
+  const state = ownState(stateInput);
+  if (input.type === "automaticSendDue") {
+    if (
+      state.status !== "pending" ||
+      state.nextRetryAt === undefined ||
+      input.now < state.nextRetryAt
+    )
+      return transition(state);
+    return transition(state, [sendEffect(state, "automatic")]);
+  }
+
+  if (input.type === "restore") {
+    if (
+      state.status === "pending" &&
+      state.nextRetryAt !== undefined &&
+      input.now < state.nextRetryAt
+    ) {
+      return transition(state, [
+        {
+          type: "schedule",
+          transactionKey: state.transactionKey,
+          dueAt: state.nextRetryAt,
+        },
+      ]);
+    }
+    return transition(state);
+  }
+
+  if (input.type === "writeFailed") {
+    const entry = event(
+      "bill-write-failed",
+      input.now,
+      `${input.mode}:${input.reason}`,
+    );
+    const next = appendEvent(
+      { ...state, lastWriteFailureAt: input.now },
+      entry,
+    );
+    return transition(next, [
+      { type: "persist", state: next },
+      { type: "event", event: entry },
+    ]);
+  }
+
+  if (input.type === "manualResend") {
+    const entry = event("manual-bill-resend", input.now);
+    const next = appendEvent(
+      { ...state, manualAttempts: state.manualAttempts + 1 },
+      entry,
+    );
+    return transition(next, [
+      sendEffect(next, "manual"),
+      { type: "persist", state: next },
+      { type: "event", event: entry },
+    ]);
+  }
+
+  if (input.type === "writeSucceeded") {
+    if (input.mode === "manual") {
+      const entry = event("manual-bill-write-succeeded", input.now);
+      const next = appendEvent({ ...state, lastSentAt: input.now }, entry);
+      return transition(next, [
+        { type: "persist", state: next },
+        { type: "event", event: entry },
+      ]);
+    }
+    if (state.status !== "pending") return transition(state);
+    const automaticAttempts = state.automaticAttempts + 1;
+    const delay = nextDelay(state.strategy, automaticAttempts);
+    const exhausted = delay === undefined;
+    const entry = event(
+      exhausted ? "automatic-exhausted" : "automatic-bill-write-succeeded",
+      input.now,
+    );
+    const next = appendEvent(
+      {
+        ...state,
+        automaticAttempts,
+        firstSentAt: state.firstSentAt ?? input.now,
+        lastSentAt: input.now,
+        nextRetryAt: delay === undefined ? undefined : input.now + delay,
+        status: exhausted ? "exhausted" : "pending",
+        lastWriteFailureAt: undefined,
+      },
+      entry,
+    );
+    const effects: BillRetryEffect[] = [{ type: "persist", state: next }];
+    if (next.nextRetryAt !== undefined)
+      effects.push({
+        type: "schedule",
+        transactionKey: next.transactionKey,
+        dueAt: next.nextRetryAt,
+      });
+    else effects.push({ type: "cancel", transactionKey: next.transactionKey });
+    effects.push({ type: "event", event: entry });
+    return transition(next, effects);
+  }
+
+  if (state.status === "confirmed") {
+    const entry = event(
+      "duplicate-confirmation",
+      input.now,
+      `result:${input.result}`,
+    );
+    const next = appendEvent(state, entry);
+    return transition(next, [
+      { type: "persist", state: next },
+      { type: "event", event: entry },
+    ]);
+  }
+  if (state.status === "rejected") {
+    const entry = event(
+      "confirmation-after-rejection",
+      input.now,
+      `result:${input.result}`,
+    );
+    const next = appendEvent(state, entry);
+    return transition(next, [
+      { type: "persist", state: next },
+      { type: "event", event: entry },
+    ]);
+  }
+  const kind = input.result === 1 ? "bill-confirmed" : "bill-rejected";
+  const entry = event(kind, input.now);
+  const next = appendEvent(
+    {
+      ...state,
+      status: input.result === 1 ? "confirmed" : "rejected",
+      confirmation: { result: input.result, at: input.now },
+      nextRetryAt: undefined,
+    },
+    entry,
+  );
+  return transition(next, [
+    { type: "cancel", transactionKey: next.transactionKey },
+    { type: "persist", state: next },
+    { type: "event", event: entry },
+  ]);
+}
+
+interface SerializedBillingModel {
+  readonly modelCode: string;
+  readonly rates: readonly string[];
+  readonly lossPercent: number;
+  readonly periods: readonly number[];
+}
+
+export interface SerializedBillRetryState {
+  readonly schemaVersion: 1;
+  readonly transactionKey: string;
+  readonly bill: {
+    readonly createdAt: number;
+    readonly clockOffsetMs: number;
+    readonly transactionBodyHex: string;
+    readonly model: SerializedBillingModel;
+  };
+  readonly retry: Omit<
+    BillRetryState,
+    "transactionKey" | "bill" | "events" | "confirmation"
+  > & {
+    readonly events: readonly BusinessEvent[];
+    readonly confirmation?: BillConfirmation;
+  };
+}
+
+const RATE_FIELDS = [
+  "sharpElectricityRate",
+  "sharpServiceRate",
+  "peakElectricityRate",
+  "peakServiceRate",
+  "flatElectricityRate",
+  "flatServiceRate",
+  "valleyElectricityRate",
+  "valleyServiceRate",
+] as const satisfies readonly (keyof BillingModel)[];
+
+export function serializeBillRetryState(
+  stateInput: BillRetryState,
+): SerializedBillRetryState {
+  const state = ownState(stateInput);
+  const { transactionKey, bill, events, confirmation, ...retry } = state;
+  return {
+    schemaVersion: 1,
+    transactionKey,
+    bill: {
+      createdAt: bill.createdAt,
+      clockOffsetMs: bill.clockOffsetMs,
+      transactionBodyHex: transactionRecordCodec
+        .encode(bill.record)
+        .toString("hex"),
+      model: {
+        modelCode: bill.model.modelCode,
+        rates: RATE_FIELDS.map((field) => String(bill.model[field])),
+        lossPercent: bill.model.lossPercent,
+        periods: [...bill.model.periods],
+      },
+    },
+    retry: {
+      ...retry,
+      events: events.map((entry) => ({ ...entry })),
+      confirmation: confirmation ? { ...confirmation } : undefined,
+    },
+  };
+}
+
+function object(value: unknown, field: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new TypeError(`${field} must be an object`);
+  return value as Record<string, unknown>;
+}
+
+export function deserializeBillRetryState(value: unknown): BillRetryState {
+  const root = object(value, "bill retry state");
+  if (root.schemaVersion !== 1)
+    throw new TypeError("Unsupported bill retry schema version");
+  const serializedBill = object(root.bill, "bill");
+  const serializedModel = object(serializedBill.model, "model");
+  const rates = serializedModel.rates;
+  const periods = serializedModel.periods;
+  if (
+    !Array.isArray(rates) ||
+    rates.length !== RATE_FIELDS.length ||
+    !Array.isArray(periods)
+  )
+    throw new TypeError("Invalid serialized billing model");
+  const model: BillingModel = {
+    modelCode: createModelCode(String(serializedModel.modelCode)),
+    sharpElectricityRate: createRawRate(
+      BigInt(String(rates[0])),
+      "sharpElectricityRate",
+    ),
+    sharpServiceRate: createRawRate(
+      BigInt(String(rates[1])),
+      "sharpServiceRate",
+    ),
+    peakElectricityRate: createRawRate(
+      BigInt(String(rates[2])),
+      "peakElectricityRate",
+    ),
+    peakServiceRate: createRawRate(BigInt(String(rates[3])), "peakServiceRate"),
+    flatElectricityRate: createRawRate(
+      BigInt(String(rates[4])),
+      "flatElectricityRate",
+    ),
+    flatServiceRate: createRawRate(BigInt(String(rates[5])), "flatServiceRate"),
+    valleyElectricityRate: createRawRate(
+      BigInt(String(rates[6])),
+      "valleyElectricityRate",
+    ),
+    valleyServiceRate: createRawRate(
+      BigInt(String(rates[7])),
+      "valleyServiceRate",
+    ),
+    lossPercent: createLossPercent(Number(serializedModel.lossPercent)),
+    periods: periods.map(Number) as PeriodValue[],
+  };
+  const retry = object(root.retry, "retry") as unknown as Omit<
+    BillRetryState,
+    "transactionKey" | "bill"
+  >;
+  const bill: BillRecord = {
+    createdAt: Number(serializedBill.createdAt),
+    clockOffsetMs: Number(serializedBill.clockOffsetMs),
+    model,
+    record: transactionRecordCodec.decode(
+      Buffer.from(String(serializedBill.transactionBodyHex), "hex"),
+    ),
+  };
+  const transactionKey = String(root.transactionKey);
+  if (transactionKey !== bill.record.transactionId.toString("hex"))
+    throw new TypeError("Transaction key does not match transaction record");
+  const state = { ...retry, transactionKey, bill } as BillRetryState;
+  return ownState(state);
+}
