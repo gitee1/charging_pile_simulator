@@ -88,6 +88,36 @@ describe('real-time scheduling', () => {
     expect(events).toContain('effect-application-failed:persistBill: disk unavailable')
   })
 
+  it('turns a throwing final snapshot producer into settlement pending', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const events: string[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC',
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      snapshot: () => { throw new Error('meter unavailable') },
+      onEvent: ({ event }) => events.push(`${event.kind}:${event.detail ?? ''}`),
+      send: async () => undefined,
+    })
+    const now = Date.now()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x44), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
+    await runtime.dispatch({ type: 'emergencyStop', now: now + 2 })
+    expect(runtime.gunState.phase).toBe('settlement-pending')
+    expect(events).toContain('snapshot-failed:meter unavailable')
+  })
+
   it('drives startup, auth, unplugged, and settlement deadlines from one injected clock and scheduler', async () => {
     class ManualScheduler {
       now = Date.parse('2037-04-05T06:07:08.000Z')
@@ -290,6 +320,27 @@ describe('real-time scheduling', () => {
     expect(sent).toEqual([0x13])
     await vi.advanceTimersByTimeAsync(15_000)
     expect(sent).toEqual([0x13, 0x13, 0x23, 0x25])
+    runtime.stop()
+  })
+
+  it('does not let an awaited idle tick reschedule over a charging cadence change', async () => {
+    vi.useFakeTimers()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const sent: number[] = []
+    const runtime = new GunRuntime({
+      pileCode: createPileCode('10000000000001'), gunCode: createGunCode('01'), pileType: 'DC',
+      send: async (message) => { sent.push(message.type); if (sent.length === 1) await gate },
+    })
+    runtime.startPeriodic()
+    await vi.advanceTimersByTimeAsync(300_000)
+    runtime.setCharging(true)
+    release()
+    await Promise.resolve()
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(sent).toEqual([0x13, 0x13, 0x23, 0x25])
+    expect(vi.getTimerCount()).toBe(1)
     runtime.stop()
   })
 
@@ -523,11 +574,12 @@ describe('real-time scheduling', () => {
       async writeResponse(_sequence: number, type: number): Promise<void> { this.writes.push(type) }
     }
     const transport = new Transport()
+    const repository = new Repository()
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')
     const runtime = new PileRuntime({
       pileCode, pileType: 'AC', gunCodes: [gunCode], transport,
-      disconnectPolicy: 'STOP_IMMEDIATELY', billRetryRepository: new Repository(),
+      disconnectPolicy: 'STOP_IMMEDIATELY', billRetryRepository: repository,
       billingModel: {
         modelCode: '0001' as never,
         sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
@@ -552,9 +604,62 @@ describe('real-time scheduling', () => {
     await Promise.resolve()
     expect(transport.writes).not.toContain(0x05)
     releasePersist()
-    await vi.waitFor(() => expect(transport.writes).toContain(0x05))
+    await vi.waitFor(() => {
+      expect(transport.writes).toContain(0x05)
+      expect(repository.list()[0]?.bill.record.stopReason).toBe(0x83)
+    })
     expect(transport.writes.indexOf(0x3b)).toBeLessThan(transport.writes.indexOf(0x05))
-    expect([...runtime.billRetries.values()][0]?.bill.record.stopReason).toBe(0x83)
+    await runtime.stop()
+  })
+
+  it('retries a failed disconnect bill persist before recovery and sends one bill', async () => {
+    class Repository extends InMemoryBillRetryRepository {
+      available = false
+      override compareAndSet(next: Parameters<InMemoryBillRetryRepository['compareAndSet']>[0], expected?: Parameters<InMemoryBillRetryRepository['compareAndSet']>[1]): Promise<boolean> {
+        if (expected === undefined && !this.available) return Promise.reject(new Error('disk unavailable'))
+        return super.compareAndSet(next, expected)
+      }
+    }
+    class Transport extends EventEmitter {
+      readonly writes: number[] = []
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> { this.writes.push(type); return this.writes.length - 1 }
+      async writeResponse(): Promise<void> {}
+    }
+    const repository = new Repository()
+    const transport = new Transport()
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const now = Date.now()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport,
+      now: () => now + 2,
+      disconnectPolicy: 'STOP_IMMEDIATELY', billRetryRepository: repository,
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now })
+    await gun.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x55), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await gun.dispatch({ type: 'enterCharging', now: now + 1 })
+    transport.emit('recovering', new Error('offline'))
+    await vi.waitFor(() => expect(gun.gunState.phase).toBe('idle'))
+    repository.available = true
+    transport.emit('online')
+    await vi.waitFor(() => expect(transport.writes).toContain(0x05))
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
+    expect(repository.list()).toHaveLength(1)
     await runtime.stop()
   })
 

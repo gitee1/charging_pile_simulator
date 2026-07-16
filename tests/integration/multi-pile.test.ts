@@ -260,6 +260,36 @@ describe('multiple pile manager', () => {
     await manager.stopAll()
   })
 
+  it('bounds asynchronous snapshot observers to one flight and survives rejected diagnostics', async () => {
+    vi.useFakeTimers()
+    let release!: () => void
+    let active = 0
+    let maxActive = 0
+    let calls = 0
+    const manager = new RuntimeManager({
+      snapshotIntervalMs: 10,
+      onSnapshot: async () => {
+        calls += 1
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        if (calls === 1) await new Promise<void>((resolve) => { release = resolve })
+        active -= 1
+        if (calls === 2) throw new Error('renderer rejected')
+      },
+      onObserverError: async () => { throw new Error('diagnostic rejected') },
+      create: () => ({ start: async () => undefined, stop: async () => undefined, snapshot: () => ({ ok: true }) }),
+    })
+    await manager.start('pile')
+    await vi.advanceTimersByTimeAsync(50)
+    expect(calls).toBe(1)
+    release()
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(maxActive).toBe(1)
+    expect(calls).toBeGreaterThanOrEqual(2)
+    await manager.stopAll()
+  })
+
   it('isolates a dropped pile, a malformed pile, and a healthy pile using real runtimes', async () => {
     const platform = new FakePlatform()
     const runtimes: PileRuntime[] = []

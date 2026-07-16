@@ -15,6 +15,7 @@ export interface BillRetryRepository {
   list(): readonly BillRetryState[]
   read(transactionKey: string): BillRetryState | undefined
   compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean>
+  release?(): void
 }
 
 const storeSchema = z.object({
@@ -44,7 +45,7 @@ function fingerprint(state: BillRetryState | undefined): string | undefined {
 }
 
 export class InMemoryBillRetryRepository implements BillRetryRepository {
-  protected readonly owner: {
+  protected owner: {
     readonly states: Map<string, BillRetryState>
     operation: Promise<void>
   }
@@ -88,8 +89,13 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     readonly repository: JsonRepository<typeof storeSchema>
     initialized: boolean
     initializeFlight?: Promise<void>
+    references: number
   }>()
-  private readonly jsonOwner: (typeof JsonBillRetryRepository.owners) extends Map<string, infer O> ? O : never
+  private jsonOwner: (typeof JsonBillRetryRepository.owners) extends Map<string, infer O> ? O : never
+  private readonly ownerKey: string
+  private released = false
+
+  static get ownerCount(): number { return this.owners.size }
 
   constructor(dataRoot: string, fileName = 'bill-retries.json') {
     const key = normalizeTargetKey(path.resolve(dataRoot, fileName), process.platform)
@@ -99,14 +105,18 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
         states: new Map(), operation: Promise.resolve(),
         repository: new JsonRepository({ dataRoot, fileName, schema: storeSchema }),
         initialized: false,
+        references: 0,
       }
       JsonBillRetryRepository.owners.set(key, owner)
     }
+    owner.references += 1
     super(owner)
     this.jsonOwner = owner
+    this.ownerKey = key
   }
 
   override initialize(): Promise<void> {
+    this.acquire()
     if (this.jsonOwner.initialized) return Promise.resolve()
     if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
     const flight = (async () => {
@@ -126,6 +136,28 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     }
     void flight.then(clear, clear)
     return flight
+  }
+
+  release(): void {
+    if (this.released) return
+    this.released = true
+    this.jsonOwner.references -= 1
+    if (this.jsonOwner.references === 0 && JsonBillRetryRepository.owners.get(this.ownerKey) === this.jsonOwner) {
+      JsonBillRetryRepository.owners.delete(this.ownerKey)
+    }
+  }
+
+  private acquire(): void {
+    if (!this.released) return
+    let owner = JsonBillRetryRepository.owners.get(this.ownerKey)
+    if (!owner) {
+      owner = this.jsonOwner
+      JsonBillRetryRepository.owners.set(this.ownerKey, owner)
+    }
+    owner.references += 1
+    this.jsonOwner = owner
+    this.owner = owner
+    this.released = false
   }
 
   protected override persist(states: ReadonlyMap<string, BillRetryState>): Promise<void> {

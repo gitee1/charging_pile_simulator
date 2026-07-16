@@ -177,6 +177,35 @@ describe('TCP login and heartbeat supervision', () => {
     await Promise.all([first, duplicate])
   })
 
+  it.each(['resolve', 'reject'] as const)('ignores a stale %s from an earlier connection recovery', async (outcome) => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500, reconnectDelaysMs: [5] })
+    let recoveryCalls = 0
+    let settleStale!: () => void
+    let staleSignal: AbortSignal | undefined
+    tcp.setPostLoginRecovery(async (signal) => {
+      recoveryCalls += 1
+      if (recoveryCalls !== 2) return
+      staleSignal = signal
+      await new Promise<void>((resolve, reject) => {
+        settleStale = () => outcome === 'resolve' ? resolve() : reject(new Error('stale recovery failed'))
+      })
+    })
+    await tcp.start()
+    platform.drop(platform.frames.find(({ type }) => type === 0x01)!.socket)
+    await waitFor(() => recoveryCalls === 2, 'second connection recovery')
+    const secondLogin = platform.frames.filter(({ type }) => type === 0x01).at(-1)!
+    platform.drop(secondLogin.socket)
+    await waitFor(() => recoveryCalls === 3, 'third connection recovery')
+    expect(staleSignal?.aborted).toBe(true)
+    settleStale()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(tcp.state).toBe('online')
+    expect(platform.frames.filter(({ type }) => type === 0x01)).toHaveLength(3)
+    expect(platform.frames.filter(({ type, socket }) => type === 0x03 && socket === secondLogin.socket)).toHaveLength(0)
+  })
+
   it('rejects login refusal and timeout without leaving resources online', async () => {
     const refused = new FakePlatform()
     refused.loginResult = 1

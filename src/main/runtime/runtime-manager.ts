@@ -8,8 +8,8 @@ export interface RuntimeManagerOptions {
   readonly create: (id: string) => ManagedRuntime
   readonly capacity?: number
   readonly snapshotIntervalMs?: number
-  readonly onSnapshot?: (id: string, snapshot: unknown) => void
-  readonly onObserverError?: (error: unknown) => void
+  readonly onSnapshot?: (id: string, snapshot: unknown) => unknown
+  readonly onObserverError?: (error: unknown) => unknown
 }
 
 export class RuntimeCapacityError extends Error {
@@ -31,6 +31,7 @@ export class RuntimeManager {
   private readonly starts = new Map<string, Promise<void>>()
   private readonly snapshotTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly operations = new Map<string, Promise<void>>()
+  private readonly snapshotFlights = new Map<string, ManagedRuntime>()
   private readonly capacity: number
   private readonly snapshotIntervalMs: number
   private stoppingAll = false
@@ -113,13 +114,25 @@ export class RuntimeManager {
     const timer = setTimeout(() => {
       this.snapshotTimers.delete(id)
       if (this.runtimes.get(id) !== runtime) return
+      if (this.snapshotFlights.get(id) === runtime) {
+        this.scheduleSnapshot(id, runtime)
+        return
+      }
       try {
         const snapshot = runtime.snapshot?.()
         if (snapshot !== undefined) {
-          this.options.onSnapshot?.(id, snapshot)
+          const result = this.options.onSnapshot?.(id, snapshot)
+          if (isThenable(result)) {
+            this.snapshotFlights.set(id, runtime)
+            void Promise.resolve(result)
+              .catch((error: unknown) => this.reportObserverError(error))
+              .finally(() => {
+                if (this.snapshotFlights.get(id) === runtime) this.snapshotFlights.delete(id)
+              })
+          }
         }
       } catch (error) {
-        try { this.options.onObserverError?.(error) } catch { /* diagnostic observers are isolated */ }
+        this.reportObserverError(error)
       }
       this.scheduleSnapshot(id, runtime)
     }, this.snapshotIntervalMs)
@@ -132,6 +145,13 @@ export class RuntimeManager {
     this.snapshotTimers.delete(id)
   }
 
+  private reportObserverError(error: unknown): void {
+    try {
+      const result = this.options.onObserverError?.(error)
+      if (isThenable(result)) void Promise.resolve(result).catch(() => undefined)
+    } catch { /* diagnostic observers are isolated */ }
+  }
+
   private enqueue(id: string, operation: () => Promise<void>): Promise<void> {
     const previous = this.operations.get(id) ?? Promise.resolve()
     const current = previous.catch(() => undefined).then(operation)
@@ -142,4 +162,9 @@ export class RuntimeManager {
     void current.then(cleanup, cleanup)
     return current
   }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
 }

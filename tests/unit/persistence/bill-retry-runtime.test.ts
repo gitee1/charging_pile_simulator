@@ -64,6 +64,50 @@ describe('bill retry runtime persistence', () => {
     ])
     expect([createdLeft, createdRight].sort()).toEqual([false, true])
     expect(right.read(state.transactionKey)).toEqual(left.read(state.transactionKey))
+    left.release()
+    right.release()
+  })
+
+  it('reference-counts shared JSON owners and releases the final path owner', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-release-'))
+    roots.push(root)
+    const before = JsonBillRetryRepository.ownerCount
+    const left = new JsonBillRetryRepository(root)
+    const right = new JsonBillRetryRepository(root)
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    left.release()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    await right.initialize()
+    right.release()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before)
+    await left.initialize()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    left.release()
+  })
+
+  it('acquires and releases a JSON owner across pile runtime restarts', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-runtime-'))
+    roots.push(root)
+    const before = JsonBillRetryRepository.ownerCount
+    const repository = new JsonBillRetryRepository(root)
+    class Transport extends EventEmitter {
+      async start(): Promise<void> {}
+      async stop(): Promise<void> {}
+      async writeActive(): Promise<number> { return 0 }
+      async writeResponse(): Promise<void> {}
+    }
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), billRetryRepository: repository,
+    })
+    await runtime.start()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    await runtime.stop()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before)
+    await runtime.start()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
+    await runtime.stop()
+    expect(JsonBillRetryRepository.ownerCount).toBe(before)
   })
 
   it('restores a pending bill into a rebuilt runtime before rate verification', async () => {
@@ -92,6 +136,7 @@ describe('bill retry runtime persistence', () => {
     await expect.poll(() => transport.writes.slice(0, 2), { timeout: 5_000 }).toEqual([0x3b, 0x05])
     expect(second.read(pending.transactionKey)).toMatchObject({ automaticAttempts: 1, status: 'pending' })
     await runtime.stop()
+    first.release()
   })
 
   it('does not transmit 0x3b when durable bill creation fails', async () => {

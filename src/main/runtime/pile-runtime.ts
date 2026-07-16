@@ -39,7 +39,7 @@ export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   stop(): Promise<void>
   writeActive(type: number, body: Buffer, signal?: AbortSignal): Promise<number>
   writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal): Promise<void>
-  setPostLoginRecovery?(recovery: () => Promise<void>): void
+  setPostLoginRecovery?(recovery: (signal: AbortSignal) => Promise<void>): void
 }
 
 export interface PileRuntimeOptions {
@@ -88,6 +88,7 @@ export class PileRuntime {
   private readonly transport: PileTransport
   private readonly scheduler: RuntimeScheduler
   private readonly billRepository: BillRetryRepository
+  private readonly pendingSettlementBills = new Map<string, BillRecord>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -147,7 +148,7 @@ export class PileRuntime {
       gunStatus: (gunCode) => this.guns.get(gunCode)?.gunState.phase === 'charging' ? 1 : 0,
     })
     this.usesPostLoginRecovery = this.transport.setPostLoginRecovery !== undefined
-    this.transport.setPostLoginRecovery?.(() => this.onOnline())
+    this.transport.setPostLoginRecovery?.((signal) => this.onOnline(signal))
     for (const gunCode of options.gunCodes) {
       this.guns.set(gunCode, new GunRuntime({
         pileCode: options.pileCode,
@@ -198,9 +199,17 @@ export class PileRuntime {
       } catch (error) {
         this.started = false
         this.unbindListeners()
-        await this.transport.stop().catch((stopError: unknown) => {
-          throw new AggregateError([error, stopError], 'Pile runtime start and cleanup failed')
-        })
+        try {
+          await this.transport.stop()
+        } catch (stopError) {
+          throw new AggregateError(
+            [error, stopError],
+            'Pile runtime start and cleanup failed',
+            { cause: stopError },
+          )
+        } finally {
+          this.billRepository.release?.()
+        }
         throw error
       }
     })
@@ -224,7 +233,11 @@ export class PileRuntime {
       for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
       this.billTimers.clear()
       this.unbindListeners()
-      await this.transport.stop()
+      try {
+        await this.transport.stop()
+      } finally {
+        this.billRepository.release?.()
+      }
     })
     this.stopFlight = flight
     const clear = (): void => { if (this.stopFlight === flight) this.stopFlight = undefined }
@@ -309,7 +322,7 @@ export class PileRuntime {
     return { at: now, guns: [...this.guns.values()].map((gun) => gun.snapshot()) }
   }
 
-  private async onOnline(): Promise<void> {
+  private async onOnline(signal?: AbortSignal): Promise<void> {
     if (!this.started) return
     const settlement = this.disconnectSettlementFlight
     if (settlement) {
@@ -321,6 +334,7 @@ export class PileRuntime {
         if (this.disconnectSettlementFlight === settlement) this.disconnectSettlementFlight = undefined
       }
     }
+    await this.persistPendingSettlements(signal)
     this._billingModelValid = false
     this.modelRequestOutstanding = false
     for (const gun of this.guns.values()) gun.updateConnected(true)
@@ -354,7 +368,7 @@ export class PileRuntime {
         for (const gun of this.guns.values()) gun.startPeriodic()
       },
     })
-    const result = await coordinator.recover()
+    const result = await coordinator.recover(signal)
     if (!result.completed) throw result.error ?? new Error(`Recovery stopped at ${result.stage}`)
   }
 
@@ -362,19 +376,21 @@ export class PileRuntime {
     this._billingModelValid = false
     for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()
-    const settlements: Promise<unknown>[] = []
+    const gunsToSettle: GunRuntime[] = []
     for (const gun of this.guns.values()) {
       gun.updateConnected(false)
       gun.stopPeriodic()
       if (this.options.disconnectPolicy === 'STOP_IMMEDIATELY' && gun.gunState.phase === 'charging') {
-        settlements.push(gun.dispatch({ type: 'stopCharging', now: this.now(), cause: 'disconnect' })
-          .catch((error: unknown) => { this.logError(error); throw error }))
+        gunsToSettle.push(gun)
       }
     }
-    if (settlements.length > 0) {
+    if (gunsToSettle.length > 0) {
       const prior = this.disconnectSettlementFlight ?? Promise.resolve()
       this.disconnectSettlementFlight = prior.catch(() => undefined).then(async () => {
-        await Promise.all(settlements)
+        await Promise.all(gunsToSettle.map((gun) =>
+          gun.dispatch({ type: 'stopCharging', now: this.now(), cause: 'disconnect' })
+            .catch((error: unknown) => { this.logError(error); throw error }),
+        ))
       })
       void this.disconnectSettlementFlight.catch(() => undefined)
     }
@@ -554,9 +570,29 @@ export class PileRuntime {
 
   private async persistAndSendBill(bill: BillRecord): Promise<void> {
     const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
+    this.pendingSettlementBills.set(state.transactionKey, bill)
     const persisted = await this.billRepository.compareAndSet(state, undefined)
-    if (!persisted) throw new Error(`Bill ${state.transactionKey} already exists`)
+    if (!persisted) {
+      this.pendingSettlementBills.delete(state.transactionKey)
+      throw new Error(`Bill ${state.transactionKey} already exists`)
+    }
+    this.pendingSettlementBills.delete(state.transactionKey)
     this.billRetries.set(state.transactionKey, state)
+  }
+
+  private async persistPendingSettlements(signal?: AbortSignal): Promise<void> {
+    for (const [transactionKey, bill] of this.pendingSettlementBills) {
+      if (signal?.aborted) throw new DOMException('Recovery aborted', 'AbortError')
+      const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
+      const existing = this.billRepository.read(transactionKey)
+      if (!existing) {
+        const persisted = await this.billRepository.compareAndSet(state, undefined)
+        if (!persisted) throw new Error(`Bill ${transactionKey} persistence conflicted during recovery`)
+      }
+      const recovered = this.billRepository.read(transactionKey) ?? state
+      this.billRetries.set(transactionKey, recovered)
+      this.pendingSettlementBills.delete(transactionKey)
+    }
   }
 
   private async sendBill(state: BillRetryState): Promise<void> {

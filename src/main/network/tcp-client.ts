@@ -97,7 +97,8 @@ export class TcpClient extends EventEmitter {
   private startResolve?: () => void
   private startReject?: (error: Error) => void
   private startFlight?: Promise<void>
-  private postLoginRecovery?: () => Promise<void>
+  private postLoginRecovery?: (signal: AbortSignal) => Promise<void>
+  private connectionGeneration = 0
   private lifecycle = new AbortController()
   private connectionLifecycle = new AbortController()
   private socketListeners?: SocketListeners
@@ -153,7 +154,7 @@ export class TcpClient extends EventEmitter {
     return flight
   }
 
-  setPostLoginRecovery(recovery: () => Promise<void>): void {
+  setPostLoginRecovery(recovery: (signal: AbortSignal) => Promise<void>): void {
     this.postLoginRecovery = recovery
   }
 
@@ -196,13 +197,14 @@ export class TcpClient extends EventEmitter {
     this.outstanding.clear()
     this.connectionLifecycle.abort()
     this.connectionLifecycle = new AbortController()
+    const generation = ++this.connectionGeneration
     this.connectionIsRecovery = recovery
     this.setState(recovery ? 'recovering' : 'connecting')
     const socket = new Socket()
     this.socket = socket
     const listeners: SocketListeners = {
       connect: () => void this.authenticate(socket),
-      data: (chunk) => this.onData(socket, chunk),
+      data: (chunk) => this.onData(socket, generation, chunk),
       error: (error) => this.onSocketFailure(socket, error),
       end: () => this.onSocketEnd(socket),
       close: () => this.onSocketClose(socket),
@@ -245,7 +247,7 @@ export class TcpClient extends EventEmitter {
     }
   }
 
-  private onData(socket: Socket, chunk: Buffer): void {
+  private onData(socket: Socket, generation: number, chunk: Buffer): void {
     if (this.socket !== socket) return
     for (const result of this.decoder.push(chunk)) {
       if (!result.ok) {
@@ -265,11 +267,11 @@ export class TcpClient extends EventEmitter {
         direction: 'rx', raw: result.wire, crc: 'valid',
         sequence: result.frame.sequence, type: result.frame.type, body: result.frame.body,
       })
-      this.handleFrame(result.frame)
+      this.handleFrame(result.frame, socket, generation)
     }
   }
 
-  private handleFrame(frame: DecodedFrame): void {
+  private handleFrame(frame: DecodedFrame, socket: Socket, generation: number): void {
     if (this._state === 'authenticating' && frame.type === MessageType.LOGIN_RESPONSE) {
       let response
       try {
@@ -290,7 +292,7 @@ export class TcpClient extends EventEmitter {
       this.loginTimer = undefined
       this.reconnectIndex = 0
       this.setState('online')
-      void this.finishLogin()
+      void this.finishLogin(socket, generation, this.connectionLifecycle.signal)
       return
     }
     if (this._state !== 'online') return
@@ -314,17 +316,22 @@ export class TcpClient extends EventEmitter {
     this.emitObservers('frame', frame)
   }
 
-  private async finishLogin(): Promise<void> {
+  private async finishLogin(socket: Socket, generation: number, signal: AbortSignal): Promise<void> {
     try {
-      await this.postLoginRecovery?.()
+      await this.postLoginRecovery?.(signal)
     } catch (error) {
+      if (!this.isCurrentConnection(socket, generation, signal)) return
       this.recover(asError(error))
       return
     }
-    if (this._state !== 'online' || this.stopped) return
+    if (!this.isCurrentConnection(socket, generation, signal) || this._state !== 'online') return
     this.resolveStartup()
     this.emitObservers('online')
     for (const gunCode of this.options.gunCodes) void this.heartbeat(gunCode)
+  }
+
+  private isCurrentConnection(socket: Socket, generation: number, signal: AbortSignal): boolean {
+    return !this.stopped && !signal.aborted && this.socket === socket && this.connectionGeneration === generation
   }
 
   private async heartbeat(gunCode: GunCode): Promise<void> {

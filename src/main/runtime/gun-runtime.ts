@@ -194,10 +194,16 @@ export class GunRuntime {
 
   private schedulePeriodic(): void {
     if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
+    this.periodicGeneration += 1
     if (!this.running) return
     const delay = this.cadenceCharging ? 15_000 : 300_000
     const generation = this.periodicGeneration
-    this.periodicTimer = this.scheduler.set(() => void this.periodicTick(generation), delay)
+    const timer = this.scheduler.set(() => {
+      if (this.periodicTimer !== timer || generation !== this.periodicGeneration) return
+      this.periodicTimer = undefined
+      void this.periodicTick(generation)
+    }, delay)
+    this.periodicTimer = timer
   }
 
   private async periodicTick(generation: number): Promise<void> {
@@ -371,7 +377,16 @@ export class GunRuntime {
   }
 
   private currentBillingSnapshot(now: number): BillingSnapshot | undefined {
-    const supplied = this.options.snapshot?.()
+    let supplied: BillingSnapshot | undefined
+    try {
+      supplied = this.options.snapshot?.()
+    } catch (error) {
+      this.options.onEvent?.({
+        type: 'event',
+        event: { kind: 'snapshot-failed', at: now, detail: asError(error).message },
+      })
+      return undefined
+    }
     if (supplied !== undefined) return supplied
     this.advanceBilling(now)
     return this.billingEngine?.snapshot()
