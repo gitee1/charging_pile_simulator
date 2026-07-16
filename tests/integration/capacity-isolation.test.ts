@@ -73,6 +73,87 @@ function meteredSnapshot(state: GunState, now: number): BillingSnapshot {
 }
 
 describe('gun isolation', () => {
+  it('keeps the current bill retry timer owned when a cleared reconnect callback arrives late', async () => {
+    class RetryScheduler {
+      now = Date.parse('2038-01-02T03:04:05.000Z')
+      private next = 1
+      readonly active = new Map<number, { callback: () => void; delay: number }>()
+      readonly cleared: Array<{ callback: () => void; delay: number }> = []
+      readonly api = {
+        set: (callback: () => void, delay: number): unknown => {
+          const handle = this.next++
+          this.active.set(handle, { callback, delay })
+          return handle
+        },
+        clear: (handle: unknown): void => {
+          const task = this.active.get(handle as number)
+          if (task) this.cleared.push(task)
+          this.active.delete(handle as number)
+        },
+      }
+      async fireClearedRetry(): Promise<void> {
+        this.cleared.find(({ delay }) => delay === 30_000)?.callback()
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+      retryCount(): number {
+        return [...this.active.values()].filter(({ delay }) => delay === 30_000).length
+      }
+    }
+    class RetryTransport extends EventEmitter implements PileTransport {
+      readonly writes: number[] = []
+      async start(): Promise<void> { this.emit('online') }
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> {
+        this.writes.push(type)
+        return this.writes.length - 1
+      }
+      async writeResponse(_sequence: number, type: number): Promise<void> { this.writes.push(type) }
+    }
+    const scheduler = new RetryScheduler()
+    const transport = new RetryTransport()
+    const pileCode = createPileCode('10000000000008')
+    const gunCode = createGunCode('01')
+    const transactionId = Buffer.from('88888888888888888888888888888888', 'hex')
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model,
+      now: () => scheduler.now, scheduler: scheduler.api,
+    })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 1, encryption: 0, type: 0x06,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    transport.emit('frame', {
+      sequence: 2, encryption: 0, type: 0x34,
+      body: remoteStartRequestCodec.encode({
+        transactionId, pileCode, gunCode, logicalCard: '0000000000000001' as never,
+        physicalCard: Buffer.alloc(8), balance: 1_000n,
+      }),
+    })
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
+    await runtime.enterCharging(gunCode)
+    scheduler.now += 1_000
+    transport.emit('frame', {
+      sequence: 3, encryption: 0, type: 0x36,
+      body: remoteStopRequestCodec.encode({ pileCode, gunCode }),
+    })
+    await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))?.automaticAttempts).toBe(1))
+    expect(scheduler.retryCount()).toBe(1)
+
+    transport.emit('online')
+    await vi.waitFor(() => expect(scheduler.cleared.some(({ delay }) => delay === 30_000)).toBe(true))
+    expect(scheduler.retryCount()).toBe(1)
+    const sends = transport.writes.filter((type) => type === 0x3b).length
+    await scheduler.fireClearedRetry()
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(sends)
+    expect(scheduler.retryCount()).toBe(1)
+    await runtime.stop()
+    expect(scheduler.retryCount()).toBe(0)
+  })
+
   it.each([
     ['AC', 0x35],
     ['DC', 0x21],

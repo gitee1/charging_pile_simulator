@@ -225,6 +225,7 @@ export class GunRuntime {
           if (existing !== undefined) this.scheduler.clear(existing)
           const delay = Math.max(0, effect.dueAt - this.now())
           const timer = this.scheduler.set(() => {
+            if (this.domainTimers.get(effect.timer) !== timer) return
             this.domainTimers.delete(effect.timer)
             void this.dispatch({
               type: 'timerFired',

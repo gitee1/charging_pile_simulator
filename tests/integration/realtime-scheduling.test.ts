@@ -87,6 +87,7 @@ describe('real-time scheduling', () => {
         await Promise.resolve()
         await Promise.resolve()
       }
+      get activeCount(): number { return this.tasks.size }
     }
     const model = {
       modelCode: '0001' as never,
@@ -168,6 +169,28 @@ describe('real-time scheduling', () => {
     expect(cancelled.runtime.gunState.phase).toBe('starting')
     expect(cancelled.scheduler.fired).toBe(0)
     cancelled.runtime.stop()
+
+    const ownership = create()
+    await ownership.runtime.dispatch({
+      type: 'remoteStart', now: ownership.scheduler.now, request: request(5),
+    })
+    await ownership.runtime.dispatch({
+      type: 'setFault', now: ownership.scheduler.now, fault: 'module-fault',
+    })
+    await ownership.runtime.dispatch({ type: 'clearFault', now: ownership.scheduler.now })
+    await ownership.runtime.dispatch({
+      type: 'remoteStart', now: ownership.scheduler.now, request: request(6),
+    })
+    expect(ownership.runtime.gunState.phase).toBe('waiting-for-plug')
+    expect(ownership.scheduler.activeCount).toBe(1)
+    await ownership.scheduler.fireLastCleared()
+    expect(ownership.runtime.gunState.phase).toBe('waiting-for-plug')
+    expect(ownership.scheduler.activeCount).toBe(1)
+    ownership.runtime.stop()
+    expect(ownership.scheduler.activeCount).toBe(0)
+    await ownership.scheduler.advanceTo(ownership.scheduler.now + 60_000)
+    expect(ownership.runtime.gunState.phase).toBe('waiting-for-plug')
+    expect(ownership.scheduler.fired).toBe(0)
   })
 
   it('uses five minutes while idle and fifteen seconds while charging', async () => {

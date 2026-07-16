@@ -446,8 +446,17 @@ export class PileRuntime {
 
   private restoreBill(state: BillRetryState): void {
     if (state.status !== 'pending' || state.nextRetryAt === undefined) return
+    const existing = this.billTimers.get(state.transactionKey)
+    if (existing !== undefined) {
+      this.scheduler.clear(existing)
+      this.billTimers.delete(state.transactionKey)
+    }
     const timer = this.scheduler.set(
-      () => void this.sendBill(this.billRetries.get(state.transactionKey) ?? state),
+      () => {
+        if (this.billTimers.get(state.transactionKey) !== timer) return
+        this.billTimers.delete(state.transactionKey)
+        void this.sendBill(this.billRetries.get(state.transactionKey) ?? state)
+      },
       Math.max(0, state.nextRetryAt - this.now()),
     )
     this.billTimers.set(state.transactionKey, timer)
