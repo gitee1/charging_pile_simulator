@@ -75,7 +75,7 @@ export type RecoveryResult =
 
 type Checkpoint =
   | { stage: "bills" }
-  | { stage: "active-guns"; gunIndex: number; messageIndex: number }
+  | { stage: "active-guns" }
   | { stage: "rate-verification" }
   | { stage: "periodic-timers" }
   | { stage: "complete" };
@@ -106,21 +106,43 @@ function cancelled(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
+const MAX_BILL_CAS_CONFLICTS_PER_RECOVERY = 8;
+const BILL_CAS_CONFLICT = Symbol("bill-cas-conflict");
+
+function cancellation(stage: RecoveryStage): RecoveryResult {
+  return { completed: false, stage, cancelled: true };
+}
+
 export class RecoveryCoordinator {
   private checkpoint: Checkpoint = { stage: "bills" };
+  private recoveryFlight: Promise<RecoveryResult> | undefined;
   private billQueue: string[] | undefined;
   private billIndex = 0;
   private pendingBillCommit: PendingBillCommit | undefined;
+  private activeGunQueue: string[] | undefined;
+  private activeGunIndex = 0;
+  private readonly activeCompletedMessages = new Map<string, Set<number>>();
 
   constructor(private readonly dependencies: RecoveryDependencies) {}
 
-  async recover(signal?: AbortSignal): Promise<RecoveryResult> {
+  recover(signal?: AbortSignal): Promise<RecoveryResult> {
+    if (this.recoveryFlight) return this.recoveryFlight;
+    const flight = this.recoverOnce(signal);
+    this.recoveryFlight = flight;
+    const clear = (): void => {
+      if (this.recoveryFlight === flight) this.recoveryFlight = undefined;
+    };
+    void flight.then(clear, clear);
+    return flight;
+  }
+
+  private async recoverOnce(signal?: AbortSignal): Promise<RecoveryResult> {
     if (this.checkpoint.stage === "complete") return { completed: true };
 
     if (this.checkpoint.stage === "bills") {
       const billsResult = await this.recoverBills(signal);
       if (billsResult) return billsResult;
-      this.checkpoint = { stage: "active-guns", gunIndex: 0, messageIndex: 0 };
+      this.checkpoint = { stage: "active-guns" };
     }
 
     if (this.checkpoint.stage === "active-guns") {
@@ -142,6 +164,7 @@ export class RecoveryCoordinator {
           signal,
         );
       } catch (error) {
+        if (cancelled(signal)) return cancellation("rate-verification");
         return { completed: false, stage: "rate-verification", error };
       }
       this.checkpoint = { stage: "periodic-timers" };
@@ -153,6 +176,7 @@ export class RecoveryCoordinator {
       try {
         await this.dependencies.resumePeriodicTimers();
       } catch (error) {
+        if (cancelled(signal)) return cancellation("periodic-timers");
         return { completed: false, stage: "periodic-timers", error };
       }
       this.checkpoint = { stage: "complete" };
@@ -164,6 +188,7 @@ export class RecoveryCoordinator {
   private async recoverBills(
     signal: AbortSignal | undefined,
   ): Promise<RecoveryResult | undefined> {
+    let casConflicts = 0;
     this.billQueue ??= [...this.dependencies.listPendingBills()]
       .sort(
         (left, right) =>
@@ -178,6 +203,19 @@ export class RecoveryCoordinator {
 
       if (this.pendingBillCommit) {
         const commitResult = await this.finishPendingBillCommit(signal);
+        if (commitResult === BILL_CAS_CONFLICT) {
+          casConflicts += 1;
+          if (cancelled(signal)) return cancellation("bills");
+          if (casConflicts >= MAX_BILL_CAS_CONFLICTS_PER_RECOVERY)
+            return {
+              completed: false,
+              stage: "bills",
+              error: new Error(
+                `Bill CAS conflict limit reached (${MAX_BILL_CAS_CONFLICTS_PER_RECOVERY})`,
+              ),
+            };
+          continue;
+        }
         if (commitResult) return commitResult;
         continue;
       }
@@ -199,6 +237,7 @@ export class RecoveryCoordinator {
           try {
             await this.dependencies.restoreBillTimer(timer);
           } catch (error) {
+            if (cancelled(signal)) return cancellation("bills");
             return { completed: false, stage: "bills", error };
           }
         }
@@ -228,6 +267,7 @@ export class RecoveryCoordinator {
       try {
         await this.dependencies.write(send.message, signal);
       } catch (error) {
+        if (cancelled(signal)) return cancellation("bills");
         const occurredAt = this.dependencies.now();
         const failureReason =
           error instanceof Error ? error.message : String(error);
@@ -279,7 +319,7 @@ export class RecoveryCoordinator {
 
   private async finishPendingBillCommit(
     signal: AbortSignal | undefined,
-  ): Promise<RecoveryResult | undefined> {
+  ): Promise<RecoveryResult | typeof BILL_CAS_CONFLICT | undefined> {
     const commit = this.pendingBillCommit;
     if (!commit) return undefined;
     if (cancelled(signal))
@@ -320,7 +360,7 @@ export class RecoveryCoordinator {
                     > => effect.type === "schedule",
                   )
                 : undefined;
-            return undefined;
+            return BILL_CAS_CONFLICT;
           }
           this.pendingBillCommit = undefined;
           this.billIndex += 1;
@@ -334,6 +374,7 @@ export class RecoveryCoordinator {
         }
         commit.phase = "timer";
       } catch (error) {
+        if (cancelled(signal)) return cancellation("bills");
         return { completed: false, stage: "bills", error };
       }
     }
@@ -345,6 +386,7 @@ export class RecoveryCoordinator {
       try {
         await this.dependencies.restoreBillTimer(commit.timer);
       } catch (error) {
+        if (cancelled(signal)) return cancellation("bills");
         return { completed: false, stage: "bills", error };
       }
     }
@@ -357,45 +399,47 @@ export class RecoveryCoordinator {
     signal: AbortSignal | undefined,
   ): Promise<RecoveryResult | undefined> {
     if (this.checkpoint.stage !== "active-guns") return undefined;
-    const guns = this.dependencies.listActiveGuns();
-    while (
-      this.checkpoint.stage === "active-guns" &&
-      this.checkpoint.gunIndex < guns.length
-    ) {
-      const gun = guns[this.checkpoint.gunIndex];
-      const messages: readonly RecoveryMessage[] =
+    this.activeGunQueue ??= [
+      ...new Set(this.dependencies.listActiveGuns().map((gun) => gun.id)),
+    ];
+    while (this.activeGunIndex < this.activeGunQueue.length) {
+      if (cancelled(signal)) return cancellation("active-guns");
+      const gunId = this.activeGunQueue[this.activeGunIndex];
+      const gun = this.dependencies
+        .listActiveGuns()
+        .find((candidate) => candidate.id === gunId);
+      if (!gun) {
+        this.activeGunIndex += 1;
+        continue;
+      }
+      const desiredTypes: readonly number[] =
         gun.pileType === "DC"
           ? [
-              this.dependencies.messages.realtime(gun),
-              this.dependencies.messages.dcDemand(gun),
-              this.dependencies.messages.dcInformation(gun),
+              MessageType.REALTIME_DATA,
+              MessageType.BMS_DEMAND,
+              MessageType.BMS_INFORMATION,
             ]
-          : [this.dependencies.messages.realtime(gun)];
-      while (
-        this.checkpoint.stage === "active-guns" &&
-        this.checkpoint.messageIndex < messages.length
-      ) {
-        if (cancelled(signal))
-          return { completed: false, stage: "active-guns", cancelled: true };
-        try {
-          await this.dependencies.write(
-            messages[this.checkpoint.messageIndex],
-            signal,
-          );
-        } catch (error) {
-          return { completed: false, stage: "active-guns", error };
-        }
-        this.checkpoint = {
-          stage: "active-guns",
-          gunIndex: this.checkpoint.gunIndex,
-          messageIndex: this.checkpoint.messageIndex + 1,
-        };
+          : [MessageType.REALTIME_DATA];
+      const completed = this.activeCompletedMessages.get(gunId) ?? new Set();
+      this.activeCompletedMessages.set(gunId, completed);
+      const nextType = desiredTypes.find((type) => !completed.has(type));
+      if (nextType === undefined) {
+        this.activeGunIndex += 1;
+        continue;
       }
-      this.checkpoint = {
-        stage: "active-guns",
-        gunIndex: this.checkpoint.gunIndex + 1,
-        messageIndex: 0,
-      };
+      const message: RecoveryMessage =
+        nextType === MessageType.REALTIME_DATA
+          ? this.dependencies.messages.realtime(gun)
+          : nextType === MessageType.BMS_DEMAND
+            ? this.dependencies.messages.dcDemand(gun)
+            : this.dependencies.messages.dcInformation(gun);
+      try {
+        await this.dependencies.write(message, signal);
+      } catch (error) {
+        if (cancelled(signal)) return cancellation("active-guns");
+        return { completed: false, stage: "active-guns", error };
+      }
+      completed.add(nextType);
     }
     return undefined;
   }

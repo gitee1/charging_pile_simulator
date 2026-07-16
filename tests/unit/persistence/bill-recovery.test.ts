@@ -153,6 +153,40 @@ describe("login recovery coordinator", () => {
       >
     >();
   });
+
+  it("runs one physical recovery flight for concurrent callers", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({
+      bills: [pending],
+      guns: [{ id: "dc-01", pileType: "DC" }],
+    });
+    let enterWrite!: () => void;
+    let releaseWrite!: () => void;
+    const entered = new Promise<void>((resolve) => (enterWrite = resolve));
+    const gate = new Promise<void>((resolve) => (releaseWrite = resolve));
+    let firstWrite = true;
+    f.dependencies.write = async (message) => {
+      if (firstWrite) {
+        firstWrite = false;
+        enterWrite();
+        await gate;
+      }
+      f.writes.push(message.type);
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    const first = coordinator.recover();
+    await entered;
+    const second = coordinator.recover();
+    const sameFlight = second === first;
+    releaseWrite();
+    expect(await Promise.all([first, second])).toEqual([
+      { completed: true },
+      { completed: true },
+    ]);
+    expect(sameFlight).toBe(true);
+    expect(f.writes).toEqual([0x3b, 0x13, 0x23, 0x25, 0x05]);
+    expect(f.events.filter((entry) => entry === "periodic")).toHaveLength(1);
+  });
   it("checks bills by createdAt, sends each due pending bill once, restores future timers, and skips exhausted bills", async () => {
     const dueLate = createBillRetryState(
       record(BASE + 2_000, 2),
@@ -262,6 +296,107 @@ describe("login recovery coordinator", () => {
     expect(f.writes).toEqual([0x13]);
     expect(f.events).not.toContain("periodic");
 
+    f.dependencies.write = async (message) => {
+      f.writes.push(message.type);
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes).toEqual([0x13, 0x23, 0x25, 0x05]);
+  });
+
+  it("keeps frozen gun identities when the live list is reordered", async () => {
+    const guns: ActiveGunRecovery[] = [
+      { id: "a", pileType: "AC" },
+      { id: "b", pileType: "AC" },
+      { id: "c", pileType: "AC" },
+    ];
+    const attempts: string[] = [];
+    const f = fixture({ guns, failAtWrite: 2 });
+    f.dependencies.messages.realtime = (gun) =>
+      ({
+        ...typedMessage(MessageType.REALTIME_DATA),
+        body: { recoveryGunId: gun.id },
+      }) as unknown as ReturnType<
+        RecoveryDependencies["messages"]["realtime"]
+      >;
+    const originalWrite = f.dependencies.write;
+    f.dependencies.write = async (message, signal) => {
+      if (message.type === MessageType.REALTIME_DATA)
+        attempts.push(
+          (message.body as unknown as { recoveryGunId: string }).recoveryGunId,
+        );
+      await originalWrite(message, signal);
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "active-guns",
+    });
+    guns.splice(0, guns.length, guns[2], guns[1], guns[0]);
+    f.dependencies.write = async (message) => {
+      if (message.type === MessageType.REALTIME_DATA)
+        attempts.push(
+          (message.body as unknown as { recoveryGunId: string }).recoveryGunId,
+        );
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(attempts).toEqual(["a", "b", "b", "c"]);
+  });
+
+  it("skips a removed gun without skipping the next frozen identity", async () => {
+    const guns: ActiveGunRecovery[] = [
+      { id: "a", pileType: "AC" },
+      { id: "b", pileType: "AC" },
+      { id: "c", pileType: "AC" },
+    ];
+    const attempts: string[] = [];
+    const f = fixture({ guns, failAtWrite: 2 });
+    f.dependencies.messages.realtime = (gun) =>
+      ({
+        ...typedMessage(MessageType.REALTIME_DATA),
+        body: { recoveryGunId: gun.id },
+      }) as unknown as ReturnType<
+        RecoveryDependencies["messages"]["realtime"]
+      >;
+    const originalWrite = f.dependencies.write;
+    f.dependencies.write = async (message, signal) => {
+      if (message.type === MessageType.REALTIME_DATA)
+        attempts.push(
+          (message.body as unknown as { recoveryGunId: string }).recoveryGunId,
+        );
+      await originalWrite(message, signal);
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    await coordinator.recover();
+    guns.splice(0, guns.length, guns[2], guns[0]);
+    f.dependencies.write = async (message) => {
+      if (message.type === MessageType.REALTIME_DATA)
+        attempts.push(
+          (message.body as unknown as { recoveryGunId: string }).recoveryGunId,
+        );
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(attempts).toEqual(["a", "b", "c"]);
+  });
+
+  it("drops unfinished DC-only messages when the same gun becomes AC", async () => {
+    const guns: ActiveGunRecovery[] = [{ id: "gun", pileType: "DC" }];
+    const f = fixture({ guns, failAtWrite: 2 });
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    await coordinator.recover();
+    guns[0] = { id: "gun", pileType: "AC" };
+    f.dependencies.write = async (message) => {
+      f.writes.push(message.type);
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.writes).toEqual([0x13, 0x05]);
+  });
+
+  it("adds current DC messages when an unfinished AC gun becomes DC", async () => {
+    const guns: ActiveGunRecovery[] = [{ id: "gun", pileType: "AC" }];
+    const f = fixture({ guns, failAtWrite: 1 });
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    await coordinator.recover();
+    guns[0] = { id: "gun", pileType: "DC" };
     f.dependencies.write = async (message) => {
       f.writes.push(message.type);
     };
@@ -400,6 +535,50 @@ describe("login recovery coordinator", () => {
     );
     expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
     expect(persistCalls).toBe(2);
+  });
+
+  it("stops a persistent CAS conflict after a bounded number of attempts", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async () => {
+      persistCalls += 1;
+      if (persistCalls > 20) throw new Error("test escape from busy loop");
+      f.states.set(pending.transactionKey, {
+        ...pending,
+        events: [
+          ...pending.events,
+          { kind: `conflict-${persistCalls}`, at: BASE + persistCalls },
+        ],
+      });
+      return false;
+    };
+    const result = await new RecoveryCoordinator(f.dependencies).recover();
+    expect(result).toMatchObject({
+      completed: false,
+      stage: "bills",
+      error: expect.objectContaining({
+        message: expect.stringMatching(/CAS conflict limit/i),
+      }),
+    });
+    expect(persistCalls).toBeLessThanOrEqual(20);
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+  });
+
+  it("observes abort between bill CAS conflicts without another persistence attempt", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const controller = new AbortController();
+    const f = fixture({ bills: [pending] });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async () => {
+      persistCalls += 1;
+      controller.abort();
+      return false;
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({ completed: false, stage: "bills", cancelled: true });
+    expect(persistCalls).toBe(1);
   });
 
   it("rebases an earlier automatic write without moving back a later manual send time", async () => {
@@ -712,6 +891,81 @@ describe("login recovery coordinator", () => {
     });
     expect(f.writes).toEqual([0x13]);
     expect(f.events).not.toContain("periodic");
+  });
+
+  it("treats an aborted bill write rejection as cancellation without a failure audit", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const controller = new AbortController();
+    const f = fixture({ bills: [pending] });
+    f.dependencies.write = async () => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({ completed: false, stage: "bills", cancelled: true });
+    expect(f.states.get(pending.transactionKey)?.events).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "bill-write-failed" }),
+      ]),
+    );
+  });
+
+  it("treats an aborted future bill timer rejection as cancellation", async () => {
+    const future = createBillRetryState(record(BASE + 500_000, 1), "COMBINED");
+    const controller = new AbortController();
+    const f = fixture({ bills: [future] });
+    f.dependencies.restoreBillTimer = () => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({ completed: false, stage: "bills", cancelled: true });
+  });
+
+  it("treats an aborted active-gun write rejection as cancellation", async () => {
+    const controller = new AbortController();
+    const f = fixture({ guns: [{ id: "ac", pileType: "AC" }] });
+    f.dependencies.write = async () => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({ completed: false, stage: "active-guns", cancelled: true });
+  });
+
+  it("treats an aborted rate verification rejection as cancellation", async () => {
+    const controller = new AbortController();
+    const f = fixture();
+    f.dependencies.write = async () => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({
+      completed: false,
+      stage: "rate-verification",
+      cancelled: true,
+    });
+  });
+
+  it("treats an aborted periodic restore rejection as cancellation", async () => {
+    const controller = new AbortController();
+    const f = fixture();
+    f.dependencies.resumePeriodicTimers = () => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    expect(
+      await new RecoveryCoordinator(f.dependencies).recover(controller.signal),
+    ).toEqual({
+      completed: false,
+      stage: "periodic-timers",
+      cancelled: true,
+    });
   });
 
   it("does not wait for asynchronous 0x40 before entering realtime recovery", async () => {

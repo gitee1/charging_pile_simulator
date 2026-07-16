@@ -51,7 +51,7 @@ function bill(createdAt = BASE): BillRecord {
   return {
     createdAt,
     clockOffsetMs: 8 * 60 * 60 * 1_000,
-    model: MODEL,
+    model: { ...MODEL, periods: [...MODEL.periods] },
     record: {
       transactionId: Buffer.from(TRANSACTION),
       pileCode: createPileCode("00123456789012"),
@@ -397,6 +397,32 @@ describe("bill retry write and confirmation semantics", () => {
     );
   });
 
+  it("rejects an unknown runtime event without changing the source state", () => {
+    const initial = createBillRetryState(bill(), "COMBINED");
+    const snapshot = serializeBillRetryState(initial);
+    expect(() =>
+      advanceBillRetry(initial, { type: "corrupt-event" } as never),
+    ).toThrow(/unknown bill retry event/i);
+    expect(serializeBillRetryState(initial)).toEqual(snapshot);
+  });
+
+  it("rejects manual attempt overflow before producing an unsafe state", () => {
+    const initial = createBillRetryState(bill(), "COMBINED");
+    const saturated: BillRetryState = {
+      ...initial,
+      manualAttempts: Number.MAX_SAFE_INTEGER,
+      lastSentAt: BASE,
+    };
+    expect(() =>
+      advanceBillRetry(saturated, {
+        type: "writeSucceeded",
+        now: BASE + 1,
+        mode: "manual",
+      }),
+    ).toThrow(/manualAttempts/i);
+    expect(saturated.manualAttempts).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
   it("restores only a future timer and exposes automatic exhaustion as a retained event", () => {
     const pending = automaticWrite(
       createBillRetryState(bill(), "THIRTY_SECOND_THREE_RETRIES"),
@@ -459,6 +485,70 @@ describe("bill retry persistence boundary", () => {
     (mutable.model.periods as PeriodValue[])[0] = 3;
     expect(state.bill.record.transactionId).toEqual(TRANSACTION);
     expect(state.bill.model.periods[0]).toBe(0);
+  });
+
+  it("deeply isolates transition state from every persist effect in both directions", () => {
+    const pending = automaticWrite(
+      createBillRetryState(bill(), "COMBINED"),
+      BASE,
+    );
+    const confirmed = advanceBillRetry(pending, {
+      type: "confirmation",
+      now: BASE + 1,
+      result: 0,
+    }).state;
+    const transition = advanceBillRetry(confirmed, {
+      type: "confirmation",
+      now: BASE + 2,
+      result: 0,
+    });
+    const persist = transition.effects.find(
+      (effect) => effect.type === "persist",
+    );
+    expect(persist?.type).toBe("persist");
+    if (persist?.type !== "persist") throw new Error("missing persist effect");
+    expect(persist.state).not.toBe(transition.state);
+    expect(persist.state.bill.record.transactionId).not.toBe(
+      transition.state.bill.record.transactionId,
+    );
+    expect(persist.state.bill.model.periods).not.toBe(
+      transition.state.bill.model.periods,
+    );
+    expect(persist.state.events).not.toBe(transition.state.events);
+    expect(persist.state.events[0]).not.toBe(transition.state.events[0]);
+    expect(persist.state.confirmation).not.toBe(transition.state.confirmation);
+
+    persist.state.bill.record.transactionId.fill(0);
+    (persist.state.bill as { model: BillingModel }).model = {
+      ...persist.state.bill.model,
+      periods: [3, ...persist.state.bill.model.periods.slice(1)],
+    };
+    (persist.state.events[0] as { kind: string }).kind = "mutated-effect";
+    (persist.state.confirmation as { at: number }).at = BASE + 99;
+    expect(transition.state.bill.record.transactionId).toEqual(TRANSACTION);
+    expect(transition.state.bill.model.periods[0]).toBe(0);
+    expect(transition.state.events[0]?.kind).toBe(
+      "automatic-bill-write-succeeded",
+    );
+    expect(transition.state.confirmation?.at).toBe(BASE + 1);
+
+    transition.state.bill.record.transactionId.fill(1);
+    (transition.state.bill as { model: BillingModel }).model = {
+      ...transition.state.bill.model,
+      periods: [
+        transition.state.bill.model.periods[0],
+        2,
+        ...transition.state.bill.model.periods.slice(2),
+      ],
+    };
+    (transition.state.events[1] as { kind: string }).kind = "mutated-state";
+    (transition.state.confirmation as { at: number }).at = BASE + 100;
+    expect(
+      persist.state.bill.record.transactionId.equals(Buffer.alloc(16)),
+    ).toBe(true);
+    expect(persist.state.bill.model.periods[1]).toBe(1);
+    expect(persist.state.events[1]?.kind).toBe("bill-confirmed");
+    expect(persist.state.confirmation?.at).toBe(BASE + 99);
   });
 
   it("stores one authoritative transaction key and rejects a mismatched persisted key", () => {
@@ -652,4 +742,40 @@ describe("bill retry persistence boundary", () => {
       expect(() => deserializeBillRetryState(serialized)).toThrow();
     },
   );
+
+  it.each([
+    [
+      "too many events",
+      ({ retry }: PersistedParts) => {
+        retry.events = Array.from({ length: 10_001 }, () => ({
+          kind: "event",
+          at: BASE,
+        }));
+      },
+    ],
+    [
+      "oversized event kind",
+      ({ retry }: PersistedParts) => {
+        retry.events = [{ kind: "k".repeat(129), at: BASE }];
+      },
+    ],
+    [
+      "oversized event detail",
+      ({ retry }: PersistedParts) => {
+        retry.events = [{ kind: "event", at: BASE, detail: "d".repeat(1_025) }];
+      },
+    ],
+    [
+      "oversized decimal rate",
+      ({ model }: PersistedParts) => {
+        model.rates = ["1".repeat(11), ...Array.from({ length: 7 }, () => "0")];
+      },
+    ],
+  ] as const)("rejects bounded parser input: %s", (_name, corrupt) => {
+    const serialized: unknown = serializeBillRetryState(
+      createBillRetryState(bill(), "COMBINED"),
+    );
+    corrupt(persistedParts(serialized));
+    expect(() => deserializeBillRetryState(serialized)).toThrow();
+  });
 });

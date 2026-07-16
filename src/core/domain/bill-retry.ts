@@ -91,6 +91,10 @@ const AUTOMATIC_LIMIT: Readonly<Record<BillRetryStrategy, number>> = {
   FIVE_MINUTE_ONE_RETRY: 2,
   COMBINED: 5,
 };
+const MAX_PERSISTED_EVENTS = 10_000;
+const MAX_EVENT_KIND_LENGTH = 128;
+const MAX_EVENT_DETAIL_LENGTH = 1_024;
+const MAX_RAW_RATE_DECIMAL_DIGITS = 10;
 
 function ownBill(bill: BillRecord): BillRecord {
   return {
@@ -121,7 +125,7 @@ function transition(
     state: owned,
     effects: effects.map((effect) =>
       effect.type === "persist"
-        ? { type: "persist", state: owned }
+        ? { type: "persist", state: ownState(effect.state) }
         : effect.type === "send"
           ? {
               ...effect,
@@ -211,6 +215,21 @@ export function advanceBillRetry(
   stateInput: BillRetryState,
   input: BillRetryEvent,
 ): BillRetryTransition {
+  switch (input.type) {
+    case "automaticSendDue":
+    case "restore":
+    case "writeSucceeded":
+    case "writeFailed":
+    case "confirmation":
+    case "manualResend":
+      break;
+    default: {
+      const runtimeInput = input as { readonly type?: unknown };
+      throw new TypeError(
+        `Unknown bill retry event: ${String(runtimeInput.type)}`,
+      );
+    }
+  }
   const state = ownState(stateInput);
   if (input.type === "automaticSendDue") {
     if (
@@ -269,6 +288,8 @@ export function advanceBillRetry(
 
   if (input.type === "writeSucceeded") {
     if (input.mode === "manual") {
+      if (state.manualAttempts >= Number.MAX_SAFE_INTEGER)
+        throw new RangeError("manualAttempts cannot exceed MAX_SAFE_INTEGER");
       const entry = event("manual-bill-write-succeeded", input.now);
       const next = appendEvent(
         {
@@ -493,13 +514,25 @@ function optionalFiniteNumber(
 
 function parseEvents(value: unknown): BusinessEvent[] {
   if (!Array.isArray(value)) throw new TypeError("events must be an array");
+  if (value.length > MAX_PERSISTED_EVENTS)
+    throw new TypeError("events exceeds the persisted event limit");
   return value.map((input, index) => {
     const entry = object(input, `events[${index}]`);
-    if (typeof entry.kind !== "string" || entry.kind.length === 0)
-      throw new TypeError(`events[${index}].kind must be a non-empty string`);
+    if (
+      typeof entry.kind !== "string" ||
+      entry.kind.length === 0 ||
+      entry.kind.length > MAX_EVENT_KIND_LENGTH
+    )
+      throw new TypeError(
+        `events[${index}].kind must be a bounded non-empty string`,
+      );
     const at = finiteNumber(entry.at, `events[${index}].at`);
-    if (entry.detail !== undefined && typeof entry.detail !== "string")
-      throw new TypeError(`events[${index}].detail must be a string`);
+    if (
+      entry.detail !== undefined &&
+      (typeof entry.detail !== "string" ||
+        entry.detail.length > MAX_EVENT_DETAIL_LENGTH)
+    )
+      throw new TypeError(`events[${index}].detail must be a bounded string`);
     return entry.detail === undefined
       ? { kind: entry.kind, at }
       : { kind: entry.kind, at, detail: entry.detail };
@@ -634,7 +667,12 @@ export function deserializeBillRetryState(value: unknown): BillRetryState {
   if (
     !Array.isArray(rates) ||
     rates.length !== RATE_FIELDS.length ||
-    !rates.every((rate) => typeof rate === "string" && /^\d+$/u.test(rate)) ||
+    !rates.every(
+      (rate) =>
+        typeof rate === "string" &&
+        rate.length <= MAX_RAW_RATE_DECIMAL_DIGITS &&
+        /^\d+$/u.test(rate),
+    ) ||
     !Array.isArray(periods) ||
     periods.length !== 48 ||
     !periods.every(
