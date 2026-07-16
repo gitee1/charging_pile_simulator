@@ -15,6 +15,7 @@ import {
   remoteStartResponseCodec,
   remoteStopRequestCodec,
   remoteStopResponseCodec,
+  transactionConfirmationCodec,
   transactionRecordCodec,
   type GunCode,
 } from '../../src/core/protocol/messages'
@@ -92,12 +93,23 @@ describe('gun isolation', () => {
         },
       }
       async fireClearedRetry(): Promise<void> {
-        this.cleared.find(({ delay }) => delay === 30_000)?.callback()
+        this.cleared.filter(({ delay }) => delay === 30_000).at(-1)?.callback()
         await Promise.resolve()
         await Promise.resolve()
       }
       retryCount(): number {
         return [...this.active.values()].filter(({ delay }) => delay === 30_000).length
+      }
+      latest(delay: number): { handle: number; callback: () => void } {
+        const entry = [...this.active.entries()].filter(([, task]) => task.delay === delay).at(-1)
+        if (!entry) throw new Error(`No active task for delay ${delay}`)
+        return { handle: entry[0], callback: entry[1].callback }
+      }
+      async fire(handle: number, callback: () => void): Promise<void> {
+        this.active.delete(handle)
+        callback()
+        await Promise.resolve()
+        await Promise.resolve()
       }
     }
     class RetryTransport extends EventEmitter implements PileTransport {
@@ -150,8 +162,62 @@ describe('gun isolation', () => {
     await scheduler.fireClearedRetry()
     expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(sends)
     expect(scheduler.retryCount()).toBe(1)
+    transport.emit('frame', {
+      sequence: 4, encryption: 0, type: 0x40,
+      body: transactionConfirmationCodec.encode({ transactionId, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billRetries.get(transactionId.toString('hex'))?.status).toBe('confirmed'))
+    expect(runtime.billTimerCount).toBe(0)
+    const sendsAfterConfirmation = transport.writes.filter((type) => type === 0x3b).length
+    await scheduler.fireClearedRetry()
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(sendsAfterConfirmation)
     await runtime.stop()
     expect(scheduler.retryCount()).toBe(0)
+
+    const exhaustedScheduler = new RetryScheduler()
+    const exhaustedTransport = new RetryTransport()
+    const exhaustedPile = createPileCode('10000000000007')
+    const exhaustedTransaction = Buffer.from('77777777777777777777777777777777', 'hex')
+    const exhaustedRuntime = new PileRuntime({
+      pileCode: exhaustedPile, pileType: 'AC', gunCodes: [gunCode], transport: exhaustedTransport,
+      billingModel: model, billRetryStrategy: 'FIVE_MINUTE_ONE_RETRY',
+      now: () => exhaustedScheduler.now, scheduler: exhaustedScheduler.api,
+    })
+    await exhaustedRuntime.start()
+    exhaustedTransport.emit('frame', {
+      sequence: 5, encryption: 0, type: 0x06,
+      body: billingModelVerifyResponseCodec.encode({
+        pileCode: exhaustedPile, modelCode: model.modelCode, result: 0,
+      }),
+    })
+    await vi.waitFor(() => expect(exhaustedRuntime.billingModelValid).toBe(true))
+    await exhaustedRuntime.plugIn(gunCode)
+    exhaustedTransport.emit('frame', {
+      sequence: 6, encryption: 0, type: 0x34,
+      body: remoteStartRequestCodec.encode({
+        transactionId: exhaustedTransaction, pileCode: exhaustedPile, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+      }),
+    })
+    await vi.waitFor(() => expect(exhaustedRuntime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
+    await exhaustedRuntime.enterCharging(gunCode)
+    exhaustedScheduler.now += 1_000
+    exhaustedTransport.emit('frame', {
+      sequence: 7, encryption: 0, type: 0x36,
+      body: remoteStopRequestCodec.encode({ pileCode: exhaustedPile, gunCode }),
+    })
+    await vi.waitFor(() => expect(exhaustedRuntime.billRetries.get(exhaustedTransaction.toString('hex'))?.automaticAttempts).toBe(1))
+    expect(exhaustedRuntime.billTimerCount).toBe(1)
+    const exhaustedCallback = exhaustedScheduler.latest(300_000)
+    exhaustedScheduler.now += 300_000
+    await exhaustedScheduler.fire(exhaustedCallback.handle, exhaustedCallback.callback)
+    await vi.waitFor(() => expect(exhaustedRuntime.billRetries.get(exhaustedTransaction.toString('hex'))?.status).toBe('exhausted'))
+    expect(exhaustedRuntime.billTimerCount).toBe(0)
+    const exhaustedSends = exhaustedTransport.writes.filter((type) => type === 0x3b).length
+    exhaustedCallback.callback()
+    await Promise.resolve()
+    expect(exhaustedTransport.writes.filter((type) => type === 0x3b)).toHaveLength(exhaustedSends)
+    await exhaustedRuntime.stop()
   })
 
   it.each([

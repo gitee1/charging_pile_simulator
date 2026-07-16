@@ -146,6 +146,10 @@ export class PileRuntime {
     return this._billingModelValid
   }
 
+  get billTimerCount(): number {
+    return this.billTimers.size
+  }
+
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
@@ -439,7 +443,12 @@ export class PileRuntime {
   private commitBillTransition(previous: BillRetryState, transition: ReturnType<typeof advanceBillRetry>): void {
     this.billRetries.set(previous.transactionKey, transition.state)
     const timer = this.billTimers.get(previous.transactionKey)
-    if (timer !== undefined) this.scheduler.clear(timer)
+    if (timer !== undefined) {
+      this.scheduler.clear(timer)
+      if (this.billTimers.get(previous.transactionKey) === timer) {
+        this.billTimers.delete(previous.transactionKey)
+      }
+    }
     const schedule = transition.effects.find((effect) => effect.type === 'schedule')
     if (schedule) this.restoreBill(transition.state)
   }
@@ -449,7 +458,9 @@ export class PileRuntime {
     const existing = this.billTimers.get(state.transactionKey)
     if (existing !== undefined) {
       this.scheduler.clear(existing)
-      this.billTimers.delete(state.transactionKey)
+      if (this.billTimers.get(state.transactionKey) === existing) {
+        this.billTimers.delete(state.transactionKey)
+      }
     }
     const timer = this.scheduler.set(
       () => {
