@@ -8,7 +8,7 @@ import {
   type BillRetryState,
   type BillRetryStrategy,
 } from '../../core/domain/bill-retry'
-import type { BillRecord } from '../../core/domain/gun-machine'
+import type { BillRecord, GunFault } from '../../core/domain/gun-machine'
 import type { DecodedFrame } from '../../core/protocol/frame'
 import {
   billingModelRequestCodec,
@@ -25,10 +25,11 @@ import {
   type GunCode,
   type PileCode,
 } from '../../core/protocol/messages'
-import { TcpClient } from '../network/tcp-client'
+import { TcpClient, type TcpProtocolFrameEvent } from '../network/tcp-client'
 import { GunRuntime, type PeriodicMessage } from './gun-runtime'
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
+  readonly protocolFrameEvents?: boolean
   start(): Promise<void>
   stop(): Promise<void>
   writeActive(type: number, body: Buffer, signal?: AbortSignal): Promise<number>
@@ -45,6 +46,10 @@ export interface PileRuntimeOptions {
   readonly transport?: PileTransport
   readonly billRetryStrategy?: BillRetryStrategy
   readonly snapshotIntervalMs?: number
+  readonly now?: () => number
+  readonly chargingPowerWatts?: bigint
+  readonly billingSpeed?: number
+  readonly batteryCapacityWh?: bigint
 }
 
 export interface ProtocolRuntimeEvent {
@@ -53,6 +58,10 @@ export interface ProtocolRuntimeEvent {
   readonly type?: number
   readonly sequence?: number
   readonly detail?: string
+  readonly rawHex?: string
+  readonly crc?: 'valid' | 'invalid'
+  readonly pileCode?: PileCode
+  readonly gunCode?: GunCode
 }
 
 export class PileRuntime {
@@ -75,6 +84,19 @@ export class PileRuntime {
     this.onDisconnected()
   }
   private readonly onProtocolErrorListener = (error: unknown): void => this.logError(error)
+  private readonly onProtocolFrameListener = (event: TcpProtocolFrameEvent): void => {
+    this.protocolEvents.push({
+      at: event.at,
+      direction: event.direction === 'rx' ? 'in' : 'out',
+      type: event.type,
+      sequence: event.sequence,
+      detail: event.error,
+      rawHex: event.rawHex,
+      crc: event.crc,
+      pileCode: event.pileCode,
+      gunCode: event.gunCode,
+    })
+  }
 
   constructor(readonly options: PileRuntimeOptions) {
     if (options.gunCodes.length < 1 || options.gunCodes.length > 8) {
@@ -94,6 +116,10 @@ export class PileRuntime {
         gunCode,
         pileType: options.pileType,
         billingModel: options.billingModel,
+        now: options.now,
+        chargingPowerWatts: options.chargingPowerWatts,
+        billingSpeed: options.billingSpeed,
+        batteryCapacityWh: options.batteryCapacityWh,
         send: (message) => this.send(message),
         respond: (sequence, message) => this.writeResponse(sequence, message),
         onBill: (bill) => this.persistAndSendBill(bill),
@@ -106,6 +132,7 @@ export class PileRuntime {
     this.transport.on('online', this.onOnlineListener)
     this.transport.on('recovering', this.onRecoveringListener)
     this.transport.on('protocolError', this.onProtocolErrorListener)
+    this.transport.on('protocolFrame', this.onProtocolFrameListener)
   }
 
   get billingModelValid(): boolean {
@@ -133,6 +160,7 @@ export class PileRuntime {
     this.transport.off('online', this.onOnlineListener)
     this.transport.off('recovering', this.onRecoveringListener)
     this.transport.off('protocolError', this.onProtocolErrorListener)
+    this.transport.off('protocolFrame', this.onProtocolFrameListener)
     await this.transport.stop()
   }
 
@@ -142,7 +170,7 @@ export class PileRuntime {
     if (!gun) return false
     return gun.dispatch({
       type: 'beginAuthorization',
-      now: Date.now(),
+      now: this.now(),
       method,
       request: {
         pileCode: this.options.pileCode,
@@ -156,8 +184,48 @@ export class PileRuntime {
     })
   }
 
+  async takeGun(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'takeGun', now: this.now() })
+  }
+
+  async returnGun(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'returnGun', now: this.now() })
+  }
+
+  async plugIn(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'plugIn', now: this.now() })
+  }
+
+  async unplug(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'unplug', now: this.now() })
+  }
+
+  async enterCharging(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'enterCharging', now: this.now() })
+  }
+
+  async localStop(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'localStop', now: this.now() })
+  }
+
+  async emergencyStop(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'emergencyStop', now: this.now() })
+  }
+
+  async resetEmergencyStop(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'resetEmergencyStop', now: this.now() })
+  }
+
+  async setFault(gunCode: GunCode, fault: GunFault): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'setFault', now: this.now(), fault })
+  }
+
+  async clearFault(gunCode: GunCode): Promise<boolean> {
+    return this.gun(gunCode).dispatch({ type: 'clearFault', now: this.now() })
+  }
+
   snapshot(): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {
-    const now = Date.now()
+    const now = this.now()
     if (now - this.lastSnapshotAt < (this.options.snapshotIntervalMs ?? 250)) return undefined
     this.lastSnapshotAt = now
     return { at: now, guns: [...this.guns.values()].map((gun) => gun.snapshot()) }
@@ -187,47 +255,22 @@ export class PileRuntime {
   }
 
   private async onFrame(frame: DecodedFrame): Promise<void> {
-    this.protocolEvents.push({ at: Date.now(), direction: 'in', type: frame.type, sequence: frame.sequence })
+    if (!this.transport.protocolFrameEvents) {
+      this.protocolEvents.push({ at: this.now(), direction: 'in', type: frame.type, sequence: frame.sequence })
+    }
+    if (
+      frame.type === MessageType.BILLING_MODEL_VERIFY_RESPONSE ||
+      frame.type === MessageType.BILLING_MODEL_RESPONSE
+    ) {
+      try {
+        await this.onBillingModelFrame(frame)
+      } catch (error) {
+        this._billingModelValid = false
+        this.logError(error)
+      }
+      return
+    }
     try {
-      if (frame.type === MessageType.BILLING_MODEL_VERIFY_RESPONSE) {
-        const response = billingModelVerifyResponseCodec.decode(frame.body)
-        if (
-          response.pileCode === this.options.pileCode &&
-          response.modelCode === this.options.billingModel.modelCode &&
-          response.result === 0
-        ) {
-          this._billingModelValid = true
-          this.modelRequestOutstanding = false
-        } else {
-          this._billingModelValid = false
-          if (!this.modelRequestOutstanding) {
-            this.modelRequestOutstanding = true
-            await this.send({ type: MessageType.BILLING_MODEL_REQUEST, body: { pileCode: this.options.pileCode } })
-          }
-        }
-        return
-      }
-      if (frame.type === MessageType.BILLING_MODEL_RESPONSE) {
-        const response = billingModelResponseCodec.decode(frame.body)
-        if (response.pileCode !== this.options.pileCode) throw new Error('Billing model pile identity mismatch')
-        const model: BillingModel = {
-          modelCode: response.modelCode,
-          sharpElectricityRate: response.sharpElectricityRate,
-          sharpServiceRate: response.sharpServiceRate,
-          peakElectricityRate: response.peakElectricityRate,
-          peakServiceRate: response.peakServiceRate,
-          flatElectricityRate: response.flatElectricityRate,
-          flatServiceRate: response.flatServiceRate,
-          valleyElectricityRate: response.valleyElectricityRate,
-          valleyServiceRate: response.valleyServiceRate,
-          lossPercent: response.lossPercent,
-          periods: response.periods,
-        }
-        for (const gun of this.guns.values()) gun.updateBillingModel(model)
-        this._billingModelValid = true
-        this.modelRequestOutstanding = false
-        return
-      }
       if (frame.type === MessageType.REALTIME_REQUEST) {
         const request = realtimeRequestCodec.decode(frame.body)
         const gun = this.matchGun(request.pileCode, request.gunCode)
@@ -245,20 +288,20 @@ export class PileRuntime {
           })
           return
         }
-        await gun.dispatch({ type: 'remoteStart', now: Date.now(), request }, frame.sequence)
+        await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
         return
       }
       if (frame.type === MessageType.PLATFORM_START_RESPONSE) {
         const response = platformStartResponseCodec.decode(frame.body)
         const gun = this.matchGun(response.pileCode, response.gunCode)
         const attempt = gun.gunState.authAttempt
-        if (attempt) await gun.dispatch({ type: 'authorizationResponse', now: Date.now(), generation: attempt.generation, response })
+        if (attempt) await gun.dispatch({ type: 'authorizationResponse', now: this.now(), generation: attempt.generation, response })
         return
       }
       if (frame.type === MessageType.REMOTE_STOP_REQUEST) {
         const request = remoteStopRequestCodec.decode(frame.body)
         await this.matchGun(request.pileCode, request.gunCode).dispatch({
-          type: 'remoteStop', now: Date.now(), request,
+          type: 'remoteStop', now: this.now(), request,
         }, frame.sequence)
         return
       }
@@ -267,13 +310,51 @@ export class PileRuntime {
         const key = confirmation.transactionId.toString('hex')
         const state = this.billRetries.get(key)
         if (state) this.commitBillTransition(state, advanceBillRetry(state, {
-          type: 'confirmation', now: Date.now(), result: confirmation.result,
+          type: 'confirmation', now: this.now(), result: confirmation.result,
         }))
       }
     } catch (error) {
-      this._billingModelValid = false
       this.logError(error)
     }
+  }
+
+  private async onBillingModelFrame(frame: DecodedFrame): Promise<void> {
+    if (frame.type === MessageType.BILLING_MODEL_VERIFY_RESPONSE) {
+      const response = billingModelVerifyResponseCodec.decode(frame.body)
+      if (
+        response.pileCode === this.options.pileCode &&
+        response.modelCode === this.options.billingModel.modelCode &&
+        response.result === 0
+      ) {
+        this._billingModelValid = true
+        this.modelRequestOutstanding = false
+      } else {
+        this._billingModelValid = false
+        if (!this.modelRequestOutstanding) {
+          this.modelRequestOutstanding = true
+          await this.send({ type: MessageType.BILLING_MODEL_REQUEST, body: { pileCode: this.options.pileCode } })
+        }
+      }
+      return
+    }
+    const response = billingModelResponseCodec.decode(frame.body)
+    if (response.pileCode !== this.options.pileCode) throw new Error('Billing model pile identity mismatch')
+    const model: BillingModel = {
+      modelCode: response.modelCode,
+      sharpElectricityRate: response.sharpElectricityRate,
+      sharpServiceRate: response.sharpServiceRate,
+      peakElectricityRate: response.peakElectricityRate,
+      peakServiceRate: response.peakServiceRate,
+      flatElectricityRate: response.flatElectricityRate,
+      flatServiceRate: response.flatServiceRate,
+      valleyElectricityRate: response.valleyElectricityRate,
+      valleyServiceRate: response.valleyServiceRate,
+      lossPercent: response.lossPercent,
+      periods: response.periods,
+    }
+    for (const gun of this.guns.values()) gun.updateBillingModel(model)
+    this._billingModelValid = true
+    this.modelRequestOutstanding = false
   }
 
   private matchGun(pileCode: PileCode, gunCode: GunCode): GunRuntime {
@@ -281,6 +362,16 @@ export class PileRuntime {
     const gun = this.guns.get(gunCode)
     if (!gun) throw new Error('Platform message gun identity mismatch')
     return gun
+  }
+
+  private gun(gunCode: GunCode): GunRuntime {
+    const gun = this.guns.get(gunCode)
+    if (!gun) throw new Error('Unknown gun')
+    return gun
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
   }
 
   private async send(message: PeriodicMessage | {
@@ -291,33 +382,50 @@ export class PileRuntime {
     readonly body: Parameters<typeof billingModelRequestCodec.encode>[0]
   }): Promise<void> {
     const codec = codecMap[message.type] as { encode(value: unknown): Buffer }
-    const sequence = await this.transport.writeActive(message.type, codec.encode(message.body))
-    this.protocolEvents.push({ at: Date.now(), direction: 'out', type: message.type, sequence })
+    const retryState = message.type === MessageType.TRANSACTION_RECORD && 'transactionId' in message.body
+      ? this.billRetries.get((message.body.transactionId as Buffer).toString('hex'))
+      : undefined
+    try {
+      const sequence = await this.transport.writeActive(message.type, codec.encode(message.body))
+      if (!this.transport.protocolFrameEvents) {
+        this.protocolEvents.push({ at: this.now(), direction: 'out', type: message.type, sequence })
+      }
+      if (retryState) {
+        this.commitBillTransition(retryState, advanceBillRetry(retryState, {
+          type: 'writeSucceeded', now: this.now(), mode: 'automatic',
+        }))
+      }
+    } catch (error) {
+      if (retryState) {
+        this.commitBillTransition(retryState, advanceBillRetry(retryState, {
+          type: 'writeFailed', now: this.now(), mode: 'automatic', reason: String(error),
+        }))
+      }
+      throw error
+    }
   }
 
   private async writeResponse(sequence: number, message: PeriodicMessage): Promise<void> {
     const codec = codecMap[message.type] as { encode(value: unknown): Buffer }
     await this.transport.writeResponse(sequence, message.type, codec.encode(message.body))
-    this.protocolEvents.push({ at: Date.now(), direction: 'out', type: message.type, sequence })
+    if (!this.transport.protocolFrameEvents) {
+      this.protocolEvents.push({ at: this.now(), direction: 'out', type: message.type, sequence })
+    }
   }
 
   private async persistAndSendBill(bill: BillRecord): Promise<void> {
     const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
     this.billRetries.set(state.transactionKey, state)
-    await this.sendBill(state)
   }
 
   private async sendBill(state: BillRetryState): Promise<void> {
-    const due = advanceBillRetry(state, { type: 'automaticSendDue', now: Date.now() })
+    const due = advanceBillRetry(state, { type: 'automaticSendDue', now: this.now() })
     const send = due.effects.find((effect) => effect.type === 'send')
     if (!send) return
     try {
       await this.send(send.message)
-      this.commitBillTransition(state, advanceBillRetry(state, { type: 'writeSucceeded', now: Date.now(), mode: 'automatic' }))
-    } catch (error) {
-      this.commitBillTransition(state, advanceBillRetry(state, {
-        type: 'writeFailed', now: Date.now(), mode: 'automatic', reason: String(error),
-      }))
+    } catch {
+      // send() records the failed write against the retry state.
     }
   }
 
@@ -332,11 +440,11 @@ export class PileRuntime {
   private restoreBill(state: BillRetryState): void {
     if (state.status !== 'pending' || state.nextRetryAt === undefined) return
     const timer = setTimeout(() => void this.sendBill(this.billRetries.get(state.transactionKey) ?? state),
-      Math.max(0, state.nextRetryAt - Date.now()))
+      Math.max(0, state.nextRetryAt - this.now()))
     this.billTimers.set(state.transactionKey, timer)
   }
 
   private logError(error: unknown): void {
-    this.protocolEvents.push({ at: Date.now(), direction: 'error', detail: error instanceof Error ? error.message : String(error) })
+    this.protocolEvents.push({ at: this.now(), direction: 'error', detail: error instanceof Error ? error.message : String(error) })
   }
 }

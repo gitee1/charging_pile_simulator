@@ -6,13 +6,22 @@ import { BillingEngine, type BillingSnapshot } from '../../src/core/billing/engi
 import { ProtocolClock } from '../../src/core/billing/clock'
 import type { GunState } from '../../src/core/domain/gun-machine'
 import {
+  billingModelVerifyResponseCodec,
   createGunCode,
   createPileCode,
   MessageType,
+  realtimeDataCodec,
+  remoteStartRequestCodec,
+  remoteStartResponseCodec,
+  remoteStopRequestCodec,
+  remoteStopResponseCodec,
+  transactionRecordCodec,
   type GunCode,
 } from '../../src/core/protocol/messages'
+import { TcpClient } from '../../src/main/network/tcp-client'
 import type { PileTransport } from '../../src/main/runtime/pile-runtime'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
+import { FakePlatform } from './fake-platform'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -64,6 +73,134 @@ function meteredSnapshot(state: GunState, now: number): BillingSnapshot {
 }
 
 describe('gun isolation', () => {
+  it('settles a live remote TCP stop with one nonzero billing snapshot shared by 0x13 and 0x3B', async () => {
+    const platform = new FakePlatform()
+    let now = Date.parse('2026-01-01T00:00:00.000Z')
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transactionId = Buffer.from('11111111111111111111111111111111', 'hex')
+    const port = await platform.listen()
+    const transport = new TcpClient({
+      host: '127.0.0.1', port, pileCode, pileType: 'AC', gunCodes: [gunCode],
+      heartbeatIntervalMs: 60_000, loginTimeoutMs: 200, reconnectDelaysMs: [],
+    })
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model,
+      now: () => now, chargingPowerWatts: 10_000n,
+    })
+    try {
+      await runtime.start()
+      await platform.waitForType(0x05)
+      const socket = platform.socketForPile(pileCode)
+      platform.send(socket, 20, 0x06, billingModelVerifyResponseCodec.encode({
+        pileCode, modelCode: model.modelCode, result: 0,
+      }))
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+      await runtime.plugIn(gunCode)
+      platform.send(socket, 21, 0x34, remoteStartRequestCodec.encode({
+        transactionId, pileCode, gunCode, logicalCard: '0000000000000001' as never,
+        physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      }))
+      await platform.waitForType(0x33)
+      await runtime.enterCharging(gunCode)
+      now += 360_000
+      platform.send(socket, 22, 0x36, remoteStopRequestCodec.encode({ pileCode, gunCode }))
+      const stopFrame = await platform.waitForType(0x35)
+      const realtimeFrame = await platform.waitForType(0x13, ({ body }) => realtimeDataCodec.decode(body).status === 2)
+      const billFrame = await platform.waitForType(0x3b)
+
+      expect(stopFrame.sequence).toBe(22)
+      expect(remoteStopResponseCodec.decode(stopFrame.body)).toMatchObject({ result: 1, failureReason: 0 })
+      const realtime = realtimeDataCodec.decode(realtimeFrame.body)
+      const bill = transactionRecordCodec.decode(billFrame.body)
+      expect(realtime.energyTenThousandths).toBeGreaterThan(0n)
+      expect(bill.totalEnergyTenThousandths).toBeGreaterThan(0n)
+      expect(realtime.energyTenThousandths).toBe(bill.totalEnergyTenThousandths)
+      expect(realtime.lossEnergyTenThousandths).toBe(bill.totalLossEnergyTenThousandths)
+      expect(realtime.amountTenThousandths).toBe(bill.totalAmountTenThousandths)
+      expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle')
+      expect(runtime.protocolEvents.filter(({ type }) => type !== undefined).map(({ type }) => type)).toEqual(
+        expect.arrayContaining([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x34, 0x33, 0x36, 0x35, 0x13, 0x3b]),
+      )
+      expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
+        direction: 'out', type: 0x13, pileCode, gunCode, crc: 'valid', rawHex: expect.any(String),
+      }))
+    } finally {
+      await runtime.stop()
+      await platform.close()
+    }
+  })
+
+  it('runs two independent remote TCP orders on a four-gun DC pile while two guns remain idle', async () => {
+    const platform = new FakePlatform()
+    let now = Date.parse('2026-01-01T01:00:00.000Z')
+    const pileCode = createPileCode('10000000000002')
+    const gunCodes = Array.from({ length: 4 }, (_, index) => createGunCode(String(index + 1).padStart(2, '0')))
+    const transactionIds = [
+      Buffer.from('11111111111111111111111111111111', 'hex'),
+      Buffer.from('22222222222222222222222222222222', 'hex'),
+    ]
+    const port = await platform.listen()
+    const transport = new TcpClient({
+      host: '127.0.0.1', port, pileCode, pileType: 'DC', gunCodes,
+      heartbeatIntervalMs: 60_000, loginTimeoutMs: 200, reconnectDelaysMs: [],
+    })
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'DC', gunCodes, transport, billingModel: model,
+      now: () => now, chargingPowerWatts: 20_000n,
+    })
+    try {
+      await runtime.start()
+      await platform.waitForType(0x05)
+      const socket = platform.socketForPile(pileCode)
+      platform.send(socket, 30, 0x06, billingModelVerifyResponseCodec.encode({
+        pileCode, modelCode: model.modelCode, result: 0,
+      }))
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+
+      for (let index = 0; index < 2; index += 1) {
+        const gunCode = gunCodes[index]!
+        const transactionId = transactionIds[index]!
+        await runtime.takeGun(gunCode)
+        await runtime.plugIn(gunCode)
+        platform.send(socket, 40 + index, 0x34, remoteStartRequestCodec.encode({
+          transactionId, pileCode, gunCode, logicalCard: `000000000000000${index + 1}` as never,
+          physicalCard: Buffer.alloc(8, index), balance: 1_000_000n,
+        }))
+        const response = await platform.waitForType(0x33, ({ body }) => body.subarray(0, 16).equals(transactionId))
+        expect(remoteStartResponseCodec.decode(response.body)).toMatchObject({ result: 1, failureReason: 0 })
+        await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
+        expect(await runtime.enterCharging(gunCode)).toBe(true)
+      }
+      expect(gunCodes.map((gunCode) => runtime.guns.get(gunCode)?.gunState.phase)).toEqual([
+        'charging', 'charging', 'idle', 'idle',
+      ])
+
+      now += 180_000
+      for (let index = 0; index < 2; index += 1) {
+        const gunCode = gunCodes[index]!
+        platform.send(socket, 50 + index, 0x36, remoteStopRequestCodec.encode({ pileCode, gunCode }))
+        await platform.waitForType(0x35, ({ sequence }) => sequence === 50 + index)
+      }
+      const bills = await Promise.all(transactionIds.map((transactionId) =>
+        platform.waitForType(0x3b, ({ body }) => body.subarray(0, 16).equals(transactionId))))
+      expect(bills.map(({ body }) => transactionRecordCodec.decode(body)).map((bill) => ({
+        transactionId: bill.transactionId.toString('hex'), gunCode: bill.gunCode,
+        energy: bill.totalEnergyTenThousandths,
+      }))).toEqual([
+        { transactionId: transactionIds[0]!.toString('hex'), gunCode: gunCodes[0], energy: 10_000n },
+        { transactionId: transactionIds[1]!.toString('hex'), gunCode: gunCodes[1], energy: 10_000n },
+      ])
+      expect(gunCodes.map((gunCode) => runtime.guns.get(gunCode)?.gunState.phase)).toEqual([
+        'idle', 'idle', 'idle', 'idle',
+      ])
+      expect([...runtime.billRetries.keys()].sort()).toEqual(transactionIds.map((id) => id.toString('hex')).sort())
+    } finally {
+      await runtime.stop()
+      await platform.close()
+    }
+  })
+
   it('runs two complete orders on a four-gun pile without sharing transaction, timer, stop, or bill state', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))

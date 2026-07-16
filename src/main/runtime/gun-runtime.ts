@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 
-import type { BillingSnapshot } from '../../core/billing/engine'
+import { BillingEngine, type BillingSnapshot } from '../../core/billing/engine'
+import { ProtocolClock } from '../../core/billing/clock'
 import type { BillingModel } from '../../core/billing/model'
 import {
   createInitialGunState,
@@ -39,6 +40,10 @@ export interface GunRuntimeOptions {
   readonly onBill?: (bill: BillRecord) => void | Promise<void>
   readonly onEvent?: (effect: Extract<GunEffect, { type: 'event' }>) => void
   readonly snapshot?: () => BillingSnapshot | undefined
+  readonly now?: () => number
+  readonly chargingPowerWatts?: bigint
+  readonly billingSpeed?: number
+  readonly batteryCapacityWh?: bigint
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -64,6 +69,8 @@ export class GunRuntime {
   private cadenceCharging = false
   private displayTransactionId?: string
   private displayFault?: GunFault
+  private billingEngine?: BillingEngine
+  private billingAt?: number
   private state: GunState
 
   constructor(private readonly options: GunRuntimeOptions) {
@@ -120,11 +127,19 @@ export class GunRuntime {
   }
 
   async dispatch(command: GunCommand, responseSequence?: number): Promise<boolean> {
-    const transition = reduceGun(this.state, command)
+    const previousPhase = this.state.phase
+    const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
+    if (transition.accepted && previousPhase !== 'charging' && this.state.phase === 'charging') {
+      this.startBilling(this.commandTime(command))
+    }
     this.cadenceCharging = this.state.phase === 'charging'
     if (this.running) this.schedulePeriodic()
     await this.applyEffects(transition.effects, responseSequence)
+    if (previousPhase === 'charging' && this.state.phase !== 'charging') {
+      this.billingEngine = undefined
+      this.billingAt = undefined
+    }
     return transition.accepted
   }
 
@@ -221,6 +236,10 @@ export class GunRuntime {
 
   private realtime(): RealtimeData {
     const active = this.state.phase === 'charging' || this.cadenceCharging
+    const billing = active ? this.currentBillingSnapshot(this.now()) : this.state.startAttempt?.snapshot
+    const chargedMinutes = billing
+      ? Math.max(0, Math.floor((billing.endTime.getTime() - billing.startTime.getTime()) / 60_000))
+      : 0
     return {
       transactionId: this.transactionId(),
       pileCode: this.options.pileCode,
@@ -234,13 +253,73 @@ export class GunRuntime {
       gunCableCode: 0n,
       socPercent: this.options.pileType === 'DC' ? 20 : 0,
       batteryMaxTemperatureCelsius: this.options.pileType === 'DC' ? 30 : -50,
-      chargedMinutes: 0,
+      chargedMinutes,
       remainingMinutes: this.options.pileType === 'DC' ? 60 : 0,
-      energyTenThousandths: 0n,
-      lossEnergyTenThousandths: 0n,
-      amountTenThousandths: 0n,
+      energyTenThousandths: billing?.totalEnergy4 ?? 0n,
+      lossEnergyTenThousandths: billing?.totalLossEnergy4 ?? 0n,
+      amountTenThousandths: billing?.totalAmount4 ?? 0n,
       hardwareFaults: { ...HARDWARE_OK, emergencyStop: this.state.emergencyStopped },
     }
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  private commandTime(command: GunCommand): number {
+    return command.now
+  }
+
+  private withFinalSnapshot(command: GunCommand): GunCommand {
+    if (this.state.phase !== 'charging') return command
+    switch (command.type) {
+      case 'unplug':
+      case 'setFault':
+      case 'emergencyStop':
+      case 'localStop':
+      case 'remoteStop':
+      case 'stopCharging':
+        return command.snapshot === undefined
+          ? { ...command, snapshot: this.currentBillingSnapshot(command.now) }
+          : command
+      default:
+        return command
+    }
+  }
+
+  private startBilling(now: number): void {
+    const attempt = this.state.startAttempt
+    if (!attempt) return
+    const clock = new ProtocolClock(() => attempt.createdAt)
+    clock.enableTestOffset(attempt.clockOffsetMs)
+    this.billingEngine = new BillingEngine({
+      attempt: clock.createStartAttempt(attempt.model),
+      startSystemTimeMs: attempt.createdAt,
+      meterStart4: attempt.snapshot.meterStart4,
+      batteryCapacityWh: this.options.batteryCapacityWh ?? 100_000n,
+      initialSocPercent: this.state.initialSocPercent,
+    })
+    this.billingAt = attempt.createdAt
+    this.advanceBilling(now)
+  }
+
+  private currentBillingSnapshot(now: number): BillingSnapshot | undefined {
+    const supplied = this.options.snapshot?.()
+    if (supplied !== undefined) return supplied
+    this.advanceBilling(now)
+    return this.billingEngine?.snapshot()
+  }
+
+  private advanceBilling(now: number): void {
+    if (!this.billingEngine || this.billingAt === undefined) return
+    const at = Math.max(now, this.billingAt)
+    if (at === this.billingAt) return
+    this.billingEngine.advance({
+      systemTimeMs: at,
+      powerWatts: this.options.chargingPowerWatts ?? 10_000n,
+      speed: this.options.billingSpeed ?? 1,
+    })
+    this.billingAt = at
   }
 
   private bmsDemand(): BmsDemand {

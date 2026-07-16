@@ -9,7 +9,7 @@ import {
   heartbeatRequestCodec,
   heartbeatResponseCodec,
 } from '../../src/core/protocol/messages'
-import { ActiveSequence, TcpClient } from '../../src/main/network/tcp-client'
+import { ActiveSequence, TcpClient, type TcpProtocolFrameEvent } from '../../src/main/network/tcp-client'
 import { FakePlatform } from './fake-platform'
 
 const pileCode = createPileCode('10000000000001')
@@ -18,6 +18,7 @@ const platforms: FakePlatform[] = []
 const clients: TcpClient[] = []
 
 afterEach(async () => {
+  vi.useRealTimers()
   await Promise.all(clients.splice(0).map((client) => client.stop()))
   await Promise.all(platforms.splice(0).map((platform) => platform.close()))
 })
@@ -57,6 +58,44 @@ function clientSocket(tcp: TcpClient): Socket {
 }
 
 describe('TCP login and heartbeat supervision', () => {
+  it('defaults heartbeat scheduling to the configured ten-second standard', async () => {
+    vi.useFakeTimers()
+    const tcp = new TcpClient({
+      host: '127.0.0.1', port: 1, pileCode, pileType: 'AC', gunCodes,
+    })
+
+    expect(tcp.heartbeatPeriodMs).toBe(10_000)
+    await tcp.stop()
+  })
+
+  it('emits immutable protocol frame events for login, heartbeat, business, and malformed traffic', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    const events: TcpProtocolFrameEvent[] = []
+    tcp.on('protocolFrame', (event: TcpProtocolFrameEvent) => events.push(event))
+
+    await tcp.start()
+    await platform.waitForFrames(3)
+    const login = platform.frames[0]!
+    platform.send(login.socket, 88, 0x12, Buffer.concat([Buffer.from(pileCode, 'hex'), Buffer.from(gunCodes[0], 'hex')]))
+    const bad = Buffer.from([0x68, 0x04, 0x01, 0x00, 0x00, 0x12, 0x00, 0x00])
+    platform.sendRaw(login.socket, bad)
+    await waitFor(() => events.some(({ crc }) => crc === 'invalid'), 'bad frame event')
+
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ direction: 'tx', type: 0x01, sequence: 0, crc: 'valid', pileCode }),
+      expect.objectContaining({ direction: 'rx', type: 0x02, sequence: 0, crc: 'valid', pileCode }),
+      expect.objectContaining({ direction: 'tx', type: 0x03, crc: 'valid', pileCode, gunCode: gunCodes[0] }),
+      expect.objectContaining({ direction: 'rx', type: 0x04, crc: 'valid', pileCode, gunCode: gunCodes[0] }),
+      expect.objectContaining({ direction: 'rx', type: 0x12, sequence: 88, crc: 'valid', pileCode, gunCode: gunCodes[0] }),
+      expect.objectContaining({ direction: 'rx', crc: 'invalid', error: 'CRC_MISMATCH' }),
+    ]))
+    const firstRaw = events[0]!.rawHex
+    login.body.fill(0xff)
+    expect(events[0]!.rawHex).toBe(firstRaw)
+  })
+
   it('wraps the pile active sequence and resets it for a new connection', () => {
     const sequence = new ActiveSequence()
     expect(sequence.take()).toBe(0)
@@ -238,6 +277,35 @@ describe('TCP login and heartbeat supervision', () => {
 
     expect(delays.slice(0, 3)).toEqual([5, 10, 30])
     expect(tcp.state).toBe('recovering')
+  })
+
+  it('uses the complete default reconnect cadence through a controllable scheduler', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const scheduled: Array<{ callback: () => void; delay: number; cancelled: boolean }> = []
+    const tcp = client(await platform.listen(), {
+      heartbeatIntervalMs: 60_000,
+      reconnectDelaysMs: undefined,
+      reconnectScheduler: {
+        set: (callback, delay) => {
+          const task = { callback, delay, cancelled: false }
+          scheduled.push(task)
+          return task
+        },
+        clear: (handle) => void ((handle as { cancelled: boolean }).cancelled = true),
+      },
+    })
+    await tcp.start()
+    platform.loginResult = 1
+    platform.drop(platform.frames[0]!.socket)
+
+    for (let index = 0; index < 5; index += 1) {
+      await waitFor(() => scheduled.length > index, `reconnect schedule ${index + 1}`)
+      const task = scheduled[index]!
+      task.callback()
+      await waitFor(() => platform.frames.filter(({ type }) => type === 0x01).length >= index + 2, `reconnect login ${index + 1}`)
+    }
+    expect(scheduled.slice(0, 5).map(({ delay }) => delay)).toEqual([1_000, 2_000, 5_000, 10_000, 30_000])
   })
 
   it('resets reconnect backoff after every successful login', async () => {

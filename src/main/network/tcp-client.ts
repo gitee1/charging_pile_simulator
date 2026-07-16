@@ -5,6 +5,7 @@ import { encodeFrame, type DecodedFrame } from '../../core/protocol/frame'
 import {
   heartbeatRequestCodec,
   heartbeatResponseCodec,
+  codecMap,
   createGunCount,
   loginRequestCodec,
   loginResponseCodec,
@@ -31,6 +32,24 @@ export interface TcpClientOptions {
   readonly loginTimeoutMs?: number
   readonly reconnectDelaysMs?: readonly number[]
   readonly gunStatus?: (gunCode: GunCode) => 0 | 1
+  readonly reconnectScheduler?: ReconnectScheduler
+}
+
+export interface ReconnectScheduler {
+  set(callback: () => void, delayMs: number): unknown
+  clear(handle: unknown): void
+}
+
+export interface TcpProtocolFrameEvent {
+  readonly at: number
+  readonly direction: 'rx' | 'tx'
+  readonly rawHex: string
+  readonly type?: number
+  readonly sequence?: number
+  readonly crc: 'valid' | 'invalid'
+  readonly pileCode?: PileCode
+  readonly gunCode?: GunCode
+  readonly error?: string
 }
 
 interface OutstandingHeartbeat {
@@ -64,6 +83,7 @@ export class ActiveSequence {
 }
 
 export class TcpClient extends EventEmitter {
+  readonly protocolFrameEvents = true
   private socket?: Socket
   private decoder = new FrameStreamDecoder()
   private readonly sequence = new ActiveSequence()
@@ -71,7 +91,7 @@ export class TcpClient extends EventEmitter {
   private loginTimer?: ReturnType<typeof setTimeout>
   private heartbeatTimers = new Map<GunCode, ReturnType<typeof setTimeout>>()
   private readonly outstanding = new Map<GunCode, OutstandingHeartbeat>()
-  private reconnectTimer?: ReturnType<typeof setTimeout>
+  private reconnectTimer?: unknown
   private reconnectIndex = 0
   private stopped = true
   private startResolve?: () => void
@@ -83,6 +103,7 @@ export class TcpClient extends EventEmitter {
   private readonly heartbeatIntervalMs: number
   private readonly loginTimeoutMs: number
   private readonly reconnectDelaysMs: readonly number[]
+  private readonly reconnectScheduler: ReconnectScheduler
   private _state: TcpClientState = 'disconnected'
 
   constructor(readonly options: TcpClientOptions) {
@@ -90,9 +111,13 @@ export class TcpClient extends EventEmitter {
     if (options.gunCodes.length < 1 || options.gunCodes.length > 8) {
       throw new RangeError('A pile must have from one to eight guns')
     }
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 10_000
     this.loginTimeoutMs = options.loginTimeoutMs ?? 10_000
     this.reconnectDelaysMs = options.reconnectDelaysMs ?? [1_000, 2_000, 5_000, 10_000, 30_000]
+    this.reconnectScheduler = options.reconnectScheduler ?? {
+      set: (callback, delayMs) => setTimeout(callback, delayMs),
+      clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    }
   }
 
   get state(): TcpClientState {
@@ -101,6 +126,10 @@ export class TcpClient extends EventEmitter {
 
   get outstandingHeartbeatCount(): number {
     return this.outstanding.size
+  }
+
+  get heartbeatPeriodMs(): number {
+    return this.heartbeatIntervalMs
   }
 
   start(): Promise<void> {
@@ -212,10 +241,20 @@ export class TcpClient extends EventEmitter {
     if (this.socket !== socket) return
     for (const result of this.decoder.push(chunk)) {
       if (!result.ok) {
+        const raw = result.candidate ?? result.discarded
+        this.emitProtocolFrame({
+          direction: 'rx', raw, crc: 'invalid', error: result.error.code,
+          sequence: raw.length >= 4 ? raw.readUInt16LE(2) : undefined,
+          type: raw.length >= 6 ? raw[5] : undefined,
+        })
         this.emit('protocolError', result.error)
         this.recover(new Error(`Malformed platform frame: ${result.error.code}`))
         return
       }
+      this.emitProtocolFrame({
+        direction: 'rx', raw: result.wire, crc: 'valid',
+        sequence: result.frame.sequence, type: result.frame.type, body: result.frame.body,
+      })
       this.handleFrame(result.frame)
     }
   }
@@ -304,6 +343,7 @@ export class TcpClient extends EventEmitter {
       return Promise.reject(new Error('TCP client is not writable'))
     }
     const wire = encodeFrame({ sequence, encryption: 0, type, body })
+    this.emitProtocolFrame({ direction: 'tx', raw: wire, crc: 'valid', sequence, type, body })
     return new Promise<void>((resolve, reject) => {
       let settled = false
       const settle = (error?: Error): void => {
@@ -327,6 +367,26 @@ export class TcpClient extends EventEmitter {
 
   private nextSequence(): number {
     return this.sequence.take()
+  }
+
+  private emitProtocolFrame(input: {
+    readonly direction: 'rx' | 'tx'
+    readonly raw: Buffer
+    readonly crc: 'valid' | 'invalid'
+    readonly sequence?: number
+    readonly type?: number
+    readonly body?: Buffer
+    readonly error?: string
+  }): void {
+    const identity = input.type === undefined || input.body === undefined
+      ? {}
+      : decodeFrameIdentity(input.type, input.body)
+    const event: TcpProtocolFrameEvent = Object.freeze({
+      at: Date.now(), direction: input.direction, rawHex: input.raw.toString('hex'),
+      type: input.type, sequence: input.sequence, crc: input.crc, error: input.error,
+      ...identity,
+    })
+    this.emit('protocolFrame', event)
   }
 
   private failAuthentication(error: Error): void {
@@ -393,7 +453,7 @@ export class TcpClient extends EventEmitter {
     const index = Math.min(this.reconnectIndex, this.reconnectDelaysMs.length - 1)
     const delay = this.reconnectDelaysMs[index]
     this.reconnectIndex += 1
-    this.reconnectTimer = setTimeout(() => {
+    this.reconnectTimer = this.reconnectScheduler.set(() => {
       this.reconnectTimer = undefined
       this.connect(true)
     }, delay)
@@ -410,7 +470,7 @@ export class TcpClient extends EventEmitter {
 
   private clearTimers(): void {
     this.clearConnectionTimers()
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    if (this.reconnectTimer !== undefined) this.reconnectScheduler.clear(this.reconnectTimer)
     this.reconnectTimer = undefined
   }
 
@@ -462,4 +522,21 @@ export class TcpClient extends EventEmitter {
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value))
+}
+
+function decodeFrameIdentity(type: number, body: Buffer): { pileCode?: PileCode; gunCode?: GunCode } {
+  const codecs = codecMap as Readonly<Record<number, { decode(value: Buffer): unknown }>>
+  const codec = codecs[type]
+  if (!codec) return {}
+  try {
+    const decoded = codec.decode(body)
+    if (typeof decoded !== 'object' || decoded === null) return {}
+    const value = decoded as { pileCode?: unknown; gunCode?: unknown }
+    return {
+      ...(typeof value.pileCode === 'string' ? { pileCode: value.pileCode as PileCode } : {}),
+      ...(typeof value.gunCode === 'string' ? { gunCode: value.gunCode as GunCode } : {}),
+    }
+  } catch {
+    return {}
+  }
 }

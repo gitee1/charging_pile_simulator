@@ -84,6 +84,28 @@ export class FakePlatform {
     return this.frames
   }
 
+  async waitForType(
+    type: number,
+    predicate: (frame: ReceivedFrame) => boolean = () => true,
+    timeoutMs = 1_000,
+  ): Promise<ReceivedFrame> {
+    const deadline = Date.now() + timeoutMs
+    while (true) {
+      const frame = this.frames.find((candidate) => candidate.type === type && predicate(candidate))
+      if (frame) return frame
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error(`Timed out waiting for frame type 0x${type.toString(16)}`)
+      await this.waitForFrames(this.frames.length + 1, remaining)
+    }
+  }
+
+  socketForPile(pileCode: PileCode): Socket {
+    const login = this.frames.find(({ type, body }) =>
+      type === 0x01 && body.subarray(0, 7).toString('hex') === pileCode)
+    if (!login) throw new Error(`No connection for pile ${pileCode}`)
+    return login.socket
+  }
+
   async waitForConnections(count: number, timeoutMs = 1_000): Promise<void> {
     const deadline = Date.now() + timeoutMs
     while (this.sockets.size < count) {

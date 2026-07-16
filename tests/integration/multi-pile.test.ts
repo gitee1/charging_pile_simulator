@@ -28,6 +28,52 @@ async function waitFor(predicate: () => boolean, message: string, timeoutMs = 1_
 }
 
 describe('multiple pile manager', () => {
+  it('runs ten mixed AC/DC pile runtimes over real TCP, rejects the eleventh, and releases capacity', async () => {
+    const platform = new FakePlatform()
+    const runtimes = new Map<string, PileRuntime>()
+    const pileCodes = Array.from({ length: 11 }, (_, index) =>
+      createPileCode(`1000000000${String(index + 1).padStart(4, '0')}`))
+    try {
+      const port = await platform.listen()
+      const manager = new RuntimeManager({
+        create: (id) => {
+          const index = Number(id.slice(5))
+          const pileCode = pileCodes[index]!
+          const runtime = new PileRuntime({
+            pileCode,
+            pileType: index % 2 === 0 ? 'AC' : 'DC',
+            gunCodes: [createGunCode('01'), createGunCode('02')],
+            billingModel,
+            transport: new TcpClient({
+              host: '127.0.0.1', port, pileCode,
+              pileType: index % 2 === 0 ? 'AC' : 'DC',
+              gunCodes: [createGunCode('01'), createGunCode('02')],
+              heartbeatIntervalMs: 60_000, loginTimeoutMs: 500, reconnectDelaysMs: [],
+            }),
+          })
+          runtimes.set(id, runtime)
+          return runtime
+        },
+      })
+      await Promise.all(Array.from({ length: 10 }, (_, index) => manager.start(`pile-${index}`)))
+      await platform.waitForConnections(10)
+      expect(platform.frames.filter(({ type }) => type === 0x01)).toHaveLength(10)
+      expect([...runtimes.values()].map((runtime) => runtime.options.pileType)).toEqual([
+        'AC', 'DC', 'AC', 'DC', 'AC', 'DC', 'AC', 'DC', 'AC', 'DC',
+      ])
+      await expect(manager.start('pile-10')).rejects.toBeInstanceOf(RuntimeCapacityError)
+      await manager.stop('pile-0')
+      await manager.start('pile-10')
+      await waitFor(() => platform.frames.filter(({ type }) => type === 0x01).length === 11, 'replacement pile login')
+      expect(manager.size).toBe(10)
+      await manager.stopAll()
+      expect(manager.size).toBe(0)
+    } finally {
+      await Promise.all([...runtimes.values()].map((runtime) => runtime.stop()))
+      await platform.close()
+    }
+  })
+
   it('limits started piles to ten and releases capacity on stop', async () => {
     const starts: string[] = []
     const stops: string[] = []
@@ -123,6 +169,9 @@ describe('multiple pile manager', () => {
       expect(finalErrors[0]).toBeGreaterThan(baselineErrors[0])
       expect(finalErrors[1]).toBeGreaterThan(baselineErrors[1])
       expect(finalErrors[2]).toBe(baselineErrors[2])
+      expect(runtimes[1]!.protocolEvents).toContainEqual(expect.objectContaining({
+        direction: 'in', crc: 'invalid', rawHex: '670102', detail: 'BAD_START',
+      }))
       expect(clients.map(({ state }) => state)).toEqual(['online', 'online', 'online'])
       expect(platform.frames.filter(({ type, body }) =>
         type === 0x01 && body.subarray(0, 7).toString('hex') === pileCodes[2])).toHaveLength(1)

@@ -225,7 +225,7 @@ describe('real-time scheduling', () => {
     expect(transport.writes.filter(({ active }) => active).length).toBe(activeBeforeStart)
 
     await gun.dispatch({ type: 'enterCharging', now: Date.now() + 1 })
-    const activeBeforeStop = transport.writes.filter(({ active }) => active).length
+    const writesBeforeStop = transport.writes.length
     transport.emit('frame', {
       sequence: 701,
       encryption: 0,
@@ -234,7 +234,7 @@ describe('real-time scheduling', () => {
     })
     await vi.waitFor(() => expect(transport.writes.some(({ type }) => type === 0x35)).toBe(true))
     expect(transport.writes.find(({ type }) => type === 0x35)).toMatchObject({ sequence: 701, active: false })
-    await vi.waitFor(() => expect(transport.writes.filter(({ active }) => active).length).toBe(activeBeforeStop + 1))
+    await vi.waitFor(() => expect(transport.writes.slice(writesBeforeStop).map(({ type }) => type)).toEqual([0x35, 0x13, 0x3b]))
     await runtime.stop()
   })
 
@@ -290,6 +290,60 @@ describe('real-time scheduling', () => {
     })
     await Promise.resolve()
     expect(transport.writes.at(-1)).toMatchObject({ sequence: 555, type: 0x13 })
+    await runtime.stop()
+  })
+
+  it('keeps a valid billing gate open after malformed non-model or wrong-gun business frames', async () => {
+    class Transport extends EventEmitter {
+      readonly writes: Array<{ sequence: number; type: number; body: Buffer }> = []
+      async start(): Promise<void> { this.emit('online') }
+      async stop(): Promise<void> {}
+      async writeActive(type: number, body: Buffer): Promise<number> {
+        this.writes.push({ sequence: this.writes.length, type, body })
+        return this.writes.length - 1
+      }
+      async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> {
+        this.writes.push({ sequence, type, body })
+      }
+    }
+    const transport = new Transport()
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const model = {
+      modelCode: '0001' as never,
+      sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+      peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+      flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+      valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+      lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+    }
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 1, encryption: 0, type: 0x06,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+
+    transport.emit('frame', { sequence: 2, encryption: 0, type: 0x12, body: Buffer.alloc(1) })
+    transport.emit('frame', {
+      sequence: 3, encryption: 0, type: 0x36,
+      body: remoteStopRequestCodec.encode({ pileCode, gunCode: createGunCode('02') }),
+    })
+    await vi.waitFor(() => expect(runtime.protocolEvents.filter(({ direction }) => direction === 'error').length).toBeGreaterThanOrEqual(2))
+    expect(runtime.billingModelValid).toBe(true)
+
+    await runtime.plugIn(gunCode)
+    transport.emit('frame', {
+      sequence: 4, encryption: 0, type: 0x34,
+      body: remoteStartRequestCodec.encode({
+        transactionId: Buffer.from('11111111111111111111111111111111', 'hex'),
+        pileCode, gunCode, logicalCard: '0000000000000001' as never,
+        physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      }),
+    })
+    await vi.waitFor(() => expect(transport.writes.some(({ sequence, type }) => sequence === 4 && type === 0x33)).toBe(true))
+    expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting')
     await runtime.stop()
   })
 
