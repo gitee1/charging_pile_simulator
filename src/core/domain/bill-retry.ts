@@ -33,6 +33,7 @@ export interface BillRetryState {
   readonly manualAttempts: number;
   readonly firstSendDeadlineAt: number;
   readonly firstSentAt?: number;
+  readonly lastAutomaticSentAt?: number;
   readonly lastSentAt?: number;
   readonly nextRetryAt?: number;
   readonly lastWriteFailureAt?: number;
@@ -171,6 +172,23 @@ function nextDelay(
   return 30_000;
 }
 
+function earlier(left: number | undefined, right: number): number {
+  return left === undefined ? right : Math.min(left, right);
+}
+
+function later(left: number | undefined, right: number): number {
+  return left === undefined ? right : Math.max(left, right);
+}
+
+function clearFailureThrough(
+  failureAt: number | undefined,
+  succeededAt: number,
+): number | undefined {
+  return failureAt !== undefined && failureAt > succeededAt
+    ? failureAt
+    : undefined;
+}
+
 export function createBillRetryState(
   bill: BillRecord,
   strategy: BillRetryStrategy,
@@ -228,7 +246,10 @@ export function advanceBillRetry(
       `${input.mode}:${input.reason}`,
     );
     const next = appendEvent(
-      { ...state, lastWriteFailureAt: input.now },
+      {
+        ...state,
+        lastWriteFailureAt: later(state.lastWriteFailureAt, input.now),
+      },
       entry,
     );
     return transition(next, [
@@ -253,8 +274,11 @@ export function advanceBillRetry(
         {
           ...state,
           manualAttempts: state.manualAttempts + 1,
-          lastSentAt: input.now,
-          lastWriteFailureAt: undefined,
+          lastSentAt: later(state.lastSentAt, input.now),
+          lastWriteFailureAt: clearFailureThrough(
+            state.lastWriteFailureAt,
+            input.now,
+          ),
         },
         entry,
       );
@@ -263,36 +287,76 @@ export function advanceBillRetry(
         { type: "event", event: entry },
       ]);
     }
-    if (state.status !== "pending") return transition(state);
-    const automaticAttempts = state.automaticAttempts + 1;
+    const automaticAttempts = Math.min(
+      AUTOMATIC_LIMIT[state.strategy],
+      state.automaticAttempts + 1,
+    );
+    const firstSentAt = earlier(state.firstSentAt, input.now);
+    const lastAutomaticSentAt = later(state.lastAutomaticSentAt, input.now);
+    const lastSentAt = later(state.lastSentAt, input.now);
     const delay = nextDelay(state.strategy, automaticAttempts);
     const exhausted = delay === undefined;
     const entry = event(
-      exhausted ? "automatic-exhausted" : "automatic-bill-write-succeeded",
+      state.status === "pending" && exhausted
+        ? "automatic-exhausted"
+        : "automatic-bill-write-succeeded",
       input.now,
     );
+    if (state.status !== "pending") {
+      const terminal = appendEvent(
+        {
+          ...state,
+          automaticAttempts,
+          firstSentAt,
+          lastAutomaticSentAt,
+          lastSentAt,
+          lastWriteFailureAt: clearFailureThrough(
+            state.lastWriteFailureAt,
+            input.now,
+          ),
+        },
+        entry,
+      );
+      return transition(terminal, [
+        { type: "persist", state: terminal },
+        { type: "event", event: entry },
+      ]);
+    }
     const next = appendEvent(
       {
         ...state,
         automaticAttempts,
-        firstSentAt: state.firstSentAt ?? input.now,
-        lastSentAt: input.now,
+        firstSentAt,
+        lastAutomaticSentAt,
+        lastSentAt,
         nextRetryAt: delay === undefined ? undefined : input.now + delay,
         status: exhausted ? "exhausted" : "pending",
-        lastWriteFailureAt: undefined,
+        lastWriteFailureAt: clearFailureThrough(
+          state.lastWriteFailureAt,
+          input.now,
+        ),
       },
       entry,
     );
-    const effects: BillRetryEffect[] = [{ type: "persist", state: next }];
-    if (next.nextRetryAt !== undefined)
+    const scheduled =
+      delay === undefined ? undefined : lastAutomaticSentAt + delay;
+    const scheduledState = { ...next, nextRetryAt: scheduled };
+    const effects: BillRetryEffect[] = [
+      { type: "persist", state: scheduledState },
+    ];
+    if (scheduledState.nextRetryAt !== undefined)
       effects.push({
         type: "schedule",
-        transactionKey: next.transactionKey,
-        dueAt: next.nextRetryAt,
+        transactionKey: scheduledState.transactionKey,
+        dueAt: scheduledState.nextRetryAt,
       });
-    else effects.push({ type: "cancel", transactionKey: next.transactionKey });
+    else
+      effects.push({
+        type: "cancel",
+        transactionKey: scheduledState.transactionKey,
+      });
     effects.push({ type: "event", event: entry });
-    return transition(next, effects);
+    return transition(scheduledState, effects);
   }
 
   if (state.status === "confirmed") {
@@ -409,14 +473,14 @@ function object(value: unknown, field: string): Record<string, unknown> {
 }
 
 function finiteNumber(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value))
-    throw new TypeError(`${field} must be finite`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    throw new TypeError(`${field} must be a safe integer`);
   return value;
 }
 
 function nonNegativeInteger(value: unknown, field: string): number {
-  if (!Number.isInteger(value) || (value as number) < 0)
-    throw new TypeError(`${field} must be a non-negative integer`);
+  if (!Number.isSafeInteger(value) || (value as number) < 0)
+    throw new TypeError(`${field} must be a non-negative safe integer`);
   return value as number;
 }
 
@@ -480,13 +544,53 @@ function validateStateInvariants(state: BillRetryState): void {
     throw new TypeError("automaticAttempts exceeds strategy limit");
   if (state.firstSendDeadlineAt !== state.bill.createdAt + 30_000)
     throw new TypeError("firstSendDeadlineAt does not match bill creation");
-  if (state.automaticAttempts === 0 && state.firstSentAt !== undefined)
-    throw new TypeError("firstSentAt requires an automatic attempt");
+  if (
+    state.automaticAttempts === 0 &&
+    (state.firstSentAt !== undefined || state.lastAutomaticSentAt !== undefined)
+  )
+    throw new TypeError("automatic timestamps require an automatic attempt");
   if (
     state.automaticAttempts > 0 &&
-    (state.firstSentAt === undefined || state.lastSentAt === undefined)
+    (state.firstSentAt === undefined ||
+      state.lastAutomaticSentAt === undefined ||
+      state.lastSentAt === undefined)
   )
     throw new TypeError("automatic attempts require sent timestamps");
+  if (state.manualAttempts > 0 && state.lastSentAt === undefined)
+    throw new TypeError("manual attempts require a sent timestamp");
+  if (
+    state.automaticAttempts === 0 &&
+    state.manualAttempts === 0 &&
+    state.lastSentAt !== undefined
+  )
+    throw new TypeError("lastSentAt requires a successful attempt");
+  if (
+    state.firstSentAt !== undefined &&
+    state.lastAutomaticSentAt !== undefined &&
+    (state.firstSentAt < state.bill.createdAt ||
+      state.firstSentAt > state.lastAutomaticSentAt)
+  )
+    throw new TypeError("automatic send timeline is invalid");
+  if (
+    state.lastAutomaticSentAt !== undefined &&
+    state.lastSentAt !== undefined &&
+    state.lastAutomaticSentAt > state.lastSentAt
+  )
+    throw new TypeError("lastSentAt precedes the last automatic send");
+  if (state.lastSentAt !== undefined && state.lastSentAt < state.bill.createdAt)
+    throw new TypeError("lastSentAt precedes bill creation");
+  if (
+    state.lastWriteFailureAt !== undefined &&
+    state.lastWriteFailureAt < state.bill.createdAt
+  )
+    throw new TypeError("lastWriteFailureAt precedes bill creation");
+  if (
+    state.confirmation !== undefined &&
+    state.confirmation.at < state.bill.createdAt
+  )
+    throw new TypeError("confirmation precedes bill creation");
+  if (state.events.some((entry) => entry.at < state.bill.createdAt))
+    throw new TypeError("event precedes bill creation");
 
   if (state.status === "pending") {
     if (state.confirmation !== undefined || state.nextRetryAt === undefined)
@@ -495,6 +599,16 @@ function validateStateInvariants(state: BillRetryState): void {
       );
     if (state.automaticAttempts >= limit)
       throw new TypeError("pending state has exhausted its strategy");
+    const delay = nextDelay(state.strategy, state.automaticAttempts);
+    const expectedRetryAt =
+      state.automaticAttempts === 0
+        ? state.bill.createdAt
+        : (state.lastAutomaticSentAt as number) + (delay as number);
+    if (
+      !Number.isSafeInteger(expectedRetryAt) ||
+      state.nextRetryAt !== expectedRetryAt
+    )
+      throw new TypeError("pending retry time does not match its strategy");
     return;
   }
   if (state.nextRetryAt !== undefined)
@@ -610,6 +724,10 @@ export function deserializeBillRetryState(value: unknown): BillRetryState {
       "firstSendDeadlineAt",
     ),
     firstSentAt: optionalFiniteNumber(retry.firstSentAt, "firstSentAt"),
+    lastAutomaticSentAt: optionalFiniteNumber(
+      retry.lastAutomaticSentAt,
+      "lastAutomaticSentAt",
+    ),
     lastSentAt: optionalFiniteNumber(retry.lastSentAt, "lastSentAt"),
     nextRetryAt: optionalFiniteNumber(retry.nextRetryAt, "nextRetryAt"),
     lastWriteFailureAt: optionalFiniteNumber(

@@ -234,7 +234,7 @@ describe("login recovery coordinator", () => {
     await new RecoveryCoordinator(f.dependencies).recover();
     expect(f.states.get(pending.transactionKey)).toMatchObject({
       status: "confirmed",
-      automaticAttempts: 0,
+      automaticAttempts: 1,
       nextRetryAt: undefined,
     });
   });
@@ -360,7 +360,7 @@ describe("login recovery coordinator", () => {
     expect(await recovery).toEqual({ completed: true });
     expect(f.states.get(pending.transactionKey)).toMatchObject({
       status: "confirmed",
-      automaticAttempts: 0,
+      automaticAttempts: 1,
     });
     expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
   });
@@ -399,6 +399,184 @@ describe("login recovery coordinator", () => {
       expect.arrayContaining([{ kind: "concurrent-audit", at: BASE + 1 }]),
     );
     expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+    expect(persistCalls).toBe(2);
+  });
+
+  it("rebases an earlier automatic write without moving back a later manual send time", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let firstPersist = true;
+    f.dependencies.persistBill = async (state, expected) => {
+      if (firstPersist) {
+        firstPersist = false;
+        const manualRequested = advanceBillRetry(pending, {
+          type: "manualResend",
+          now: BASE + 500_000,
+        }).state;
+        f.states.set(
+          pending.transactionKey,
+          advanceBillRetry(manualRequested, {
+            type: "writeSucceeded",
+            now: BASE + 500_000,
+            mode: "manual",
+          }).state,
+        );
+        return false;
+      }
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    await new RecoveryCoordinator(f.dependencies).recover();
+    expect(f.states.get(pending.transactionKey)).toMatchObject({
+      automaticAttempts: 1,
+      manualAttempts: 1,
+      lastAutomaticSentAt: BASE + 400_000,
+      lastSentAt: BASE + 500_000,
+      nextRetryAt: BASE + 430_000,
+    });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+  });
+
+  it("counts two concurrent automatic writes once each and keeps the later schedule", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending] });
+    let firstPersist = true;
+    f.dependencies.persistBill = async (state, expected) => {
+      if (firstPersist) {
+        firstPersist = false;
+        f.states.set(
+          pending.transactionKey,
+          advanceBillRetry(pending, {
+            type: "writeSucceeded",
+            now: BASE + 500_000,
+            mode: "automatic",
+          }).state,
+        );
+        return false;
+      }
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    await new RecoveryCoordinator(f.dependencies).recover();
+    expect(f.states.get(pending.transactionKey)).toMatchObject({
+      automaticAttempts: 2,
+      firstSentAt: BASE + 400_000,
+      lastAutomaticSentAt: BASE + 500_000,
+      lastSentAt: BASE + 500_000,
+      nextRetryAt: BASE + 530_000,
+    });
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(1);
+  });
+
+  it("persists a failed-write audit before retrying after persistence throws", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending], failAtWrite: 1 });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async (state, expected) => {
+      persistCalls += 1;
+      if (persistCalls === 1) throw new Error("disk full");
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      f.events.push(`persist:${state.transactionKey}`);
+      return true;
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    f.dependencies.write = async (message) => {
+      f.writes.push(message.type);
+    };
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    const final = f.states.get(pending.transactionKey);
+    expect(final).toMatchObject({
+      automaticAttempts: 1,
+      lastWriteFailureAt: undefined,
+    });
+    expect(final?.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "bill-write-failed" }),
+      ]),
+    );
+    expect(persistCalls).toBe(3);
+  });
+
+  it("merges a failed-write audit onto a conflicting pending state before retry", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending], failAtWrite: 1 });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async (state, expected) => {
+      persistCalls += 1;
+      if (persistCalls === 1) {
+        f.states.set(pending.transactionKey, {
+          ...pending,
+          events: [
+            ...pending.events,
+            { kind: "concurrent-audit", at: BASE + 1 },
+          ],
+        });
+        return false;
+      }
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    f.dependencies.write = async () => undefined;
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.states.get(pending.transactionKey)?.events).toEqual(
+      expect.arrayContaining([
+        { kind: "concurrent-audit", at: BASE + 1 },
+        expect.objectContaining({ kind: "bill-write-failed" }),
+      ]),
+    );
+    expect(persistCalls).toBe(3);
+  });
+
+  it("merges a failed-write audit into a terminal confirmation without resending", async () => {
+    const pending = createBillRetryState(record(BASE, 1), "COMBINED");
+    const f = fixture({ bills: [pending], failAtWrite: 1 });
+    let persistCalls = 0;
+    f.dependencies.persistBill = async (state, expected) => {
+      persistCalls += 1;
+      if (persistCalls === 1) {
+        f.states.set(
+          pending.transactionKey,
+          advanceBillRetry(pending, {
+            type: "confirmation",
+            now: BASE + 400_001,
+            result: 0,
+          }).state,
+        );
+        return false;
+      }
+      if (f.states.get(state.transactionKey) !== expected) return false;
+      f.states.set(state.transactionKey, state);
+      return true;
+    };
+    const coordinator = new RecoveryCoordinator(f.dependencies);
+    expect(await coordinator.recover()).toMatchObject({
+      completed: false,
+      stage: "bills",
+    });
+    expect(await coordinator.recover()).toEqual({ completed: true });
+    expect(f.states.get(pending.transactionKey)).toMatchObject({
+      status: "confirmed",
+      confirmation: { result: 0 },
+    });
+    expect(f.states.get(pending.transactionKey)?.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "bill-write-failed" }),
+      ]),
+    );
+    expect(f.writes.filter((type) => type === 0x3b)).toHaveLength(0);
     expect(persistCalls).toBe(2);
   });
 

@@ -87,6 +87,9 @@ type PendingAutomaticBill = BillRetryState & {
 
 interface PendingBillCommit {
   readonly transactionKey: string;
+  readonly kind: "write-success" | "write-failure";
+  readonly occurredAt: number;
+  readonly failureReason?: string;
   expected: BillRetryState;
   state: BillRetryState;
   timer?: Extract<BillRetryEffect, { type: "schedule" }>;
@@ -225,34 +228,43 @@ export class RecoveryCoordinator {
       try {
         await this.dependencies.write(send.message, signal);
       } catch (error) {
+        const occurredAt = this.dependencies.now();
+        const failureReason =
+          error instanceof Error ? error.message : String(error);
         const failed = advanceBillRetry(immediatelyBeforeWrite, {
           type: "writeFailed",
-          now: this.dependencies.now(),
+          now: occurredAt,
           mode: "automatic",
-          reason: error instanceof Error ? error.message : String(error),
+          reason: failureReason,
         });
-        try {
-          await this.dependencies.persistBill(
-            failed.state,
-            immediatelyBeforeWrite,
-          );
-        } catch {
-          // The socket error is the stage's primary failure; persistence is retried on reconnect.
-        }
+        this.pendingBillCommit = {
+          transactionKey,
+          kind: "write-failure",
+          occurredAt,
+          failureReason,
+          expected: immediatelyBeforeWrite,
+          state: failed.state,
+          phase: "persist",
+        };
+        // The socket error remains primary; an unfinished audit commit is retried first on reconnect.
+        await this.finishPendingBillCommit(signal).catch(() => undefined);
         return { completed: false, stage: "bills", error };
       }
       const afterWrite = this.dependencies.readBill(transactionKey);
-      if (!isPendingAutomaticBill(afterWrite)) {
+      if (!afterWrite) {
         this.billIndex += 1;
         continue;
       }
+      const occurredAt = this.dependencies.now();
       const written = advanceBillRetry(afterWrite, {
         type: "writeSucceeded",
-        now: this.dependencies.now(),
+        now: occurredAt,
         mode: "automatic",
       });
       this.pendingBillCommit = {
         transactionKey,
+        kind: "write-success",
+        occurredAt,
         expected: afterWrite,
         state: written.state,
         timer: written.effects.find(
@@ -281,24 +293,43 @@ export class RecoveryCoordinator {
         );
         if (!persisted) {
           const latest = this.dependencies.readBill(commit.transactionKey);
-          if (isPendingAutomaticBill(latest)) {
-            const rebased = advanceBillRetry(latest, {
-              type: "writeSucceeded",
-              now: commit.state.lastSentAt ?? this.dependencies.now(),
-              mode: "automatic",
-            });
+          if (latest) {
+            const rebased =
+              commit.kind === "write-success"
+                ? advanceBillRetry(latest, {
+                    type: "writeSucceeded",
+                    now: commit.occurredAt,
+                    mode: "automatic",
+                  })
+                : advanceBillRetry(latest, {
+                    type: "writeFailed",
+                    now: commit.occurredAt,
+                    mode: "automatic",
+                    reason: commit.failureReason ?? "unknown write failure",
+                  });
             commit.expected = latest;
             commit.state = rebased.state;
-            commit.timer = rebased.effects.find(
-              (
-                effect,
-              ): effect is Extract<BillRetryEffect, { type: "schedule" }> =>
-                effect.type === "schedule",
-            );
+            commit.timer =
+              commit.kind === "write-success"
+                ? rebased.effects.find(
+                    (
+                      effect,
+                    ): effect is Extract<
+                      BillRetryEffect,
+                      { type: "schedule" }
+                    > => effect.type === "schedule",
+                  )
+                : undefined;
             return undefined;
           }
           this.pendingBillCommit = undefined;
           this.billIndex += 1;
+          return undefined;
+        }
+        if (commit.kind === "write-failure") {
+          const terminal = commit.state.status !== "pending";
+          this.pendingBillCommit = undefined;
+          if (terminal) this.billIndex += 1;
           return undefined;
         }
         commit.phase = "timer";

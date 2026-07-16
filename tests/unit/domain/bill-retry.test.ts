@@ -146,6 +146,7 @@ describe.each([
       state = automaticWrite(state, BASE + offset);
       expect(state.automaticAttempts).toBe(index + 1);
       expect(state.firstSentAt).toBe(BASE);
+      expect(state.lastAutomaticSentAt).toBe(BASE + offset);
       expect(state.lastSentAt).toBe(BASE + offset);
     }
 
@@ -352,6 +353,50 @@ describe("bill retry write and confirmation semantics", () => {
     ]);
   });
 
+  it("keeps automatic scheduling on the latest automatic write when completions arrive out of order", () => {
+    const initial = createBillRetryState(bill(), "COMBINED");
+    const later = advanceBillRetry(initial, {
+      type: "writeSucceeded",
+      now: BASE + 20_000,
+      mode: "automatic",
+    }).state;
+    const rebased = advanceBillRetry(later, {
+      type: "writeSucceeded",
+      now: BASE + 10_000,
+      mode: "automatic",
+    }).state;
+    expect(rebased).toMatchObject({
+      automaticAttempts: 2,
+      firstSentAt: BASE + 10_000,
+      lastAutomaticSentAt: BASE + 20_000,
+      lastSentAt: BASE + 20_000,
+      nextRetryAt: BASE + 50_000,
+    });
+  });
+
+  it("does not let a later manual write advance the automatic retry schedule", () => {
+    const automatic = automaticWrite(
+      createBillRetryState(bill(), "COMBINED"),
+      BASE,
+    );
+    const manual = advanceBillRetry(automatic, {
+      type: "writeSucceeded",
+      now: BASE + 45_000,
+      mode: "manual",
+    }).state;
+    expect(manual).toMatchObject({
+      automaticAttempts: 1,
+      manualAttempts: 1,
+      firstSentAt: BASE,
+      lastAutomaticSentAt: BASE,
+      lastSentAt: BASE + 45_000,
+      nextRetryAt: BASE + 30_000,
+    });
+    expect(deserializeBillRetryState(serializeBillRetryState(manual))).toEqual(
+      manual,
+    );
+  });
+
   it("restores only a future timer and exposes automatic exhaustion as a retained event", () => {
     const pending = automaticWrite(
       createBillRetryState(bill(), "THIRTY_SECOND_THREE_RETRIES"),
@@ -498,6 +543,68 @@ describe("bill retry persistence boundary", () => {
     },
   );
 
+  it.each([
+    [
+      "manual attempt without any successful send time",
+      ({ retry }: PersistedParts) => {
+        retry.automaticAttempts = 0;
+        retry.manualAttempts = 1;
+        delete retry.firstSentAt;
+        delete retry.lastAutomaticSentAt;
+        delete retry.lastSentAt;
+        retry.nextRetryAt = BASE;
+      },
+    ],
+    [
+      "unsafe manual attempt count",
+      ({ retry }: PersistedParts) => {
+        retry.manualAttempts = Number.MAX_VALUE;
+      },
+    ],
+    [
+      "missing last automatic send time",
+      ({ retry }: PersistedParts) => {
+        delete retry.lastAutomaticSentAt;
+      },
+    ],
+    [
+      "first automatic send after last automatic send",
+      ({ retry }: PersistedParts) => {
+        retry.firstSentAt = BASE + 1;
+        retry.lastAutomaticSentAt = BASE;
+      },
+    ],
+    [
+      "automatic send before bill creation",
+      ({ retry }: PersistedParts) => {
+        retry.firstSentAt = BASE - 1;
+        retry.lastAutomaticSentAt = BASE - 1;
+        retry.lastSentAt = BASE - 1;
+        retry.nextRetryAt = BASE + 29_999;
+      },
+    ],
+    [
+      "pending retry not derived from last automatic send",
+      ({ retry }: PersistedParts) => {
+        retry.nextRetryAt = BASE + 30_001;
+      },
+    ],
+    [
+      "unsafe persisted timestamp",
+      ({ retry }: PersistedParts) => {
+        retry.lastSentAt = Number.MAX_VALUE;
+      },
+    ],
+  ] as const)("rejects invalid persisted timeline: %s", (_name, corrupt) => {
+    const automatic = automaticWrite(
+      createBillRetryState(bill(), "COMBINED"),
+      BASE,
+    );
+    const serialized: unknown = serializeBillRetryState(automatic);
+    corrupt(persistedParts(serialized));
+    expect(() => deserializeBillRetryState(serialized)).toThrow();
+  });
+
   it("round-trips every terminal status accepted by the reducer", () => {
     const initial = createBillRetryState(bill(), "FIVE_MINUTE_ONE_RETRY");
     const sent = automaticWrite(initial, BASE);
@@ -518,4 +625,31 @@ describe("bill retry persistence boundary", () => {
       );
     }
   });
+
+  it.each(["initial", "pending", "exhausted", "terminal"] as const)(
+    "enforces the %s timeline invariant at the persistence boundary",
+    (kind) => {
+      const initial = createBillRetryState(bill(), "FIVE_MINUTE_ONE_RETRY");
+      const pending = automaticWrite(initial, BASE);
+      const state =
+        kind === "initial"
+          ? initial
+          : kind === "pending"
+            ? pending
+            : kind === "exhausted"
+              ? automaticWrite(pending, BASE + 300_000)
+              : advanceBillRetry(pending, {
+                  type: "confirmation",
+                  now: BASE + 1,
+                  result: 0,
+                }).state;
+      const serialized: unknown = serializeBillRetryState(state);
+      const { retry } = persistedParts(serialized);
+      if (kind === "initial") retry.nextRetryAt = BASE + 1;
+      else if (kind === "pending") retry.nextRetryAt = BASE + 300_001;
+      else if (kind === "exhausted") delete retry.lastAutomaticSentAt;
+      else retry.lastSentAt = BASE - 1;
+      expect(() => deserializeBillRetryState(serialized)).toThrow();
+    },
+  );
 });
