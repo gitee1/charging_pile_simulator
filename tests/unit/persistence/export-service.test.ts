@@ -5,7 +5,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import { ExportService } from '../../../src/main/persistence/export-service'
-import { SessionLog } from '../../../src/main/persistence/session-log'
+import { sensitiveRangesForFrame, SessionLog } from '../../../src/main/persistence/session-log'
 
 const temporaryRoot = () => mkdtemp(path.join(tmpdir(), 'ykc-export-'))
 
@@ -93,6 +93,42 @@ describe('ExportService', () => {
       destination, redactSensitive: true, config: {}, orders: [],
     })).rejects.toThrow(/unknown|allowlist|sensitive/i)
     await expect(readFile(path.join(destination, 'frames.txt'), 'utf8')).rejects.toThrow()
+    await log.close()
+  })
+
+  it.each([
+    [0x41, 13, 24],
+    [0x42, 14, 28],
+  ])('masks the physical card in sensitive frame 0x%s', async (type, cardOffset, fullLength) => {
+    const root = await temporaryRoot()
+    const log = await SessionLog.open({ dataRoot: root })
+    const bytes = Buffer.alloc(fullLength)
+    bytes.fill(0x5a, cardOffset, cardOffset + 8)
+    await log.appendFrameEvent({
+      timestamp: 1, pileId: '10000000000001', gunId: '01', direction: 'OUT',
+      sequence: 1, type, parseResult: 'OK', crc: 'VALID', hex: bytes.toString('hex'),
+      sensitiveRanges: sensitiveRangesForFrame(type, bytes.toString('hex')),
+    })
+    const destination = path.join(root, `masked-${type}`)
+    await new ExportService(log).exportBundle({ destination, redactSensitive: true, config: {}, orders: [] })
+    expect(await readFile(path.join(destination, 'frames.txt'), 'utf8')).not.toContain('5a'.repeat(8))
+    await log.close()
+  })
+
+  it('rejects a truncated sensitive frame even when every fully present range is recorded', async () => {
+    const root = await temporaryRoot()
+    const log = await SessionLog.open({ dataRoot: root })
+    const bytes = Buffer.alloc(50)
+    bytes.fill(0x31, 16, 24)
+    bytes.fill(0x41, 40, 50)
+    await log.appendFrameEvent({
+      timestamp: 1, pileId: '10000000000001', gunId: '01', direction: 'OUT',
+      sequence: 1, type: 0x31, parseResult: 'OK', crc: 'VALID', hex: bytes.toString('hex'),
+      sensitiveRanges: [{ offset: 16, length: 8, kind: 'CARD' }],
+    })
+    await expect(new ExportService(log).exportBundle({
+      destination: path.join(root, 'blocked-truncated'), redactSensitive: true, config: {}, orders: [],
+    })).rejects.toThrow(/length|truncated|complete|sensitive/i)
     await log.close()
   })
 })

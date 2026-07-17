@@ -43,7 +43,7 @@ import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   readonly protocolFrameEvents?: boolean
   start(): Promise<void>
-  stop(): Promise<void>
+  stop(signal?: AbortSignal): Promise<void>
   writeActive(type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<number>
   writeActiveBatch?(requests: readonly {
     readonly type: number
@@ -128,6 +128,7 @@ export class PileRuntime {
   private lastSnapshotAt = 0
   private _billingModelValid = false
   private readonly shutdownTimeoutMs: number
+  private lifecycleController = new AbortController()
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
     this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
@@ -253,6 +254,7 @@ export class PileRuntime {
         this.pendingSettlementBills.set(state.transactionKey, state)
       }
       this.bindListeners()
+      this.lifecycleController = new AbortController()
       this.lifecycleGeneration += 1
       this.started = true
       try {
@@ -261,19 +263,20 @@ export class PileRuntime {
         this.options.onStarted?.(this)
       } catch (error) {
         this.started = false
+        this.lifecycleGeneration += 1
+        this.lifecycleController.abort(new Error('Pile runtime start failed'))
+        this.clearRuntimeTimers()
         this.unbindListeners()
-        try {
-          await this.transport.stop()
-        } catch (stopError) {
-          throw new AggregateError(
-            [error, stopError],
-            'Pile runtime start and cleanup failed',
-            { cause: stopError },
-          )
-        } finally {
-          await this.billRepository.close?.()
-        }
-        throw error
+        const cleanupResults = await Promise.allSettled([
+          Promise.resolve().then(() => this.transport.stop(this.lifecycleController.signal)),
+          Promise.resolve().then(() => this.billRepository.close?.(this.lifecycleController.signal)),
+          Promise.resolve().then(() => this.options.onStopped?.(this)),
+        ])
+        const failures = [error, ...cleanupResults
+          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+          .map(({ reason }) => reason)]
+        if (failures.length === 1) throw error
+        throw new AggregateError(failures, 'Pile runtime start and cleanup failed', { cause: error })
       }
     })
     this.startFlight = flight
@@ -289,53 +292,65 @@ export class PileRuntime {
   stop(): Promise<void> {
     if (this.stopFlight) return this.stopFlight
     if (!this.started && !this.startFlight) return Promise.resolve()
-    const flight = this.enqueueLifecycle(async () => {
+    const shutdownController = new AbortController()
+    const timeoutError = new Error(`Pile runtime shutdown timed out after ${this.shutdownTimeoutMs}ms`)
+    let timeoutHandle: unknown
+    const deadline = new Promise<'TIMEOUT'>((resolve) => {
+      timeoutHandle = this.scheduler.set(() => {
+        shutdownController.abort(timeoutError)
+        resolve('TIMEOUT')
+      }, this.shutdownTimeoutMs)
+    })
+    this.started = false
+    this.lifecycleGeneration += 1
+    this.lifecycleController.abort(new Error('Pile runtime is stopping'))
+    this.clearRuntimeTimers()
+    this.unbindListeners()
+    let cleanupStarted = false
+    const cleanup = this.enqueueLifecycle(async () => {
       if (!this.started && !this.listenersBound) return
       this.started = false
       this.lifecycleGeneration += 1
+      this.lifecycleController.abort(new Error('Pile runtime is stopping'))
       this.clearRuntimeTimers()
       this.unbindListeners()
+    }).then(async () => {
+      cleanupStarted = true
       const failures: unknown[] = []
-      try {
-        await this.transport.stop()
-      } catch (error) {
-        failures.push(error)
-      }
       const ownedFlights = [
         ...(this.disconnectSettlementFlight ? [this.disconnectSettlementFlight] : []),
         ...this.settlementPersistenceFlights.values(),
         ...this.runtimeOperationFlights,
         ...this.frameLogFlights,
       ]
-      let timeoutHandle: unknown
-      const timeout = new Promise<'TIMEOUT'>((resolve) => {
-        timeoutHandle = this.scheduler.set(() => resolve('TIMEOUT'), this.shutdownTimeoutMs)
-      })
-      const persistenceResults = await Promise.race([Promise.allSettled(ownedFlights), timeout])
-      this.scheduler.clear(timeoutHandle)
-      if (persistenceResults === 'TIMEOUT') {
-        failures.push(new Error(`Pile runtime shutdown timed out after ${this.shutdownTimeoutMs}ms`))
+      const observe = (operation: Promise<unknown>): Promise<void> => operation.then(
+        () => undefined,
+        (error: unknown) => { failures.push(error) },
+      )
+      const operations = [
+        observe(Promise.resolve().then(() => this.transport.stop(shutdownController.signal))),
+        ...ownedFlights.map((owned) => observe(Promise.resolve(owned))),
+        observe(Promise.resolve().then(() => this.billRepository.close?.(shutdownController.signal))),
+        observe(Promise.resolve().then(() => this.options.onStopped?.(this))),
+      ]
+      failures.push(...this.frameLogFailures)
+      this.frameLogFailures.length = 0
+      const result = await Promise.race([Promise.all(operations).then(() => 'SETTLED' as const), deadline])
+      if (result === 'TIMEOUT') {
+        failures.push(timeoutError)
         this.settlementPersistenceFlights.clear()
         this.runtimeOperationFlights.clear()
         this.frameLogFlights.clear()
-      } else {
-        failures.push(...persistenceResults
-          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-          .map(({ reason }) => reason))
       }
-      failures.push(...this.frameLogFailures)
-      this.frameLogFailures.length = 0
       this.clearRuntimeTimers()
-      try {
-        await this.billRepository.close?.()
-      } catch (error) {
-        failures.push(error)
-      } finally {
-        this.options.onStopped?.(this)
-      }
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'Pile runtime shutdown failed')
     })
+    this.lifecycleTail = cleanup.then(() => undefined, () => undefined)
+    const flight = Promise.race([
+      cleanup,
+      deadline.then(() => cleanupStarted ? cleanup : Promise.reject(timeoutError)),
+    ]).finally(() => this.scheduler.clear(timeoutHandle))
     this.stopFlight = flight
     const clear = (): void => { if (this.stopFlight === flight) this.stopFlight = undefined }
     void flight.then(clear, clear)
@@ -744,7 +759,7 @@ export class PileRuntime {
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
     if (message.type !== MessageType.TRANSACTION_RECORD) {
-      await this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage, undefined, gunCode)
+      await this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage, this.lifecycleController.signal, gunCode)
       return
     }
     const transactionKey = message.body.transactionId.toString('hex')
@@ -759,7 +774,8 @@ export class PileRuntime {
     try {
       for (const bill of records) {
         const key = bill.record.transactionId.toString('hex')
-        await this.writeActiveRaw({ type: MessageType.TRANSACTION_RECORD, body: bill.record }, undefined, gunCode)
+        await this.writeActiveRaw({ type: MessageType.TRANSACTION_RECORD, body: bill.record }, this.lifecycleController.signal, gunCode)
+        if (!this.started || generation !== this.lifecycleGeneration) return
         await this.advanceAndPersist(key, (state) => advanceBillRetry(state, {
           type: 'writeSucceeded', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic',
         }), generation)
@@ -799,13 +815,16 @@ export class PileRuntime {
       )
       : undefined
     if (fault && this.transport.writeActiveBatch) {
-      await this.transport.writeActiveBatch(requests, undefined, fault)
+      const generation = this.lifecycleGeneration
+      await this.transport.writeActiveBatch(requests, this.lifecycleController.signal, fault)
+      if (!this.started || generation !== this.lifecycleGeneration) return
       return
     }
     for (const message of messages) await this.send(gunCode, message)
   }
 
   private async writeResponse(sequence: number, message: PeriodicMessage): Promise<void> {
+    const generation = this.lifecycleGeneration
     const codec = codecMap[message.type] as { encode(value: unknown): Buffer }
     const gunCode = 'gunCode' in message.body ? message.body.gunCode : this.options.gunCodes[0]
     const target = this.scenarioTarget(gunCode)
@@ -813,7 +832,8 @@ export class PileRuntime {
       pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'RESPONSE', sequence,
     }
     const fault = this.options.scenarioController?.takeTransportFault(target, context)
-    await this.transport.writeResponse(sequence, message.type, codec.encode(message.body), undefined, fault, context)
+    await this.transport.writeResponse(sequence, message.type, codec.encode(message.body), this.lifecycleController.signal, fault, context)
+    if (!this.started || generation !== this.lifecycleGeneration) return
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
@@ -916,11 +936,13 @@ export class PileRuntime {
     transition: (state: BillRetryState) => ReturnType<typeof advanceBillRetry>,
     generation = this.lifecycleGeneration,
   ): Promise<void> {
+    if (!this.started || generation !== this.lifecycleGeneration) return
     for (let conflict = 0; conflict < 8; conflict += 1) {
       const current = this.billRepository.read(transactionKey)
       if (!current) return
       const next = transition(current)
       if (await this.billRepository.compareAndSet(next.state, current)) {
+        if (!this.started || generation !== this.lifecycleGeneration) return
         this.applyBillTransition(current, next, generation)
         return
       }
@@ -929,6 +951,7 @@ export class PileRuntime {
   }
 
   private async writeActiveRaw(message: { readonly type: number; readonly body: unknown }, signal?: AbortSignal, explicitGunCode?: GunCode): Promise<void> {
+    const generation = this.lifecycleGeneration
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
     const bodyGunCode = typeof message.body === 'object' && message.body !== null && 'gunCode' in message.body
@@ -941,7 +964,10 @@ export class PileRuntime {
       pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'ACTIVE',
     }
     const fault = this.options.scenarioController?.takeTransportFault(target, context)
-    const sequence = await this.transport.writeActive(message.type, codec.encode(message.body), signal, fault, context)
+    const sequence = await this.transport.writeActive(
+      message.type, codec.encode(message.body), signal ?? this.lifecycleController.signal, fault, context,
+    )
+    if (!this.started || generation !== this.lifecycleGeneration) return
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }

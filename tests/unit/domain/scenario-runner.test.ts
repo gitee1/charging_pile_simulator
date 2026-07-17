@@ -396,6 +396,35 @@ describe('ScenarioRunner', () => {
     expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_PREPARE', stopped: false })
   })
 
+  it('does not let manual next-stage bypass an in-flight settlement gate', async () => {
+    let settle!: (value: boolean) => void
+    const settlement = new Promise<boolean>((resolve) => { settle = resolve })
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      endCondition: { kind: 'DURATION', target: 1, autoStop: true },
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 1n,
+          totalAmountTenThousandths: 1n, socPercent: 20, elapsedMilliseconds: 1_000n,
+          capturedAt: 1_000,
+        }),
+        stopTarget: async () => settlement,
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    runner.nextStage(ac)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+    await expect(runner.start({ kind: 'CURRENT_GUN', target: ac })).rejects.toThrow(/already running|settlement/i)
+
+    settle(true)
+    await runner.flushEvents()
+    await expect(runner.start({ kind: 'CURRENT_GUN', target: ac })).resolves.toBeUndefined()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_PREPARE', stopped: false })
+  })
+
   it('surfaces an unacknowledged stop failure from close after cancelling its scheduler', async () => {
     const scheduler = { set: vi.fn(() => 1), clear: vi.fn() }
     const runner = new ScenarioRunner({

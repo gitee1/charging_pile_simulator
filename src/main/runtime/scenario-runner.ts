@@ -78,6 +78,7 @@ type EndCondition = {
   readonly autoStop: boolean
 }
 interface TargetState {
+  generation: number
   stageIndex: number
   parameters: RunningParameters
   energyWattMilliseconds: bigint
@@ -100,6 +101,7 @@ interface TargetState {
   progress?: ScenarioProgressSnapshot
   stopStatus?: 'REQUESTED' | 'RETRY_WAIT' | 'SETTLED'
   stopFailure?: Error
+  stopFlight?: Promise<void>
 }
 interface Template { readonly mode: 'AUTO' | 'MANUAL'; readonly speed: number; readonly parameters: RunningParameters; readonly endCondition?: EndCondition }
 export interface ScenarioTemplateStore {
@@ -181,6 +183,7 @@ export class ScenarioRunner {
   private readonly scheduler: ScenarioScheduler
   private timer?: unknown
   private closed = false
+  private readonly targetGenerations = new Map<string, number>()
 
   constructor(private readonly options: ScenarioRunnerOptions) {
     if (!SPEEDS.has(options.speed) || !Number.isInteger(options.speed)) throw new RangeError('Unsupported scenario speed')
@@ -206,14 +209,20 @@ export class ScenarioRunner {
   async start(scope: ScenarioScope): Promise<void> {
     if (this.closed) throw new Error('Scenario runner is closed')
     const targets = this.resolveScope(scope)
-    const alreadyRunning = targets.find((target) => this.states.get(targetKey(target))?.stopped === false)
+    const alreadyRunning = targets.find((target) => {
+      const state = this.states.get(targetKey(target))
+      return state && (!state.stopped || state.stopFlight !== undefined)
+    })
     if (alreadyRunning)
       throw new Error(`Scenario target is already running: ${alreadyRunning.pileId}/${alreadyRunning.gunId}`)
     for (const target of targets) {
-      const parameters = this.scopedPending.get(targetKey(target)) ?? this.pending
-      const scenario = this.scenarios.get(targetKey(target))
-      this.states.set(targetKey(target), {
-        stageIndex: 0, parameters: { ...parameters }, energyWattMilliseconds: 0n,
+      const key = targetKey(target)
+      const parameters = this.scopedPending.get(key) ?? this.pending
+      const scenario = this.scenarios.get(key)
+      const generation = (this.targetGenerations.get(key) ?? 0) + 1
+      this.targetGenerations.set(key, generation)
+      this.states.set(key, {
+        generation, stageIndex: 0, parameters: { ...parameters }, energyWattMilliseconds: 0n,
         amountNumerator: 0n, elapsedMilliseconds: 0n, stopped: false, faults: [],
         pendingStartFailure: false, mode: this.scenarios.get(targetKey(target))?.mode ?? this.mode,
         speed: this.scenarios.get(targetKey(target))?.speed ?? this.speed,
@@ -270,6 +279,7 @@ export class ScenarioRunner {
 
   nextStage(target: ScenarioTarget): void {
     const state = this.requireState(target)
+    if (state.stopFlight) return
     const stages = STAGES[target.pileType]
     state.stageIndex = Math.min(state.stageIndex + 1, stages.length - 1)
     this.applyDeferredStartFailure(state)
@@ -689,11 +699,15 @@ export class ScenarioRunner {
   }
 
   private stopRuntimeTarget(target: ScenarioTarget, state: TargetState): void {
-    if (state.stopStatus === 'REQUESTED' || state.stopStatus === 'SETTLED' || !state.endCondition) return
+    if (state.stopFlight || state.stopStatus === 'REQUESTED' || state.stopStatus === 'SETTLED' || !state.endCondition) return
     state.stopStatus = 'REQUESTED'
+    const key = targetKey(target)
+    const generation = state.generation
+    const isCurrent = (): boolean => this.states.get(key) === state && state.generation === generation
     const cause = ({ SOC: 'soc-target', ENERGY: 'energy-target', AMOUNT: 'amount-target', DURATION: 'time-target' } as const)[state.endCondition.kind]
     const flight = Promise.resolve().then(() => this.options.runtimePort?.stopTarget?.(target, cause)).then(
       (acknowledged) => {
+        if (!isCurrent()) return
         if (acknowledged) {
           state.stopStatus = 'SETTLED'
           state.stopFailure = undefined
@@ -703,19 +717,24 @@ export class ScenarioRunner {
         }
         return this.recordStopFailure(target, state, new Error('Scenario stop was not acknowledged'))
       },
-      (error: unknown) => this.recordStopFailure(target, state, asError(error)),
-    )
+      (error: unknown) => isCurrent() ? this.recordStopFailure(target, state, asError(error)) : undefined,
+    ).finally(() => {
+      if (isCurrent() && state.stopFlight === flight) state.stopFlight = undefined
+    })
+    state.stopFlight = flight
     this.eventFlights.add(flight)
     void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
   }
 
-  private async recordStopFailure(target: ScenarioTarget, state: TargetState, error: Error): Promise<void> {
+  private recordStopFailure(target: ScenarioTarget, state: TargetState, error: Error): void {
     state.stopStatus = 'RETRY_WAIT'
     state.stopFailure = error
-    await this.options.eventLog?.appendBusinessEvent({
-      timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-stop-failed',
-      pileId: target.pileId, gunId: target.gunId, result: 'RETRY_WAIT', error: error.message,
-    })
+    const flight = Promise.resolve(this.options.eventLog?.appendBusinessEvent({
+        timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-stop-failed',
+        pileId: target.pileId, gunId: target.gunId, result: 'RETRY_WAIT', error: error.message,
+      })).then(() => undefined)
+    this.eventFlights.add(flight)
+    void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
   }
 
   private recordScenarioPublishFailure(updates: readonly ScenarioSnapshotUpdate[]): void {

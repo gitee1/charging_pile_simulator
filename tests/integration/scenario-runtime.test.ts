@@ -191,6 +191,65 @@ describe('Task11 production runtime integration', () => {
     expect(firstTransport.stops).toBe(1)
   })
 
+  it('unregisters a service runtime when its onStarted callback throws', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-start-callback-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), scenarioController: runner,
+      onStarted: () => { throw new Error('start callback failed') },
+    })
+    await expect(runtime.start()).rejects.toThrow(/start callback failed/i)
+    expect(services.runtimePort.hasTarget(target)).toBe(false)
+    await services.close()
+  })
+
+  it('aggregates transport, frame, repository and onStopped failures while running every cleanup', async () => {
+    class FailingStopTransport extends Transport {
+      stops = 0
+      override async stop(): Promise<void> { this.stops += 1; throw new Error('transport stop failed') }
+    }
+    class FailingCloseRepository extends InMemoryBillRetryRepository {
+      closes = 0
+      async close(): Promise<void> { this.closes += 1; throw new Error('repository close failed') }
+    }
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transport = new FailingStopTransport()
+    const repository = new FailingCloseRepository()
+    let stopped = 0
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      billRetryRepository: repository,
+      frameLog: { appendFrameEvent: async () => { throw new Error('frame log failed') } },
+      onStopped: () => { stopped += 1; throw new Error('stop callback failed') },
+    })
+    await runtime.start()
+    transport.emit('protocolFrame', {
+      at: 1, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+      sequence: 1, crc: 'valid', pileCode, gunCode,
+    })
+    await vi.waitFor(() => expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
+      detail: expect.stringMatching(/frame-log-failed/i),
+    })))
+
+    let failure: unknown
+    try { await runtime.stop() } catch (error) { failure = error }
+    expect(failure).toBeInstanceOf(AggregateError)
+    const messages = (failure as AggregateError).errors.map((error) => String(error)).join('\n')
+    expect(messages).toMatch(/transport stop failed/i)
+    expect(messages).toMatch(/frame log failed/i)
+    expect(messages).toMatch(/repository close failed/i)
+    expect(messages).toMatch(/stop callback failed/i)
+    expect(transport.stops).toBe(1)
+    expect(repository.closes).toBe(1)
+    expect(stopped).toBe(1)
+  })
+
   it('rejects an atomic runtime snapshot batch containing an unregistered target', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-unregistered-target-'))
     const services = await createTask11Services({ dataRoot: root })
@@ -529,6 +588,115 @@ describe('Task11 production runtime integration', () => {
     expect(await observed).toBe('REJECTED')
     expect(transport.stops).toBe(1)
     expect(gun.settlementWaiterCount).toBe(0)
+  })
+
+  it('bounds a transport stop that ignores abort while still running later cleanup', async () => {
+    vi.useFakeTimers()
+    class HangingStopTransport extends Transport {
+      stopSignal?: AbortSignal
+      override stop(signal?: AbortSignal): Promise<void> {
+        this.stopSignal = signal
+        return new Promise<void>(() => undefined)
+      }
+    }
+    class ClosingRepository extends InMemoryBillRetryRepository {
+      closes = 0
+      async close(): Promise<void> { this.closes += 1 }
+    }
+    const transport = new HangingStopTransport()
+    const repository = new ClosingRepository()
+    let stopped = 0
+    const runtime = new PileRuntime({
+      pileCode: createPileCode('10000000000001'), pileType: 'AC', gunCodes: [createGunCode('01')],
+      billingModel: model, transport, billRetryRepository: repository, shutdownTimeoutMs: 100,
+      frameLog: { appendFrameEvent: async () => { throw new Error('known frame failure') } },
+      onStopped: () => { stopped += 1 },
+    })
+    await runtime.start()
+    transport.emit('protocolFrame', {
+      at: 1, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+      sequence: 1, crc: 'valid', pileCode: runtime.options.pileCode, gunCode: runtime.options.gunCodes[0],
+    })
+    await vi.waitFor(() => expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
+      detail: expect.stringMatching(/known frame failure/i),
+    })))
+    const observed = Promise.race([
+      runtime.stop().then(() => ({ status: 'RESOLVED' as const }), (error) => ({ status: 'REJECTED' as const, error })),
+      new Promise<{ status: 'TIMED_OUT' }>((resolve) => setTimeout(() => resolve({ status: 'TIMED_OUT' }), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(1_000)
+    const result = await observed
+    expect(result.status).toBe('REJECTED')
+    const errors = result.status === 'REJECTED' && result.error instanceof AggregateError
+      ? result.error.errors : result.status === 'REJECTED' ? [result.error] : []
+    expect(errors.map(String).join('\n')).toMatch(/shutdown timed out.*known frame failure|known frame failure.*shutdown timed out/is)
+    expect(transport.stopSignal?.aborted).toBe(true)
+    expect(repository.closes).toBe(1)
+    expect(stopped).toBe(1)
+  })
+
+  it('bounds a repository close that ignores abort', async () => {
+    vi.useFakeTimers()
+    class HangingCloseRepository extends InMemoryBillRetryRepository {
+      closeSignal?: AbortSignal
+      close(signal?: AbortSignal): Promise<void> {
+        this.closeSignal = signal
+        return new Promise<void>(() => undefined)
+      }
+    }
+    const repository = new HangingCloseRepository()
+    const runtime = new PileRuntime({
+      pileCode: createPileCode('10000000000001'), pileType: 'AC', gunCodes: [createGunCode('01')],
+      billingModel: model, transport: new Transport(), billRetryRepository: repository, shutdownTimeoutMs: 100,
+    })
+    await runtime.start()
+    const observed = Promise.race([
+      runtime.stop().then(() => 'RESOLVED', () => 'REJECTED'),
+      new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await observed).toBe('REJECTED')
+    expect(repository.closeSignal?.aborted).toBe(true)
+  })
+
+  it('does not publish a late transport completion after shutdown has timed out', async () => {
+    vi.useFakeTimers()
+    let release!: () => void
+    class LateWriteTransport extends Transport {
+      override writeActive(
+        type: number, body: Buffer, signal?: AbortSignal, fault?: ScenarioFault, context?: TransportWriteContext,
+      ): Promise<number> {
+        if (type === MessageType.REALTIME_DATA)
+          return new Promise<number>((resolve) => { release = () => resolve(1) })
+        return super.writeActive(type, body, signal, fault, context)
+      }
+    }
+    const events: unknown[] = []
+    const gunCode = createGunCode('01')
+    const runtime = new PileRuntime({
+      pileCode: createPileCode('10000000000001'), pileType: 'AC', gunCodes: [gunCode],
+      billingModel: model, transport: new LateWriteTransport(), shutdownTimeoutMs: 100,
+      protocolEventSink: { append: (event) => { events.push(event) } },
+    })
+    await runtime.start()
+    const write = runtime.guns.get(gunCode)!.sendRealtime()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(release).toBeTypeOf('function')
+    const stop = Promise.race([
+      runtime.stop().then(() => 'RESOLVED', () => 'REJECTED'),
+      new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await stop).toBe('RESOLVED')
+    const writesAtClose = events.length
+    release()
+    const lateWrite = Promise.race([
+      write.then(() => 'RESOLVED', () => 'REJECTED'),
+      new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await lateWrite).toBe('RESOLVED')
+    expect(events).toHaveLength(writesAtClose)
   })
 
   it.each([

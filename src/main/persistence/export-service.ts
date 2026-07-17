@@ -2,7 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import { MessageType } from '../../core/protocol/messages'
-import { sensitiveRangesForFrame, type SessionLog } from './session-log'
+import { SENSITIVE_FRAME_LAYOUTS, type SessionLog } from './session-log'
 
 export interface ExportBundleOptions {
   readonly destination: string
@@ -71,11 +71,7 @@ function toFrames(frames: Record<string, unknown>[], redactSensitive: boolean): 
 }
 
 const SENSITIVE_FRAME_TYPES = new Set<number>([
-  MessageType.BMS_HANDSHAKE,
-  MessageType.PILE_START_REQUEST,
-  MessageType.PLATFORM_START_RESPONSE,
-  MessageType.REMOTE_START_REQUEST,
-  MessageType.TRANSACTION_RECORD,
+  ...Object.keys(SENSITIVE_FRAME_LAYOUTS).map(Number),
 ])
 const SAFE_FRAME_TYPES = new Set<number>(
   Object.values(MessageType).filter((type) => !SENSITIVE_FRAME_TYPES.has(type)),
@@ -86,11 +82,14 @@ function assertMaskedFrameLayout(frame: Record<string, unknown>): void {
   if (SAFE_FRAME_TYPES.has(type)) return
   if (!SENSITIVE_FRAME_TYPES.has(type))
     throw new Error(`Unknown frame type 0x${type.toString(16)} is not in the masked export allowlist`)
-  const expected = sensitiveRangesForFrame(type, String(frame.hex))
-  if (!expected || expected.length === 0 || !Array.isArray(frame.sensitiveRanges))
+  const layout = SENSITIVE_FRAME_LAYOUTS[type]
+  const fullFrameLength = String(frame.hex).length / 2
+  if (!layout || fullFrameLength < layout.minimumFullFrameLength)
+    throw new Error(`Sensitive frame 0x${type.toString(16)} is truncated and cannot be safely masked`)
+  if (!Array.isArray(frame.sensitiveRanges))
     throw new Error(`Sensitive frame 0x${type.toString(16)} lacks complete sensitive metadata`)
   const actual = frame.sensitiveRanges as Array<Record<string, unknown>>
-  const complete = expected.every((range) => actual.some((candidate) =>
+  const complete = layout.requiredRanges.every((range) => actual.some((candidate) =>
     candidate.offset === range.offset && candidate.length === range.length && candidate.kind === range.kind))
   if (!complete)
     throw new Error(`Sensitive frame 0x${type.toString(16)} lacks complete sensitive metadata`)

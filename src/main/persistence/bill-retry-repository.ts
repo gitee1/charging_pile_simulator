@@ -18,7 +18,7 @@ export interface BillRetryRepository {
   stageSettlement?(state: BillRetryState): Promise<void>
   listStagedSettlements?(): readonly BillRetryState[]
   clearStagedSettlement?(transactionKey: string): Promise<void>
-  close?(): Promise<void>
+  close?(signal?: AbortSignal): Promise<void>
 }
 
 const storeSchema = z.object({

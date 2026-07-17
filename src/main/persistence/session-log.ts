@@ -231,14 +231,21 @@ export class SessionLog {
   }
 }
 
+export const SENSITIVE_FRAME_LAYOUTS: Readonly<Record<number, {
+  readonly minimumFullFrameLength: number
+  readonly requiredRanges: NonNullable<FrameLogEvent['sensitiveRanges']>
+}>> = {
+  0x15: { minimumFullFrameLength: 81, requiredRanges: [{ offset: 54, length: 17, kind: 'VIN' }] },
+  0x31: { minimumFullFrameLength: 59, requiredRanges: [{ offset: 16, length: 8, kind: 'CARD' }, { offset: 40, length: 17, kind: 'VIN' }] },
+  0x32: { minimumFullFrameLength: 46, requiredRanges: [{ offset: 30, length: 8, kind: 'CARD' }] },
+  0x34: { minimumFullFrameLength: 52, requiredRanges: [{ offset: 30, length: 8, kind: 'CARD' }, { offset: 38, length: 8, kind: 'CARD' }] },
+  0x3b: { minimumFullFrameLength: 166, requiredRanges: [{ offset: 130, length: 17, kind: 'VIN' }, { offset: 156, length: 8, kind: 'CARD' }] },
+  0x41: { minimumFullFrameLength: 24, requiredRanges: [{ offset: 13, length: 8, kind: 'CARD' }] },
+  0x42: { minimumFullFrameLength: 28, requiredRanges: [{ offset: 14, length: 8, kind: 'CARD' }] },
+}
+
 export function sensitiveRangesForFrame(type: number | null, hex: string): FrameLogEvent['sensitiveRanges'] {
-  const ranges = type === 0x31
-    ? [{ offset: 16, length: 8, kind: 'CARD' as const }, { offset: 40, length: 17, kind: 'VIN' as const }]
-    : type === 0x32 ? [{ offset: 30, length: 8, kind: 'CARD' as const }]
-      : type === 0x34 ? [{ offset: 30, length: 8, kind: 'CARD' as const }, { offset: 38, length: 8, kind: 'CARD' as const }]
-        : type === 0x3b ? [{ offset: 130, length: 17, kind: 'VIN' as const }, { offset: 156, length: 8, kind: 'CARD' as const }]
-          : type === 0x15 ? [{ offset: 54, length: 17, kind: 'VIN' as const }]
-            : undefined
+  const ranges = type === null ? undefined : SENSITIVE_FRAME_LAYOUTS[type]?.requiredRanges
   if (!ranges) return undefined
   const bytes = hex.length / 2
   return ranges.filter((range) => range.offset + range.length <= bytes)
