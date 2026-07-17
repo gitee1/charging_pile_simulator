@@ -83,7 +83,7 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   }
 
   compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean> {
-    this.assertOpen()
+    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
       const current = this.owner.states.get(next.transactionKey)
       if (fingerprint(current) !== fingerprint(expected)) return false
@@ -99,7 +99,7 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   }
 
   stageSettlement(state: BillRetryState): Promise<void> {
-    this.assertOpen()
+    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
       const staged = new Map(this.owner.stagedSettlements).set(state.transactionKey, own(state))
       await this.persist(this.owner.states, staged)
@@ -115,7 +115,7 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   }
 
   clearStagedSettlement(transactionKey: string): Promise<void> {
-    this.assertOpen()
+    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
       if (!this.owner.stagedSettlements.has(transactionKey)) return
       const staged = new Map(this.owner.stagedSettlements)
@@ -175,9 +175,9 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   override initialize(): Promise<void> {
     try { this.assertOpen() } catch (error) { return Promise.reject(error) }
     if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
+    const prior = this.jsonOwner.operation
     const flight = (async () => {
-      await this.jsonOwner.operation
-      this.assertOpen()
+      await prior
       if (this.jsonOwner.initialized) return
       const stored = await this.jsonOwner.repository.load()
       this.jsonOwner.states.clear()
@@ -195,6 +195,7 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
       this.jsonOwner.initialized = true
     })()
     this.jsonOwner.initializeFlight = flight
+    this.jsonOwner.operation = flight.then(() => undefined, () => undefined)
     const clear = (): void => {
       if (this.jsonOwner.initializeFlight === flight) this.jsonOwner.initializeFlight = undefined
     }

@@ -99,6 +99,7 @@ export class PileRuntime {
   private queuedStartFlight?: Promise<void>
   private stopFlight?: Promise<void>
   private lifecycleTail = Promise.resolve()
+  private lifecycleGeneration = 0
   private listenersBound = false
   private readonly usesPostLoginRecovery: boolean
   private lastSnapshotAt = 0
@@ -200,6 +201,7 @@ export class PileRuntime {
         this.pendingSettlementBills.set(state.transactionKey, state)
       }
       this.bindListeners()
+      this.lifecycleGeneration += 1
       this.started = true
       try {
         await this.transport.start()
@@ -236,9 +238,8 @@ export class PileRuntime {
     const flight = this.enqueueLifecycle(async () => {
       if (!this.started && !this.listenersBound) return
       this.started = false
-      for (const gun of this.guns.values()) gun.stop()
-      for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
-      this.billTimers.clear()
+      this.lifecycleGeneration += 1
+      this.clearRuntimeTimers()
       this.unbindListeners()
       const failures: unknown[] = []
       try {
@@ -254,6 +255,7 @@ export class PileRuntime {
       failures.push(...persistenceResults
         .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
         .map(({ reason }) => reason))
+      this.clearRuntimeTimers()
       try {
         await this.billRepository.close?.()
       } catch (error) {
@@ -563,6 +565,7 @@ export class PileRuntime {
     readonly type: typeof MessageType.BILLING_MODEL_REQUEST
     readonly body: Parameters<typeof billingModelRequestCodec.encode>[0]
   }): Promise<void> {
+    const generation = this.lifecycleGeneration
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
     if (message.type !== MessageType.TRANSACTION_RECORD) {
@@ -574,11 +577,11 @@ export class PileRuntime {
       await this.writeActiveRaw(message)
       await this.advanceAndPersist(transactionKey, (state) => advanceBillRetry(state, {
         type: 'writeSucceeded', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic',
-      }))
+      }), generation)
     } catch (error) {
       await this.advanceAndPersist(transactionKey, (state) => advanceBillRetry(state, {
         type: 'writeFailed', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic', reason: String(error),
-      })).catch((persistError: unknown) => this.logError(persistError))
+      }), generation).catch((persistError: unknown) => this.logError(persistError))
       throw error
     }
   }
@@ -640,7 +643,7 @@ export class PileRuntime {
     if (signal?.aborted) throw new DOMException('Recovery aborted', 'AbortError')
   }
 
-  private async sendBill(state: BillRetryState): Promise<void> {
+  private async sendBill(state: BillRetryState, generation: number): Promise<void> {
     const due = advanceBillRetry(state, { type: 'automaticSendDue', now: this.now() })
     const send = due.effects.find((effect) => effect.type === 'send')
     if (!send) return
@@ -648,15 +651,19 @@ export class PileRuntime {
       await this.writeActiveRaw(send.message)
       await this.advanceAndPersist(state.transactionKey, (latest) => advanceBillRetry(latest, {
         type: 'writeSucceeded', now: Math.max(this.now(), latest.bill.createdAt), mode: 'automatic',
-      }))
+      }), generation)
     } catch (error) {
       await this.advanceAndPersist(state.transactionKey, (latest) => advanceBillRetry(latest, {
         type: 'writeFailed', now: Math.max(this.now(), latest.bill.createdAt), mode: 'automatic', reason: String(error),
-      })).catch((persistError: unknown) => this.logError(persistError))
+      }), generation).catch((persistError: unknown) => this.logError(persistError))
     }
   }
 
-  private applyBillTransition(previous: BillRetryState, transition: ReturnType<typeof advanceBillRetry>): void {
+  private applyBillTransition(
+    previous: BillRetryState,
+    transition: ReturnType<typeof advanceBillRetry>,
+    generation: number,
+  ): void {
     this.billRetries.set(previous.transactionKey, transition.state)
     const timer = this.billTimers.get(previous.transactionKey)
     if (timer !== undefined) {
@@ -666,19 +673,22 @@ export class PileRuntime {
       }
     }
     const schedule = transition.effects.find((effect) => effect.type === 'schedule')
-    if (schedule) this.restoreBill(transition.state)
+    if (schedule && this.started && generation === this.lifecycleGeneration) {
+      this.restoreBill(transition.state, generation)
+    }
   }
 
   private async advanceAndPersist(
     transactionKey: string,
     transition: (state: BillRetryState) => ReturnType<typeof advanceBillRetry>,
+    generation = this.lifecycleGeneration,
   ): Promise<void> {
     for (let conflict = 0; conflict < 8; conflict += 1) {
       const current = this.billRepository.read(transactionKey)
       if (!current) return
       const next = transition(current)
       if (await this.billRepository.compareAndSet(next.state, current)) {
-        this.applyBillTransition(current, next)
+        this.applyBillTransition(current, next, generation)
         return
       }
     }
@@ -710,7 +720,8 @@ export class PileRuntime {
     return current
   }
 
-  private restoreBill(state: BillRetryState): void {
+  private restoreBill(state: BillRetryState, generation = this.lifecycleGeneration): void {
+    if (!this.started || generation !== this.lifecycleGeneration) return
     if (state.status !== 'pending' || state.nextRetryAt === undefined) return
     const existing = this.billTimers.get(state.transactionKey)
     if (existing !== undefined) {
@@ -721,13 +732,23 @@ export class PileRuntime {
     }
     const timer = this.scheduler.set(
       () => {
+        if (!this.started || generation !== this.lifecycleGeneration) return
         if (this.billTimers.get(state.transactionKey) !== timer) return
         this.billTimers.delete(state.transactionKey)
-        this.trackRuntimeOperation(this.sendBill(this.billRetries.get(state.transactionKey) ?? state))
+        this.trackRuntimeOperation(this.sendBill(
+          this.billRetries.get(state.transactionKey) ?? state,
+          generation,
+        ))
       },
       Math.max(0, state.nextRetryAt - this.now()),
     )
     this.billTimers.set(state.transactionKey, timer)
+  }
+
+  private clearRuntimeTimers(): void {
+    for (const gun of this.guns.values()) gun.stop()
+    for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
+    this.billTimers.clear()
   }
 
   private logError(error: unknown, frame?: DecodedFrame): void {
