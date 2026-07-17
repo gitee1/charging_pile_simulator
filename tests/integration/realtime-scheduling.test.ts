@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import type { BillRecord } from '../../src/core/domain/gun-machine'
 import {
   billingModelVerifyResponseCodec,
   billingModelResponseCodec,
@@ -23,6 +24,37 @@ afterEach(() => {
 })
 
 describe('real-time scheduling', () => {
+  it('settles with the generated final snapshot when the runtime clock trails the last command', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const bills: BillRecord[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      onBill: (bill) => { bills.push(bill) },
+      send: async () => undefined,
+    })
+    const now = Date.now()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x42), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
+
+    await runtime.dispatch({ type: 'stopCharging', now, cause: 'disconnect' })
+
+    expect(runtime.gunState.phase).toBe('idle')
+    expect(bills).toHaveLength(1)
+    expect(bills[0]?.record.stopReason).toBe(0x83)
+  })
+
   it('derives snapshots from authoritative gun state', async () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')

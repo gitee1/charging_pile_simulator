@@ -362,9 +362,18 @@ export class GunRuntime {
       case 'localStop':
       case 'remoteStop':
       case 'stopCharging':
-        return command.snapshot === undefined
-          ? { ...command, snapshot: this.currentBillingSnapshot(command.now) }
-          : command
+        if (command.snapshot !== undefined) return command
+        {
+          const snapshot = this.currentBillingSnapshot(command.now)
+          if (!snapshot) return { ...command, snapshot }
+          const snapshotSystemTime = snapshot.endTime.getTime() -
+            (this.state.startAttempt?.clockOffsetMs ?? 0)
+          return {
+            ...command,
+            now: Math.max(command.now, snapshotSystemTime),
+            snapshot,
+          }
+        }
       default:
         return command
     }
