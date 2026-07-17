@@ -6,7 +6,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  billingModelVerifyResponseCodec, bmsDemandCodec, createGunCode, createPileCode, MessageType,
+  billingModelVerifyResponseCodec, bmsDemandCodec, bmsHandshakeCodec, bmsParametersCodec,
+  createGunCode, createPileCode, MessageType, realtimeDataCodec,
   remoteStartRequestCodec, remoteStartResponseCodec,
 } from '../../src/core/protocol/messages'
 import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
@@ -102,6 +103,131 @@ describe('Task11 production runtime integration', () => {
     }
   })
 
+  it('owns pile construction, scenario wiring, registry binding and teardown through the service API', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-service-factory-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const createPileRuntime = (services as unknown as {
+      createPileRuntime?: (options: ConstructorParameters<typeof PileRuntime>[0] & { scenarioController: typeof runner }) => PileRuntime
+    }).createPileRuntime
+
+    expect(createPileRuntime).toBeTypeOf('function')
+    const transport = new Transport()
+    const runtime = createPileRuntime!({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport, scenarioController: runner,
+    })
+    await runtime.start()
+    await services.close()
+    expect(runtime.guns.get(gunCode)?.snapshot().phase).toBe('idle')
+  })
+
+  it('automatically stops and settles a real charging gun when the live duration target is reached', async () => {
+    vi.useFakeTimers()
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-auto-stop-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: 1 })
+    const scenario = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', endCondition: 'DURATION', endTarget: '1',
+      realtimeReportIntervalSeconds: 300,
+    }, { kind: 'CURRENT_GUN', target })
+    const repository = new InMemoryBillRetryRepository()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), billRetryRepository: repository,
+      scenarioController: runner, now: () => Date.now(),
+    })
+    services.runtimePort.register(runtime)
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base + 1 })
+      await gun.dispatch({ type: 'remoteStart', now: base + 2, request: {
+        transactionId: Buffer.alloc(16, 7), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base + 3 })
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      await vi.advanceTimersByTimeAsync(4_000)
+
+      expect(runner.snapshot(target)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+      expect(gun.gunState.phase).toBe('idle')
+      expect(repository.list()).toHaveLength(1)
+      expect(repository.list()[0]?.bill.record.stopReason).toBe(0x44)
+    } finally { await services.close() }
+  })
+
+  it('drives DC startup, realtime, BMS values and independent cadences from one live scenario', async () => {
+    vi.useFakeTimers()
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-live-scenario-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'DC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const baseline = (await services.scenarioStore.load('dc-normal'))!
+    runner.applyScenario({
+      ...baseline, powerMode: 'VOLTAGE_CURRENT', powerKw: '12', voltageV: '610.0',
+      currentA: '19.0', batteryCapacityKwh: '80', batteryTemperatureCelsius: 41,
+      initialSoc: 37, targetSoc: 80, realtimeReportIntervalSeconds: 10,
+      bms: {
+        ...baseline.bms!, bmsReportIntervalSeconds: 3,
+        handshake: { ...baseline.bms!.handshake, manufacturer: 'LIVE', vin: 'LIVESCENARIO00001' },
+        parameters: { ...baseline.bms!.parameters, maxChargeCurrentTenths: '321', socTenthsPercent: '370' },
+        demand: { requestedVoltageTenths: '6100', requestedCurrentTenths: '190', chargingMode: 2 },
+      },
+    }, { kind: 'CURRENT_GUN', target })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    const transport = new Transport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model,
+      transport, scenarioController: runner, now: () => Date.now(),
+    })
+    services.runtimePort.register(runtime)
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base + 1 })
+      await gun.dispatch({ type: 'remoteStart', now: base + 2, request: {
+        transactionId: Buffer.alloc(16, 8), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base + 3 })
+
+      const handshake = transport.writes.find(({ type }) => type === MessageType.BMS_HANDSHAKE)!
+      const parameters = transport.writes.find(({ type }) => type === MessageType.BMS_PARAMETERS)!
+      expect(bmsHandshakeCodec.decode(handshake.body)).toMatchObject({ manufacturer: 'LIVE', vin: 'LIVESCENARIO00001' })
+      expect(bmsParametersCodec.decode(parameters.body)).toMatchObject({ maxChargeCurrentTenths: 321, socTenthsPercent: 370 })
+      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({
+        outputVoltageTenths: 6_100, outputCurrentTenths: 190, socPercent: 37,
+        batteryMaxTemperatureCelsius: 41,
+      })
+      expect(bmsDemandCodec.decode(codecBody(gun.dcDemandMessage()))).toMatchObject({
+        requestedVoltageTenths: 6_100, requestedCurrentTenths: 190, chargingMode: 2,
+        chargerOutputVoltageTenths: 6_100, chargerOutputCurrentTenths: 190, socPercent: 37,
+      })
+
+      transport.writes.length = 0
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(transport.writes.map(({ type }) => type)).toEqual([
+        MessageType.BMS_DEMAND, MessageType.BMS_INFORMATION,
+      ])
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(transport.writes.filter(({ type }) => type === MessageType.REALTIME_DATA)).toHaveLength(1)
+    } finally { await services.close() }
+  })
+
   it('settles a real charging gun with the injected protocol abort reason', async () => {
     vi.useFakeTimers()
     const base = Date.UTC(2026, 0, 1)
@@ -184,3 +310,9 @@ describe('Task11 production runtime integration', () => {
     } finally { await services.close() }
   })
 })
+
+function codecBody(message: { readonly type: number; readonly body: unknown }): Buffer {
+  if (message.type === MessageType.REALTIME_DATA) return realtimeDataCodec.encode(message.body as never)
+  if (message.type === MessageType.BMS_DEMAND) return bmsDemandCodec.encode(message.body as never)
+  throw new Error(`Unsupported test message type ${message.type}`)
+}

@@ -205,7 +205,8 @@ export class TcpClient extends EventEmitter {
     const generation = ++this.connectionGeneration
     const socket = new Socket()
     this.wireFaultAdapter?.close(new Error('TCP connection replaced'))
-    this.wireFaultAdapter = new TransportFaultAdapter((chunk, signal) => this.writeWireChunk(socket, generation, chunk, signal))
+    this.wireFaultAdapter = new TransportFaultAdapter((chunk, signal, context) =>
+      this.writeWireChunk(socket, generation, chunk, signal, context))
     this.connectionIsRecovery = recovery
     this.setState(recovery ? 'recovering' : 'connecting')
     this.socket = socket
@@ -392,11 +393,11 @@ export class TcpClient extends EventEmitter {
     }
     const wire = encodeFrame({ sequence, encryption: 0, type, body })
     const identity = decodeFrameIdentity(type, body)
-    const context: TransportWriteContext = suppliedContext ?? {
-      pileId: identity.pileCode ?? this.options.pileCode,
-      gunId: identity.gunCode ?? this.options.gunCodes[0],
-      type,
-      role: 'ACTIVE',
+    const context: TransportWriteContext = {
+      pileId: suppliedContext?.pileId ?? identity.pileCode ?? this.options.pileCode,
+      gunId: suppliedContext?.gunId ?? identity.gunCode ?? this.options.gunCodes[0],
+      type: suppliedContext?.type ?? type,
+      role: suppliedContext?.role ?? 'ACTIVE',
       sequence,
     }
     const adapter = this.wireFaultAdapter
@@ -404,7 +405,13 @@ export class TcpClient extends EventEmitter {
     return adapter.send(wire, context, fault, signal)
   }
 
-  private writeWireChunk(socket: Socket, generation: number, wire: Buffer, signal?: AbortSignal): Promise<void> {
+  private writeWireChunk(
+    socket: Socket,
+    generation: number,
+    wire: Buffer,
+    signal?: AbortSignal,
+    context?: TransportWriteContext,
+  ): Promise<void> {
     if (this.socket !== socket || socket.destroyed || generation !== this.connectionGeneration)
       return Promise.reject(new Error('TCP connection changed before wire write'))
     const connectionSignal = this.connectionLifecycle.signal
@@ -422,7 +429,10 @@ export class TcpClient extends EventEmitter {
           try { decoded = decodeFrame(wire) } catch { /* actual malformed chunks remain diagnosable */ }
           this.emitProtocolFrame({
             direction: 'tx', raw: wire, crc: decoded ? 'valid' : 'invalid',
-            sequence: decoded?.sequence, type: decoded?.type, body: decoded?.body,
+            sequence: decoded?.sequence ?? context?.sequence,
+            type: decoded?.type ?? context?.type,
+            body: decoded?.body,
+            context,
             error: decoded ? undefined : 'TRANSPORT_FAULT',
           })
           resolve()
@@ -450,6 +460,7 @@ export class TcpClient extends EventEmitter {
     readonly type?: number
     readonly body?: Buffer
     readonly error?: string
+    readonly context?: TransportWriteContext
   }): void {
     const identity = input.type === undefined || input.body === undefined
       ? {}
@@ -457,7 +468,8 @@ export class TcpClient extends EventEmitter {
     const event: TcpProtocolFrameEvent = Object.freeze({
       at: Date.now(), direction: input.direction, rawHex: input.raw.toString('hex'),
       type: input.type, sequence: input.sequence, crc: input.crc, error: input.error,
-      ...identity,
+      pileCode: (identity.pileCode ?? input.context?.pileId) as PileCode | undefined,
+      gunCode: (identity.gunCode ?? input.context?.gunId) as GunCode | undefined,
     })
     this.emitObservers('protocolFrame', event)
   }

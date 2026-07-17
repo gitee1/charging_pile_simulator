@@ -171,6 +171,18 @@ describe('ScenarioRunner', () => {
     expect(runner.snapshot(ac).parameters.powerKw).toBe(2)
   })
 
+  it('publishes scoped parameter changes through the live runtime snapshot on the next interval', async () => {
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    runner.applyScenario(scenario, { kind: 'CURRENT_GUN', target: ac })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+
+    runner.updateParameters({ powerKw: 22 }, { kind: 'CURRENT_GUN', target: ac })
+    expect(runner.runtimeParameters(ac).powerWatts).toBe(7_000n)
+    runner.advanceInterval(1_000)
+    expect(runner.runtimeParameters(ac).powerWatts).toBe(22_000n)
+  })
+
   it('keeps an automatic charging stage active across intervals until its target is reached', () => {
     const runner = new ScenarioRunner({
       targets: [ac], mode: 'AUTO', speed: 3600,
@@ -342,6 +354,35 @@ describe('ScenarioRunner', () => {
     })
     expect(transformed[1].record).toEqual(transformed[0].record)
   })
+
+  it('uses required illegal totals even when no bucket overrides are supplied', async () => {
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    await runner.injectFault({ kind: 'CURRENT_GUN', target: ac }, {
+      type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 9, amount: 8,
+    })
+    const bucket = { priceHundredThousandths: 1n, energyTenThousandths: 1n, lossEnergyTenThousandths: 0n, amountTenThousandths: 1n }
+    const bill = {
+      record: {
+        transactionId: Buffer.alloc(16, 1), pileCode: '10000000000001', gunCode: '01',
+        startTime: new Date(0), endTime: new Date(1), sharp: bucket, peak: bucket, flat: bucket, valley: bucket,
+        meterStartTenThousandths: 0n, meterEndTenThousandths: 4n,
+        totalEnergyTenThousandths: 4n, totalLossEnergyTenThousandths: 0n,
+        totalAmountTenThousandths: 4n, vin: '', transactionType: 1,
+        transactionTime: new Date(1), stopReason: 0x45, physicalCard: Buffer.alloc(8),
+      }, model: {}, clockOffsetMs: 0, createdAt: 1,
+    }
+
+    const [transformed] = await runner.prepareBillRecords(ac, bill as never)
+    expect(transformed.record.totalEnergyTenThousandths).toBe(90_000n)
+    expect(transformed.record.totalAmountTenThousandths).toBe(80_000n)
+    expect(transformed.record.sharp.energyTenThousandths +
+      transformed.record.peak.energyTenThousandths +
+      transformed.record.flat.energyTenThousandths +
+      transformed.record.valley.energyTenThousandths).not.toBe(
+      transformed.record.totalEnergyTenThousandths,
+    )
+  })
 })
 
 describe('TransportFaultAdapter', () => {
@@ -359,17 +400,13 @@ describe('TransportFaultAdapter', () => {
     expect(Buffer.concat(writes)).toEqual(valid)
   })
 
-  it('merges two independently valid codec frames into one transport write', async () => {
+  it('merges one valid frame into one parseable multi-frame write without waiting for another caller', async () => {
     const writes: Buffer[] = []
     const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
     const first = Buffer.from('6804000102030000', 'hex')
-    const second = Buffer.from('6804010102040000', 'hex')
     adapter.setSavedFault({ type: 'MERGE_FRAME' })
-    const firstSend = adapter.send(first, activeContext)
-    expect(writes).toEqual([])
-    await adapter.send(second, activeContext)
-    await firstSend
-    expect(writes).toEqual([Buffer.concat([first, second])])
+    await adapter.send(first, activeContext)
+    expect(writes).toEqual([Buffer.concat([first, first])])
   })
 
   it('omits a selected heartbeat and delays a platform response at the transport boundary', async () => {
@@ -398,21 +435,14 @@ describe('TransportFaultAdapter', () => {
     expect(writes).toEqual([valid, valid])
   })
 
-  it('rejects an unwritten merge on close and can explicitly flush it', async () => {
+  it('has no pending merge to reject or flush after a successful merged write', async () => {
     const writes: Buffer[] = []
     const valid = Buffer.from('6804000102030000', 'hex')
-    const closing = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
-    closing.setSavedFault({ type: 'MERGE_FRAME' })
-    const pending = closing.send(valid, activeContext)
-    closing.close()
-    await expect(pending).rejects.toThrow(/closed/i)
-    expect(writes).toEqual([])
-
-    const flushing = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
-    flushing.setSavedFault({ type: 'MERGE_FRAME' })
-    const flushed = flushing.send(valid, activeContext)
-    await flushing.flushPending()
-    await expect(flushed).resolves.toBeUndefined()
-    expect(writes).toEqual([valid])
+    const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    adapter.setSavedFault({ type: 'MERGE_FRAME' })
+    await adapter.send(valid, activeContext)
+    await adapter.flushPending()
+    adapter.close()
+    expect(writes).toEqual([Buffer.concat([valid, valid])])
   })
 })

@@ -34,7 +34,7 @@ import {
   type BillRetryRepository,
 } from '../persistence/bill-retry-repository'
 import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
-import type { ScenarioFault, ScenarioRunner, TransportFault, TransportWriteContext } from './scenario-runner'
+import type { ScenarioFault, ScenarioRunner, ScenarioStopCause, TransportFault, TransportWriteContext } from './scenario-runner'
 import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session-log'
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
@@ -67,6 +67,8 @@ export interface PileRuntimeOptions {
   readonly disconnectPolicy?: 'CONTINUE_LOCAL_CHARGING' | 'STOP_IMMEDIATELY'
   readonly scenarioController?: ScenarioRunner
   readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
+  readonly onStarted?: (runtime: PileRuntime) => void
+  readonly onStopped?: (runtime: PileRuntime) => void
 }
 
 export interface ProtocolEventSink {
@@ -234,6 +236,7 @@ export class PileRuntime {
       try {
         await this.transport.start()
         if (!this.usesPostLoginRecovery) await this.onlineRecoveryFlight
+        this.options.onStarted?.(this)
       } catch (error) {
         this.started = false
         this.unbindListeners()
@@ -290,6 +293,8 @@ export class PileRuntime {
         await this.billRepository.close?.()
       } catch (error) {
         failures.push(error)
+      } finally {
+        this.options.onStopped?.(this)
       }
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'Pile runtime shutdown failed')
@@ -396,6 +401,12 @@ export class PileRuntime {
       return 'REJECTED'
     }
     return 'APPLIED'
+  }
+
+  async stopScenarioTarget(gunId: string, cause: ScenarioStopCause): Promise<boolean> {
+    const gun = this.guns.get(gunId as GunCode)
+    if (!gun || gun.gunState.phase !== 'charging') return false
+    return gun.dispatch({ type: 'stopCharging', now: this.now(), cause })
   }
 
   snapshot(): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {

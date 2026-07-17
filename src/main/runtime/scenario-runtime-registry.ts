@@ -3,6 +3,7 @@ import type {
   FaultApplicationResult,
   ScenarioFault,
   ScenarioRuntimePort,
+  ScenarioStopCause,
   ScenarioTarget,
 } from './scenario-runner'
 
@@ -26,5 +27,10 @@ export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
     const runtime = this.runtimes.get(target.pileId)
     if (!runtime) return 'REJECTED'
     return runtime.applyScenarioFault(target.gunId, fault)
+  }
+  async stopTarget(target: ScenarioTarget, cause: ScenarioStopCause): Promise<boolean> {
+    const runtime = this.runtimes.get(target.pileId)
+    if (!runtime) return false
+    return runtime.stopScenarioTarget(target.gunId, cause)
   }
 }

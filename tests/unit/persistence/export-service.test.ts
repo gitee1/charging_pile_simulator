@@ -58,4 +58,20 @@ describe('ExportService', () => {
     })).rejects.toThrow(/sensitive.*metadata/i)
     await log.close()
   })
+
+  it('fails closed for an unknown malformed frame without proven sensitive metadata', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-export-unknown-frame-'))
+    const log = await SessionLog.open({ dataRoot: root })
+    await log.appendFrameEvent({
+      timestamp: 1, pileId: '10000000000001', gunId: '02', direction: 'OUT',
+      sequence: 7, type: null, parseResult: 'FRAME_ERROR', crc: 'INVALID',
+      hex: `68043132333435363738${'00'.repeat(16)}`,
+    })
+    const service = new ExportService(log)
+    await expect(service.exportBundle({
+      destination: path.join(root, 'blocked-unknown'), redactSensitive: true,
+      config: {}, orders: [],
+    })).rejects.toThrow(/sensitive|malformed|metadata/i)
+    await log.close()
+  })
 })

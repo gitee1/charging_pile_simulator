@@ -72,10 +72,12 @@ const HARDWARE_OK: HardwareFaults = {
 
 export class GunRuntime {
   private periodicTimer?: unknown
+  private bmsTimer?: unknown
   private readonly domainTimers = new Map<string, unknown>()
   private readonly scheduler: RuntimeScheduler
   private running = false
   private periodicGeneration = 0
+  private bmsGeneration = 0
   private cadenceCharging = false
   private billingEngine?: BillingEngine
   private billingAt?: number
@@ -86,6 +88,7 @@ export class GunRuntime {
       set: (callback, delayMs) => setTimeout(callback, delayMs),
       clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     }
+    const scenario = safeScenarioParameters(options.scenarioParameters)
     this.state = createInitialGunState({
       pileCode: options.pileCode,
       gunCode: options.gunCode,
@@ -97,8 +100,10 @@ export class GunRuntime {
       billingModel: options.billingModel,
       clockOffsetMs: 0,
       meterStart4: 0n,
-      initialSocPercent: 20,
-      dcProfile: options.pileType === 'DC' ? (options.dcProfile ?? defaultDcProfile()) : undefined,
+      initialSocPercent: scenario?.initialSoc ?? 20,
+      dcProfile: options.pileType === 'DC'
+        ? (scenario?.bms ? dcProfileFromScenario(scenario) : (options.dcProfile ?? defaultDcProfile()))
+        : undefined,
     })
   }
 
@@ -110,7 +115,9 @@ export class GunRuntime {
     if (this.running) return
     this.running = true
     this.periodicGeneration += 1
+    this.bmsGeneration += 1
     this.schedulePeriodic()
+    this.scheduleBms()
   }
 
   stop(): void {
@@ -122,14 +129,20 @@ export class GunRuntime {
   stopPeriodic(): void {
     this.running = false
     this.periodicGeneration += 1
+    this.bmsGeneration += 1
     if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     this.periodicTimer = undefined
+    if (this.bmsTimer !== undefined) this.scheduler.clear(this.bmsTimer)
+    this.bmsTimer = undefined
   }
 
   setCharging(charging: boolean, transactionId?: string): void {
     this.cadenceCharging = charging
     void transactionId
-    if (this.running) this.schedulePeriodic()
+    if (this.running) {
+      this.schedulePeriodic()
+      this.scheduleBms()
+    }
   }
 
   setFault(fault?: GunFault): void {
@@ -152,7 +165,10 @@ export class GunRuntime {
       this.startBilling(this.commandTime(command))
     }
     this.cadenceCharging = this.state.phase === 'charging'
-    if (this.running) this.schedulePeriodic()
+    if (this.running) {
+      this.schedulePeriodic()
+      this.scheduleBms()
+    }
     try {
       await this.applyEffects(transition.effects, responseSequence)
     } finally {
@@ -220,7 +236,7 @@ export class GunRuntime {
     try {
       await this.sendRealtime()
       if (!this.running || generation !== this.periodicGeneration) return
-      if (this.cadenceCharging && this.options.pileType === 'DC') {
+      if (this.cadenceCharging && this.options.pileType === 'DC' && this.usesSharedBmsCadence()) {
         await this.options.send({ type: MessageType.BMS_DEMAND, body: this.bmsDemand() })
         if (!this.running || generation !== this.periodicGeneration) return
         await this.options.send({ type: MessageType.BMS_INFORMATION, body: this.bmsInformation() })
@@ -236,6 +252,36 @@ export class GunRuntime {
       })
     } finally {
       if (this.running && generation === this.periodicGeneration) this.schedulePeriodic()
+    }
+  }
+
+  private scheduleBms(): void {
+    if (this.bmsTimer !== undefined) this.scheduler.clear(this.bmsTimer)
+    this.bmsTimer = undefined
+    this.bmsGeneration += 1
+    if (!this.running || !this.cadenceCharging || this.options.pileType !== 'DC' || this.usesSharedBmsCadence()) return
+    const generation = this.bmsGeneration
+    const delay = (this.scenarioParameters()?.bmsReportIntervalSeconds ?? 15) * 1_000
+    const timer = this.scheduler.set(() => {
+      if (this.bmsTimer !== timer || generation !== this.bmsGeneration) return
+      this.bmsTimer = undefined
+      void this.bmsTick(generation)
+    }, delay)
+    this.bmsTimer = timer
+  }
+
+  private async bmsTick(generation: number): Promise<void> {
+    try {
+      await this.options.send({ type: MessageType.BMS_DEMAND, body: this.bmsDemand() })
+      if (!this.running || !this.cadenceCharging || generation !== this.bmsGeneration) return
+      await this.options.send({ type: MessageType.BMS_INFORMATION, body: this.bmsInformation() })
+    } catch (error) {
+      this.emitDiagnostic({
+        type: 'event',
+        event: { kind: 'periodic-send-failed', at: this.now(), detail: asError(error).message },
+      })
+    } finally {
+      if (this.running && this.cadenceCharging && generation === this.bmsGeneration) this.scheduleBms()
     }
   }
 
@@ -327,6 +373,11 @@ export class GunRuntime {
     const chargedMinutes = billing
       ? Math.max(0, Math.floor((billing.endTime.getTime() - billing.startTime.getTime()) / 60_000))
       : 0
+    const scenario = this.scenarioParameters()
+    const socPercent = billing?.socPercent ?? scenario?.initialSoc ?? this.state.initialSocPercent
+    const voltage = Number(scenario?.voltageTenths ?? (this.options.pileType === 'DC' ? 7_500n : 2_200n))
+    const current = Number(scenario?.currentTenths ?? 160n)
+    const remainingMinutes = this.remainingMinutes(socPercent, scenario)
     return {
       transactionId: this.transactionId(),
       pileCode: this.options.pileCode,
@@ -334,14 +385,16 @@ export class GunRuntime {
       status: active ? 3 : this.state.fault ? 1 : 2,
       gunAtHome: this.state.atHome ? 1 : 0,
       pluggedIn: this.state.pluggedIn ? 1 : 0,
-      outputVoltageTenths: active ? (this.options.pileType === 'DC' ? 7_500 : 2_200) : 0,
-      outputCurrentTenths: active ? 160 : 0,
+      outputVoltageTenths: active ? voltage : 0,
+      outputCurrentTenths: active ? current : 0,
       gunTemperatureCelsius: 25,
       gunCableCode: 0n,
-      socPercent: this.options.pileType === 'DC' ? 20 : 0,
-      batteryMaxTemperatureCelsius: this.options.pileType === 'DC' ? 30 : -50,
+      socPercent: this.options.pileType === 'DC' ? socPercent : 0,
+      batteryMaxTemperatureCelsius: this.options.pileType === 'DC'
+        ? (scenario?.batteryTemperatureCelsius ?? 30)
+        : -50,
       chargedMinutes,
-      remainingMinutes: this.options.pileType === 'DC' ? 60 : 0,
+      remainingMinutes: this.options.pileType === 'DC' ? remainingMinutes : 0,
       energyTenThousandths: billing?.totalEnergy4 ?? 0n,
       lossEnergyTenThousandths: billing?.totalLossEnergy4 ?? 0n,
       amountTenThousandths: billing?.totalAmount4 ?? 0n,
@@ -431,14 +484,20 @@ export class GunRuntime {
     const scenario = this.scenarioParameters()
     const voltage = Number(scenario?.voltageTenths ?? 7_500n)
     const current = Number(scenario?.currentTenths ?? 160n)
+    const billing = this.currentBillingSnapshot(this.now())
+    const soc = billing?.socPercent ?? scenario?.initialSoc ?? this.state.initialSocPercent
+    const chargedMinutes = billing
+      ? Math.max(0, Math.floor((billing.endTime.getTime() - billing.startTime.getTime()) / 60_000))
+      : 0
     return {
       transactionId: this.transactionId(), pileCode: this.options.pileCode, gunCode: this.options.gunCode,
-      requestedVoltageTenths: voltage, requestedCurrentTenths: current,
+      requestedVoltageTenths: Number(scenario?.bms?.demand.requestedVoltageTenths ?? voltage),
+      requestedCurrentTenths: Number(scenario?.bms?.demand.requestedCurrentTenths ?? current),
       chargingMode: scenario?.bms?.demand.chargingMode ?? 1,
       measuredVoltageTenths: voltage, measuredCurrentTenths: current,
-      maxCellVoltageHundredths: 420, maxCellVoltageGroup: 1, socPercent: 20,
-      remainingMinutes: 60, chargerOutputVoltageTenths: 7_500,
-      chargerOutputCurrentTenths: 160, chargedMinutes: 0,
+      maxCellVoltageHundredths: 420, maxCellVoltageGroup: 1, socPercent: soc,
+      remainingMinutes: this.remainingMinutes(soc, scenario), chargerOutputVoltageTenths: voltage,
+      chargerOutputCurrentTenths: current, chargedMinutes,
     }
   }
 
@@ -456,6 +515,19 @@ export class GunRuntime {
   private scenarioParameters(): ScenarioRuntimeParameters | undefined {
     try { return this.options.scenarioParameters?.() } catch { return undefined }
   }
+
+  private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {
+    if (!scenario || scenario.powerWatts <= 0n) return 0
+    const target = Math.max(soc, scenario.targetSoc)
+    const remainingWh = scenario.batteryCapacityWh * BigInt(Math.max(0, target - soc)) / 100n
+    return Number((remainingWh * 60n + scenario.powerWatts - 1n) / scenario.powerWatts)
+  }
+
+  private usesSharedBmsCadence(): boolean {
+    const scenario = this.scenarioParameters()
+    return (scenario?.bmsReportIntervalSeconds ?? 15) ===
+      (scenario?.realtimeReportIntervalSeconds ?? 15)
+  }
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -465,6 +537,12 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value))
+}
+
+function safeScenarioParameters(
+  read?: () => ScenarioRuntimeParameters | undefined,
+): ScenarioRuntimeParameters | undefined {
+  try { return read?.() } catch { return undefined }
 }
 
 function defaultDcProfile(): DcProtocolProfile {
@@ -489,5 +567,39 @@ function defaultDcProfile(): DcProtocolProfile {
       minBatteryTemperatureCelsius: 25, maxBatteryTemperatureCelsius: 30,
       chargerNumber: 1n,
     },
+  }
+}
+
+function dcProfileFromScenario(scenario: ScenarioRuntimeParameters): DcProtocolProfile {
+  const bms = scenario.bms
+  if (!bms) return defaultDcProfile()
+  const defaults = defaultDcProfile()
+  return {
+    handshake: {
+      bmsProtocolVersion: Buffer.from(bms.handshake.bmsProtocolVersion, 'hex'),
+      batteryType: bms.handshake.batteryType,
+      ratedCapacityTenthsAh: Number(bms.handshake.ratedCapacityTenthsAh),
+      ratedTotalVoltageTenths: Number(bms.handshake.ratedTotalVoltageTenths),
+      manufacturer: bms.handshake.manufacturer,
+      batteryPackSerial: Buffer.from(bms.handshake.batteryPackSerial, 'hex'),
+      manufactureYear: bms.handshake.manufactureYear,
+      manufactureMonth: bms.handshake.manufactureMonth,
+      manufactureDay: bms.handshake.manufactureDay,
+      chargeCount: BigInt(bms.handshake.chargeCount),
+      property: bms.handshake.property,
+      vin: bms.handshake.vin,
+      softwareVersion: Buffer.from(bms.handshake.softwareVersion, 'hex'),
+    },
+    parameters: {
+      ...defaults.parameters,
+      maxCellVoltageHundredths: Number(bms.parameters.maxCellVoltageHundredths),
+      maxChargeCurrentTenths: Number(bms.parameters.maxChargeCurrentTenths),
+      nominalEnergyTenths: Number(bms.parameters.nominalEnergyTenths),
+      maxTotalVoltageTenths: Number(bms.parameters.maxTotalVoltageTenths),
+      maxTemperatureCelsius: bms.parameters.maxTemperatureCelsius,
+      socTenthsPercent: Number(bms.parameters.socTenthsPercent),
+      currentBatteryVoltageRaw: Number(bms.parameters.currentBatteryVoltageRaw),
+    },
+    chargingEnd: defaults.chargingEnd,
   }
 }

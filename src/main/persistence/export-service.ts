@@ -60,6 +60,8 @@ function toCsv(records: Record<string, unknown>[]): string {
 }
 function toFrames(frames: Record<string, unknown>[], redactSensitive: boolean): string {
   return frames.map((frame) => {
+    if (redactSensitive && (frame.type === null || frame.parseResult !== 'OK'))
+      throw new Error('Unknown or malformed frame cannot be safely included in a masked export')
     if (redactSensitive && [0x15, 0x31, 0x32, 0x34, 0x3b].includes(Number(frame.type)) &&
       (!Array.isArray(frame.sensitiveRanges) || frame.sensitiveRanges.length === 0))
       throw new Error(`Sensitive frame 0x${Number(frame.type).toString(16)} lacks sensitive metadata`)
