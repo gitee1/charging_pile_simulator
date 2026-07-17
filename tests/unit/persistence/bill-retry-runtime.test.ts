@@ -138,6 +138,90 @@ describe('bill retry runtime persistence', () => {
     expect(() => repository.read(state.transactionKey)).toThrow(/closed/i)
   })
 
+  it('does not publish a deferred CAS into the owner after its lifecycle signal aborts', async () => {
+    let releasePersist!: () => void
+    let markPersistStarted!: () => void
+    const persistStarted = new Promise<void>((resolve) => { markPersistStarted = resolve })
+    const persistGate = new Promise<void>((resolve) => { releasePersist = resolve })
+    class DeferredRepository extends InMemoryBillRetryRepository {
+      protected override async persist(
+        states: Parameters<InMemoryBillRetryRepository['persist']>[0],
+        staged: Parameters<InMemoryBillRetryRepository['persist']>[1],
+        signal?: AbortSignal,
+      ): Promise<void> {
+        void states; void staged; void signal
+        markPersistStarted()
+        await persistGate
+      }
+    }
+    const repository = new DeferredRepository()
+    const state = createBillRetryState(bill(Date.now()), 'COMBINED')
+    const controller = new AbortController()
+    const mutation = repository.compareAndSet(state, undefined, controller.signal)
+    await persistStarted
+    controller.abort(new Error('runtime closed'))
+    releasePersist()
+    await expect(mutation).rejects.toThrow(/abort|closed|cancel/i)
+    expect(repository.list()).toEqual([])
+  })
+
+  it('keeps a deferred confirmation CAS fenced after runtime shutdown times out', async () => {
+    vi.useFakeTimers()
+    try {
+      let blockPersist = false
+      let releasePersist!: () => void
+      let markPersistStarted!: () => void
+      const persistStarted = new Promise<void>((resolve) => { markPersistStarted = resolve })
+      const persistGate = new Promise<void>((resolve) => { releasePersist = resolve })
+      class DeferredRepository extends InMemoryBillRetryRepository {
+        protected override async persist(
+          states: Parameters<InMemoryBillRetryRepository['persist']>[0],
+          staged: Parameters<InMemoryBillRetryRepository['persist']>[1],
+          signal?: AbortSignal,
+        ): Promise<void> {
+          void states; void staged; void signal
+          if (!blockPersist) return
+          markPersistStarted()
+          await persistGate
+        }
+      }
+      class Transport extends EventEmitter {
+        async start(): Promise<void> {}
+        async stop(): Promise<void> {}
+        async writeActive(): Promise<number> { return 0 }
+        async writeResponse(): Promise<void> {}
+      }
+      const repository = new DeferredRepository()
+      const pending = createBillRetryState(bill(Date.now()), 'COMBINED')
+      await repository.compareAndSet(pending, undefined)
+      const transport = new Transport()
+      const lateEvents: unknown[] = []
+      const runtime = new PileRuntime({
+        pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+        transport, billRetryRepository: repository, shutdownTimeoutMs: 100,
+        protocolEventSink: { append: (event) => { lateEvents.push(event) } },
+      })
+      await runtime.start()
+      blockPersist = true
+      transport.emit('frame', {
+        sequence: 9, encryption: 0, type: 0x40,
+        body: transactionConfirmationCodec.encode({ transactionId: pending.bill.record.transactionId, result: 0 }),
+      })
+      await persistStarted
+      const stopping = runtime.stop().then(() => 'RESOLVED', () => 'REJECTED')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(await stopping).toBe('REJECTED')
+      const eventsAtClose = lateEvents.length
+
+      releasePersist()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(repository.read(pending.transactionKey)?.status).toBe('pending')
+      expect(lateEvents).toHaveLength(eventsAtClose)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('closes a pile repository handle on stop and rejects restart with that closed handle', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-runtime-'))
     roots.push(root)
@@ -286,9 +370,10 @@ describe('bill retry runtime persistence', () => {
       protected override async persist(
         states: Parameters<JsonBillRetryRepository['persist']>[0],
         staged: Parameters<JsonBillRetryRepository['persist']>[1],
+        signal?: AbortSignal,
       ): Promise<void> {
         await saveGate
-        await super.persist(states, staged)
+        await super.persist(states, staged, signal)
       }
     }
     const before = JsonBillRetryRepository.ownerCount
@@ -303,10 +388,10 @@ describe('bill retry runtime persistence', () => {
     const initializing = replacement.initialize()
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
     releaseSave()
-    await expect(saving).resolves.toBe(true)
+    await expect(saving).rejects.toThrow(/closed|abort/i)
     await closing
     await initializing
-    expect(replacement.read(state.transactionKey)).toEqual(state)
+    expect(replacement.read(state.transactionKey)).toBeUndefined()
     expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
     await replacement.close()
     expect(JsonBillRetryRepository.ownerCount).toBe(before)
@@ -447,12 +532,16 @@ describe('bill retry runtime persistence', () => {
     const casGate = new Promise<void>((resolve) => { releaseCas = resolve })
     class Repository extends InMemoryBillRetryRepository {
       casCalls = 0
-      override async compareAndSet(next: Parameters<InMemoryBillRetryRepository['compareAndSet']>[0], expected?: Parameters<InMemoryBillRetryRepository['compareAndSet']>[1]): Promise<boolean> {
+      override async compareAndSet(
+        next: Parameters<InMemoryBillRetryRepository['compareAndSet']>[0],
+        expected?: Parameters<InMemoryBillRetryRepository['compareAndSet']>[1],
+        signal?: AbortSignal,
+      ): Promise<boolean> {
         if (expected === undefined) {
           this.casCalls += 1
           await casGate
         }
-        return super.compareAndSet(next, expected)
+        return super.compareAndSet(next, expected, signal)
       }
     }
     class Transport extends EventEmitter {
@@ -482,7 +571,7 @@ describe('bill retry runtime persistence', () => {
     releaseCas()
     await expect(first).rejects.toMatchObject({ name: 'AbortError' })
     await second
-    expect(repository.casCalls).toBe(1)
+    expect(repository.casCalls).toBe(2)
     expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
     await runtime.stop()
   })

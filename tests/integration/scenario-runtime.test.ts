@@ -208,6 +208,49 @@ describe('Task11 production runtime integration', () => {
     await services.close()
   })
 
+  it('does not let a pending transport start come online or re-register after service close', async () => {
+    vi.useFakeTimers()
+    let releaseStart!: () => void
+    class PendingStartTransport extends Transport {
+      online = false
+      startSignal?: AbortSignal
+      override async start(signal?: AbortSignal): Promise<void> {
+        this.startSignal = signal
+        await new Promise<void>((resolve) => { releaseStart = resolve })
+        this.online = true
+      }
+      override async stop(): Promise<void> { this.online = false }
+    }
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-pending-start-close-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const transport = new PendingStartTransport()
+    let startedCallbacks = 0
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      scenarioController: runner, shutdownTimeoutMs: 100,
+      onStarted: () => { startedCallbacks += 1 },
+    })
+    const starting = runtime.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(releaseStart).toBeTypeOf('function')
+    const closing = services.close().then(() => 'RESOLVED', () => 'REJECTED')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await closing).toBe('REJECTED')
+    expect(transport.startSignal?.aborted).toBe(true)
+
+    releaseStart()
+    await expect(starting).rejects.toThrow(/abort|closed|stale|stop/i)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(startedCallbacks).toBe(0)
+    expect(services.runtimePort.hasTarget(target)).toBe(false)
+    expect(transport.online).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('aggregates transport, frame, repository and onStopped failures while running every cleanup', async () => {
     class FailingStopTransport extends Transport {
       stops = 0

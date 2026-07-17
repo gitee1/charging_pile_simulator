@@ -29,8 +29,9 @@ export async function createTask11Services(options: Task11ServicesOptions) {
       frameLog: sessionLog,
       eventLog: sessionLog,
       onStarted: (started) => {
-        runtimeOptions.onStarted?.(started)
+        if (closing) throw new Error('Task 11 services are closing')
         runtimePort.register(started)
+        runtimeOptions.onStarted?.(started)
       },
       onStopped: (stopped) => {
         runtimePort.unregister(stopped)

@@ -11,13 +11,13 @@ import { JsonRepository } from './json-repository'
 import { normalizeTargetKey } from './json-repository'
 
 export interface BillRetryRepository {
-  initialize(): Promise<void>
+  initialize(signal?: AbortSignal): Promise<void>
   list(): readonly BillRetryState[]
   read(transactionKey: string): BillRetryState | undefined
-  compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean>
-  stageSettlement?(state: BillRetryState): Promise<void>
+  compareAndSet(next: BillRetryState, expected?: BillRetryState, signal?: AbortSignal): Promise<boolean>
+  stageSettlement?(state: BillRetryState, signal?: AbortSignal): Promise<void>
   listStagedSettlements?(): readonly BillRetryState[]
-  clearStagedSettlement?(transactionKey: string): Promise<void>
+  clearStagedSettlement?(transactionKey: string, signal?: AbortSignal): Promise<void>
   close?(signal?: AbortSignal): Promise<void>
 }
 
@@ -54,6 +54,11 @@ function fingerprint(state: BillRetryState | undefined): string | undefined {
   return state === undefined ? undefined : JSON.stringify(serializeBillRetryState(state))
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return
+  throw signal.reason instanceof Error ? signal.reason : new Error('Bill retry mutation aborted')
+}
+
 export class InMemoryBillRetryRepository implements BillRetryRepository {
   protected owner: {
     readonly states: Map<string, BillRetryState>
@@ -69,7 +74,7 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     this.owner = owner ?? { states: new Map(), stagedSettlements: new Map(), operation: Promise.resolve() }
   }
 
-  async initialize(): Promise<void> { this.assertOpen() }
+  async initialize(signal?: AbortSignal): Promise<void> { this.assertOpen(); throwIfAborted(signal) }
 
   list(): readonly BillRetryState[] {
     this.assertOpen()
@@ -82,15 +87,18 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     return state ? own(state) : undefined
   }
 
-  compareAndSet(next: BillRetryState, expected?: BillRetryState): Promise<boolean> {
-    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
+  compareAndSet(next: BillRetryState, expected?: BillRetryState, signal?: AbortSignal): Promise<boolean> {
+    signal = this.mutationSignal(signal)
+    try { this.assertOpen(); throwIfAborted(signal) } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
+      this.assertOpen(); throwIfAborted(signal)
       const current = this.owner.states.get(next.transactionKey)
       if (fingerprint(current) !== fingerprint(expected)) return false
       await this.persist(
         new Map(this.owner.states).set(next.transactionKey, own(next)),
-        this.owner.stagedSettlements,
+        this.owner.stagedSettlements, signal,
       )
+      this.assertOpen(); throwIfAborted(signal)
       this.owner.states.set(next.transactionKey, own(next))
       return true
     })
@@ -98,11 +106,14 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     return operation
   }
 
-  stageSettlement(state: BillRetryState): Promise<void> {
-    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
+  stageSettlement(state: BillRetryState, signal?: AbortSignal): Promise<void> {
+    signal = this.mutationSignal(signal)
+    try { this.assertOpen(); throwIfAborted(signal) } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
+      this.assertOpen(); throwIfAborted(signal)
       const staged = new Map(this.owner.stagedSettlements).set(state.transactionKey, own(state))
-      await this.persist(this.owner.states, staged)
+      await this.persist(this.owner.states, staged, signal)
+      this.assertOpen(); throwIfAborted(signal)
       this.owner.stagedSettlements.set(state.transactionKey, own(state))
     })
     this.owner.operation = operation.then(() => undefined, () => undefined)
@@ -114,13 +125,16 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
     return [...this.owner.stagedSettlements.values()].map(own)
   }
 
-  clearStagedSettlement(transactionKey: string): Promise<void> {
-    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
+  clearStagedSettlement(transactionKey: string, signal?: AbortSignal): Promise<void> {
+    signal = this.mutationSignal(signal)
+    try { this.assertOpen(); throwIfAborted(signal) } catch (error) { return Promise.reject(error) }
     const operation = this.owner.operation.then(async () => {
+      this.assertOpen(); throwIfAborted(signal)
       if (!this.owner.stagedSettlements.has(transactionKey)) return
       const staged = new Map(this.owner.stagedSettlements)
       staged.delete(transactionKey)
-      await this.persist(this.owner.states, staged)
+      await this.persist(this.owner.states, staged, signal)
+      this.assertOpen(); throwIfAborted(signal)
       this.owner.stagedSettlements.delete(transactionKey)
     })
     this.owner.operation = operation.then(() => undefined, () => undefined)
@@ -130,9 +144,11 @@ export class InMemoryBillRetryRepository implements BillRetryRepository {
   protected async persist(
     states: ReadonlyMap<string, BillRetryState>,
     stagedSettlements: ReadonlyMap<string, BillRetryState>,
-  ): Promise<void> { void states; void stagedSettlements }
+    signal?: AbortSignal,
+  ): Promise<void> { void states; void stagedSettlements; throwIfAborted(signal) }
 
   protected assertOpen(): void {}
+  protected mutationSignal(signal?: AbortSignal): AbortSignal | undefined { return signal }
 }
 
 export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
@@ -151,6 +167,7 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   private readonly ownerKey: string
   private released = false
   private closeFlight?: Promise<void>
+  private readonly lifecycle = new AbortController()
 
   static get ownerCount(): number { return this.owners.size }
 
@@ -172,14 +189,16 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     this.ownerKey = key
   }
 
-  override initialize(): Promise<void> {
-    try { this.assertOpen() } catch (error) { return Promise.reject(error) }
+  override initialize(signal?: AbortSignal): Promise<void> {
+    try { this.assertOpen(); throwIfAborted(signal) } catch (error) { return Promise.reject(error) }
     if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
     const prior = this.jsonOwner.operation
     const flight = (async () => {
       await prior
+      this.assertOpen(); throwIfAborted(signal)
       if (this.jsonOwner.initialized) return
       const stored = await this.jsonOwner.repository.load()
+      throwIfAborted(signal)
       this.jsonOwner.states.clear()
       this.jsonOwner.stagedSettlements.clear()
       if (stored) {
@@ -206,6 +225,7 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
   async close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight
     if (this.released) return
+    this.lifecycle.abort(new Error('Bill retry repository is closed'))
     const owner = this.jsonOwner
     const barrier = owner.operation
     const closing = (async () => {
@@ -224,15 +244,20 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
     if (this.closeFlight || this.released) throw new Error('Bill retry repository is closed')
   }
 
+  protected override mutationSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.lifecycle.signal]) : this.lifecycle.signal
+  }
+
   protected override persist(
     states: ReadonlyMap<string, BillRetryState>,
     stagedSettlements: ReadonlyMap<string, BillRetryState>,
+    signal?: AbortSignal,
   ): Promise<void> {
     const value: StoredBillRetries = {
       schemaVersion: 1,
       states: [...states.values()].map(serializeBillRetryState),
       stagedSettlements: [...stagedSettlements.values()].map(serializeBillRetryState),
     }
-    return this.jsonOwner.repository.save(value)
+    return this.jsonOwner.repository.save(value, { signal })
   }
 }

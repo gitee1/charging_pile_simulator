@@ -4,6 +4,7 @@ import {
   mkdtemp,
   open,
   readFile,
+  readdir,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -172,6 +173,38 @@ describe("JsonRepository", () => {
       schemaVersion: 1,
       value: "last-valid",
     });
+  });
+
+  it("does not rename a completed temp file after its save signal is aborted", async () => {
+    const root = await temporaryRoot();
+    const target = path.join(root, "config.json");
+    const initial = new JsonRepository({ dataRoot: root, fileName: "config.json", schema: v1Schema });
+    await initial.save({ schemaVersion: 1, value: "last-valid" });
+    let releaseRename!: () => void;
+    let markRenameReady!: () => void;
+    const renameReady = new Promise<void>((resolve) => { markRenameReady = resolve; });
+    const renameGate = new Promise<void>((resolve) => { releaseRename = resolve; });
+    const repository = new JsonRepository({
+      dataRoot: root,
+      fileName: "config.json",
+      schema: v1Schema,
+      hooks: {
+        beforeRename: async (_temporary, candidate) => {
+          if (candidate === target) {
+            markRenameReady();
+            await renameGate;
+          }
+        },
+      },
+    });
+    const controller = new AbortController();
+    const saving = repository.save({ schemaVersion: 1, value: "must-not-commit" }, { signal: controller.signal });
+    await renameReady;
+    controller.abort(new Error("runtime closed"));
+    releaseRename();
+    await expect(saving).rejects.toThrow(/abort|closed|cancel/i);
+    expect(JSON.parse(await readFile(target, "utf8"))).toEqual({ schemaVersion: 1, value: "last-valid" });
+    expect((await readdir(root)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
   it("keeps the prior validated version as a backup", async () => {

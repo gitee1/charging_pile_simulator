@@ -138,7 +138,8 @@ export class TcpClient extends EventEmitter {
     return this.heartbeatIntervalMs
   }
 
-  start(): Promise<void> {
+  start(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new Error('TCP client startup aborted'))
     if (this.startFlight) return this.startFlight
     if (this._state === 'online') return Promise.resolve()
     if (!this.stopped) return Promise.reject(new Error('TCP client startup is already active'))
@@ -150,9 +151,17 @@ export class TcpClient extends EventEmitter {
       this.connect(false)
     })
     this.startFlight = flight
+    const onAbort = (): void => { void this.stop() }
+    signal?.addEventListener('abort', onAbort, { once: true })
     void flight.then(
-      () => { if (this.startFlight === flight) this.startFlight = undefined },
-      () => { if (this.startFlight === flight) this.startFlight = undefined },
+      () => {
+        signal?.removeEventListener('abort', onAbort)
+        if (this.startFlight === flight) this.startFlight = undefined
+      },
+      () => {
+        signal?.removeEventListener('abort', onAbort)
+        if (this.startFlight === flight) this.startFlight = undefined
+      },
     )
     return flight
   }

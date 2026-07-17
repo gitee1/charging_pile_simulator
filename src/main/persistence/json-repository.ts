@@ -178,6 +178,17 @@ export interface JsonRepositoryOptions<S extends z.ZodType> {
   fileSystem?: Partial<RepositoryFileSystem>;
 }
 
+export interface JsonRepositorySaveOptions {
+  readonly signal?: AbortSignal;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new Error("Repository save aborted");
+}
+
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
 }
@@ -262,7 +273,12 @@ export class JsonRepository<S extends z.ZodType> {
     return this.#parse(content);
   }
 
-  save(value: z.input<S>): Promise<void> {
+  save(value: z.input<S>, options: JsonRepositorySaveOptions = {}): Promise<void> {
+    try {
+      throwIfAborted(options.signal);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     let parsed: z.output<S>;
     try {
       parsed = this.#schema.parse(value);
@@ -279,11 +295,12 @@ export class JsonRepository<S extends z.ZodType> {
       return Promise.reject(this.#failure("序列化待保存数据", error));
     }
     return enqueueTarget(normalizeTargetKey(this.#target, this.#platform), () =>
-      this.#saveNow(serialized),
+      this.#saveNow(serialized, options.signal),
     );
   }
 
-  async #saveNow(serialized: string): Promise<void> {
+  async #saveNow(serialized: string, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     try {
       await this.#fileSystem.mkdir(this.#dataRoot, { recursive: true });
     } catch (error) {
@@ -296,6 +313,7 @@ export class JsonRepository<S extends z.ZodType> {
     } catch (error) {
       throw this.#failure("解析数据目录真实路径", error);
     }
+    throwIfAborted(signal);
 
     let compromised: unknown;
     const { releaseGate, releaseLock } = await this.#acquireTransactionLock(
@@ -319,9 +337,11 @@ export class JsonRepository<S extends z.ZodType> {
 
     let transactionFailure: unknown;
     try {
+      throwIfAborted(signal);
       await this.#cleanupOrphanTemps();
+      throwIfAborted(signal);
       if (compromised) throw this.#failure("维持跨进程锁", compromised);
-      await this.#saveTransaction(serialized);
+      await this.#saveTransaction(serialized, signal);
       if (compromised) throw this.#failure("维持跨进程锁", compromised);
     } catch (error) {
       transactionFailure = error;
@@ -398,15 +418,17 @@ export class JsonRepository<S extends z.ZodType> {
     }
   }
 
-  async #saveTransaction(serialized: string): Promise<void> {
+  async #saveTransaction(serialized: string, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     const backup = `${this.#target}.bak`;
     await this.#assertWriteTarget(backup);
     const previous = await this.#readExisting(this.#target, "读取当前版本");
     if (previous !== null) {
       this.#parse(previous);
-      await this.#atomicWrite(backup, previous);
+      await this.#atomicWrite(backup, previous, signal);
     }
-    await this.#atomicWrite(this.#target, serialized);
+    throwIfAborted(signal);
+    await this.#atomicWrite(this.#target, serialized, signal);
   }
 
   async #cleanupOrphanTemps(): Promise<void> {
@@ -585,7 +607,8 @@ export class JsonRepository<S extends z.ZodType> {
     }
   }
 
-  async #atomicWrite(target: string, content: string): Promise<void> {
+  async #atomicWrite(target: string, content: string, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     await this.#assertWriteTarget(target);
     let temporary: string | undefined;
     let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -615,8 +638,11 @@ export class JsonRepository<S extends z.ZodType> {
       const completedHandle = handle;
       handle = undefined;
       await completedHandle.close();
+      throwIfAborted(signal);
       await this.#beforeRename?.(temporary, target);
+      throwIfAborted(signal);
       await this.#assertWriteTarget(target);
+      throwIfAborted(signal);
       await this.#fileSystem.rename(temporary, target);
       temporary = undefined;
       await this.#syncParentDirectory();
@@ -634,6 +660,7 @@ export class JsonRepository<S extends z.ZodType> {
         } catch (cleanupFailure) {
           cleanupFailures.push(cleanupFailure);
         }
+      if (cleanupFailures.length === 0 && signal?.aborted) throwIfAborted(signal);
       throw this.#failure(
         "原子写入",
         cleanupFailures.length === 0

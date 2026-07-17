@@ -42,7 +42,7 @@ import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   readonly protocolFrameEvents?: boolean
-  start(): Promise<void>
+  start(signal?: AbortSignal): Promise<void>
   stop(signal?: AbortSignal): Promise<void>
   writeActive(type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<number>
   writeActiveBatch?(requests: readonly {
@@ -246,22 +246,28 @@ export class PileRuntime {
     const queuedAfterStop = this.stopFlight !== undefined
     const flight = this.enqueueLifecycle(async () => {
       if (this.started) return
-      await this.billRepository.initialize()
-      this.billRetries.clear()
-      for (const state of this.billRepository.list()) this.billRetries.set(state.transactionKey, state)
-      this.pendingSettlementBills.clear()
-      for (const state of this.billRepository.listStagedSettlements?.() ?? []) {
-        this.pendingSettlementBills.set(state.transactionKey, state)
-      }
-      this.bindListeners()
       this.lifecycleController = new AbortController()
       this.lifecycleGeneration += 1
+      const generation = this.lifecycleGeneration
+      const signal = this.lifecycleController.signal
       this.started = true
       try {
-        await this.transport.start()
+        await this.billRepository.initialize(signal)
+        this.assertStartCurrent(generation, signal)
+        this.billRetries.clear()
+        for (const state of this.billRepository.list()) this.billRetries.set(state.transactionKey, state)
+        this.pendingSettlementBills.clear()
+        for (const state of this.billRepository.listStagedSettlements?.() ?? []) {
+          this.pendingSettlementBills.set(state.transactionKey, state)
+        }
+        this.bindListeners()
+        await this.transport.start(signal)
+        this.assertStartCurrent(generation, signal)
         if (!this.usesPostLoginRecovery) await this.onlineRecoveryFlight
+        this.assertStartCurrent(generation, signal)
         this.options.onStarted?.(this)
       } catch (error) {
+        if (this.stopFlight) throw error
         this.started = false
         this.lifecycleGeneration += 1
         this.lifecycleController.abort(new Error('Pile runtime start failed'))
@@ -535,7 +541,9 @@ export class PileRuntime {
       listPendingBills: () => this.billRepository.list().filter((state) => state.status === 'pending'),
       readBill: (transactionKey) => this.billRepository.read(transactionKey),
       persistBill: async (state, expected) => {
-        const persisted = await this.billRepository.compareAndSet(state, expected)
+        this.assertRecoveryCurrent(signal)
+        const persisted = await this.billRepository.compareAndSet(state, expected, signal)
+        this.assertRecoveryCurrent(signal)
         if (persisted) this.billRetries.set(state.transactionKey, state)
         return persisted
       },
@@ -748,6 +756,11 @@ export class PileRuntime {
     return this.options.now?.() ?? Date.now()
   }
 
+  private assertStartCurrent(generation: number, signal: AbortSignal): void {
+    if (!this.started || generation !== this.lifecycleGeneration || signal.aborted)
+      throw new Error('Pile runtime start was aborted or became stale')
+  }
+
   private async send(gunCode: GunCode, message: PeriodicMessage | {
     readonly type: typeof MessageType.BILLING_MODEL_VERIFY_REQUEST
     readonly body: Parameters<typeof billingModelVerifyRequestCodec.encode>[0]
@@ -840,6 +853,8 @@ export class PileRuntime {
   }
 
   private async persistAndSendBill(gunCode: GunCode, bill: BillRecord): Promise<void> {
+    const generation = this.lifecycleGeneration
+    const signal = this.lifecycleController.signal
     const originalKey = bill.record.transactionId.toString('hex')
     const prepared = this.options.scenarioController
       ? await this.options.scenarioController.prepareBillRecords(this.scenarioTarget(gunCode), bill)
@@ -850,8 +865,10 @@ export class PileRuntime {
       const state = createBillRetryState(candidate, this.options.billRetryStrategy ?? 'COMBINED')
       this.pendingSettlementBills.set(state.transactionKey, state)
       await this.runSettlementPersistence(state.transactionKey, async () => {
-        await this.billRepository.stageSettlement?.(state)
-        await this.commitStagedSettlement(state)
+        this.assertLifecycleCurrent(generation, signal)
+        await this.billRepository.stageSettlement?.(state, signal)
+        this.assertLifecycleCurrent(generation, signal)
+        await this.commitStagedSettlement(state, signal, generation)
       })
     }
   }
@@ -862,14 +879,23 @@ export class PileRuntime {
     }
     for (const [transactionKey, state] of this.pendingSettlementBills) {
       this.assertRecoveryCurrent(signal)
-      await this.runSettlementPersistence(transactionKey, () => this.commitStagedSettlement(state))
+      const generation = this.lifecycleGeneration
+      await this.runSettlementPersistence(transactionKey, () => this.commitStagedSettlement(state, signal, generation))
       this.assertRecoveryCurrent(signal)
     }
   }
 
-  private runSettlementPersistence(transactionKey: string, operation: () => Promise<void>): Promise<void> {
+  private async runSettlementPersistence(transactionKey: string, operation: () => Promise<void>): Promise<void> {
     const existing = this.settlementPersistenceFlights.get(transactionKey)
-    if (existing) return existing
+    if (existing) {
+      try {
+        await existing
+        return
+      } catch {
+        if (this.settlementPersistenceFlights.get(transactionKey) === existing)
+          this.settlementPersistenceFlights.delete(transactionKey)
+      }
+    }
     const flight = operation()
     this.settlementPersistenceFlights.set(transactionKey, flight)
     void flight.finally(() => {
@@ -877,23 +903,35 @@ export class PileRuntime {
         this.settlementPersistenceFlights.delete(transactionKey)
       }
     }).catch(() => undefined)
-    return flight
+    await flight
   }
 
-  private async commitStagedSettlement(state: BillRetryState): Promise<void> {
-    const persisted = await this.billRepository.compareAndSet(state, undefined)
+  private async commitStagedSettlement(
+    state: BillRetryState,
+    signal = this.lifecycleController.signal,
+    generation = this.lifecycleGeneration,
+  ): Promise<void> {
+    this.assertLifecycleCurrent(generation, signal)
+    const persisted = await this.billRepository.compareAndSet(state, undefined, signal)
+    this.assertLifecycleCurrent(generation, signal)
     const existing = this.billRepository.read(state.transactionKey)
     if (!persisted && !sameBillRetryState(existing, state)) {
       throw new Error(`Bill ${state.transactionKey} persistence conflicted during recovery`)
     }
     const recovered = existing ?? state
-    await this.billRepository.clearStagedSettlement?.(state.transactionKey)
+    await this.billRepository.clearStagedSettlement?.(state.transactionKey, signal)
+    this.assertLifecycleCurrent(generation, signal)
     this.billRetries.set(state.transactionKey, recovered)
     this.pendingSettlementBills.delete(state.transactionKey)
   }
 
   private assertRecoveryCurrent(signal?: AbortSignal): void {
     if (signal?.aborted) throw new DOMException('Recovery aborted', 'AbortError')
+  }
+
+  private assertLifecycleCurrent(generation: number, signal: AbortSignal): void {
+    if (!this.started || generation !== this.lifecycleGeneration || signal.aborted)
+      throw signal.reason instanceof Error ? signal.reason : new Error('Pile lifecycle mutation aborted')
   }
 
   private async sendBill(state: BillRetryState, generation: number): Promise<void> {
@@ -936,12 +974,13 @@ export class PileRuntime {
     transition: (state: BillRetryState) => ReturnType<typeof advanceBillRetry>,
     generation = this.lifecycleGeneration,
   ): Promise<void> {
+    const signal = this.lifecycleController.signal
     if (!this.started || generation !== this.lifecycleGeneration) return
     for (let conflict = 0; conflict < 8; conflict += 1) {
       const current = this.billRepository.read(transactionKey)
       if (!current) return
       const next = transition(current)
-      if (await this.billRepository.compareAndSet(next.state, current)) {
+      if (await this.billRepository.compareAndSet(next.state, current, signal)) {
         if (!this.started || generation !== this.lifecycleGeneration) return
         this.applyBillTransition(current, next, generation)
         return
@@ -1032,6 +1071,7 @@ export class PileRuntime {
   }
 
   private logError(error: unknown, frame?: DecodedFrame): void {
+    if (!this.started) return
     this.recordEvent({
       at: this.now(), direction: 'error', type: frame?.type, sequence: frame?.sequence,
       detail: error instanceof Error ? error.message : String(error),

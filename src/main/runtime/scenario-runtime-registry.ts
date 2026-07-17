@@ -12,8 +12,10 @@ import type {
 
 export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
   private readonly runtimes = new Map<string, PileRuntime>()
+  private closed = false
 
   register(runtime: PileRuntime): void {
+    if (this.closed) throw new Error('Scenario runtime registry is closed')
     const existing = this.runtimes.get(runtime.options.pileCode)
     if (existing && existing !== runtime)
       throw new Error(`Pile code ${runtime.options.pileCode} is already registered`)
@@ -28,6 +30,7 @@ export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
       this.runtimes.delete(runtime.options.pileCode)
   }
   async stopAll(): Promise<void> {
+    this.closed = true
     const runtimes = [...this.runtimes.values()]
     this.runtimes.clear()
     const results = await Promise.allSettled(runtimes.map((runtime) => runtime.stop()))
