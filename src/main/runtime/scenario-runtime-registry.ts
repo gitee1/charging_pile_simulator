@@ -1,3 +1,4 @@
+import type { GunCode } from '../../core/protocol/messages'
 import type { PileRuntime } from './pile-runtime'
 import type {
   FaultApplicationResult,
@@ -13,6 +14,10 @@ export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
   private readonly runtimes = new Map<string, PileRuntime>()
 
   register(runtime: PileRuntime): void { this.runtimes.set(runtime.options.pileCode, runtime) }
+  hasTarget(target: ScenarioTarget): boolean {
+    const runtime = this.runtimes.get(target.pileId)
+    return runtime?.guns.has(target.gunId as GunCode) ?? false
+  }
   unregister(runtime: PileRuntime): void {
     if (this.runtimes.get(runtime.options.pileCode) === runtime)
       this.runtimes.delete(runtime.options.pileCode)
@@ -42,7 +47,7 @@ export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
     const grouped = new Map<PileRuntime, ScenarioSnapshotUpdate[]>()
     for (const update of updates) {
       const runtime = this.runtimes.get(update.target.pileId)
-      if (!runtime) continue
+      if (!runtime) return false
       const group = grouped.get(runtime) ?? []
       group.push(update)
       grouped.set(runtime, group)

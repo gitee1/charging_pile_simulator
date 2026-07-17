@@ -139,6 +139,103 @@ describe('Task11 production runtime integration', () => {
     expect(runtime.guns.get(gunCode)?.snapshot().phase).toBe('idle')
   })
 
+  it('rejects an atomic runtime snapshot batch containing an unregistered target', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-unregistered-target-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const target = {
+      pileId: createPileCode('10000000000001'), gunId: createGunCode('01'), pileType: 'AC' as const,
+    }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    runner.applyScenario((await services.scenarioStore.load('ac-normal'))!, { kind: 'CURRENT_GUN', target })
+    try {
+      expect(services.runtimePort.hasTarget(target)).toBe(false)
+      expect(services.runtimePort.applyScenarioSnapshots([{
+        target, parameters: runner.runtimeParameters(target),
+      }])).toBe(false)
+    } finally { await services.close() }
+  })
+
+  it.each(['false', 'reject'] as const)(
+    'keeps two service-owned runtimes unchanged when the second preflight returns %s',
+    async (failure) => {
+      vi.useFakeTimers()
+      const base = Date.UTC(2026, 0, 1)
+      vi.setSystemTime(base)
+      const root = await mkdtemp(path.join(tmpdir(), `ykc-task11-atomic-${failure}-`))
+      const services = await createTask11Services({ dataRoot: root })
+      const gunCode = createGunCode('01')
+      const targets = [
+        { pileId: createPileCode('10000000000001'), gunId: gunCode, pileType: 'AC' as const },
+        { pileId: createPileCode('10000000000002'), gunId: gunCode, pileType: 'AC' as const },
+      ]
+      const runner = services.createScenarioRunner({ targets, mode: 'MANUAL', speed: 1 })
+      const transports = [new Transport(), new Transport()]
+      const runtimes = targets.map((target, index) => services.createPileRuntime({
+        pileCode: target.pileId, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+        transport: transports[index], scenarioController: runner, now: () => Date.now(),
+      }))
+      const baseline = (await services.scenarioStore.load('ac-normal'))!
+      const current = {
+        ...baseline, mode: 'MANUAL' as const, voltageV: '610.0', initialSoc: 31,
+        realtimeReportIntervalSeconds: 10,
+      }
+      runner.applyScenario(current, { kind: 'ALL_SAME_TYPE', target: targets[0] })
+      await runner.start({ kind: 'ALL_SAME_TYPE', target: targets[0] })
+      try {
+        await Promise.all(runtimes.map((runtime) => runtime.start()))
+        for (const [index, runtime] of runtimes.entries()) {
+          const gun = runtime.guns.get(gunCode)!
+          await gun.dispatch({ type: 'plugIn', now: base })
+          await gun.dispatch({ type: 'remoteStart', now: base, request: {
+            transactionId: Buffer.alloc(16, index + 1), pileCode: targets[index].pileId, gunCode,
+            logicalCard: `000000000000000${index + 1}` as never,
+            physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+          } })
+          await gun.dispatch({ type: 'enterCharging', now: base })
+        }
+
+        const preflight = vi.spyOn(runtimes[1], 'canApplyScenarioSnapshots')
+        if (failure === 'false') preflight.mockReturnValue(false)
+        else preflight.mockImplementation(() => { throw new Error('second preflight rejected') })
+        const pending = {
+          ...current, voltageV: '720.0', initialSoc: 55, realtimeReportIntervalSeconds: 2,
+        }
+        runner.applyScenario(pending, { kind: 'ALL_SAME_TYPE', target: targets[0] })
+        for (const [index, runtime] of runtimes.entries()) {
+          expect(realtimeDataCodec.decode(codecBody(runtime.guns.get(gunCode)!.realtimeMessage())))
+            .toMatchObject({ outputVoltageTenths: 6_100 })
+          expect(runner.runtimeParameters(targets[index]).voltageTenths).toBe(6_100n)
+          expect(runner.scenarioFor(targets[index])?.initialSoc).toBe(55)
+        }
+
+        if (failure === 'false') runner.advanceInterval(1_000)
+        else expect(() => runner.advanceInterval(1_000)).toThrow(/second preflight rejected/)
+        for (const [index, runtime] of runtimes.entries()) {
+          expect(realtimeDataCodec.decode(codecBody(runtime.guns.get(gunCode)!.realtimeMessage())))
+            .toMatchObject({ outputVoltageTenths: 6_100 })
+          expect(runner.runtimeParameters(targets[index]).voltageTenths).toBe(6_100n)
+          expect(runner.snapshot(targets[index]).parameters.initialSoc).toBe(31)
+          transports[index].writes.length = 0
+        }
+        await vi.advanceTimersByTimeAsync(2_000)
+        for (const transport of transports) {
+          expect(transport.writes.filter(({ type }) => type === MessageType.REALTIME_DATA)).toHaveLength(0)
+        }
+
+        for (const [index, runtime] of runtimes.entries()) {
+          const gun = runtime.guns.get(gunCode)!
+          await gun.dispatch({ type: 'localStop', now: base + 2_000 })
+          await gun.dispatch({ type: 'remoteStart', now: base + 2_001, request: {
+            transactionId: Buffer.alloc(16, index + 3), pileCode: targets[index].pileId, gunCode,
+            logicalCard: `000000000000001${index + 1}` as never,
+            physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+          } })
+          expect(gun.gunState.initialSocPercent).toBe(31)
+        }
+      } finally { await services.close() }
+    },
+  )
+
   it('automatically stops and settles a real charging gun when the live duration target is reached', async () => {
     vi.useFakeTimers()
     const base = Date.UTC(2026, 0, 1)
@@ -176,6 +273,50 @@ describe('Task11 production runtime integration', () => {
       expect(gun.gunState.phase).toBe('idle')
       expect(repository.list()).toHaveLength(1)
       expect(repository.list()[0]?.bill.record.stopReason).toBe(0x44)
+    } finally { await services.close() }
+  })
+
+  it('uses speed-scaled billing time for a real duration target and final bill totals', async () => {
+    vi.useFakeTimers()
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-scaled-duration-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: 3600 })
+    const scenario = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', speed: 3600, powerKw: '1',
+      endCondition: 'DURATION', endTarget: '3600', realtimeReportIntervalSeconds: 300,
+    }, { kind: 'CURRENT_GUN', target })
+    const repository = new InMemoryBillRetryRepository()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), billRetryRepository: repository,
+      scenarioController: runner, now: () => Date.now(),
+    })
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base })
+      await gun.dispatch({ type: 'remoteStart', now: base, request: {
+        transactionId: Buffer.alloc(16, 0x44), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base })
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      runner.nextStage(target)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await runner.flushEvents()
+
+      const snapshot = runner.snapshot(target)
+      const bill = repository.list()[0]!.bill.record
+      expect(snapshot).toMatchObject({ stage: 'COMPLETE', stopped: true, elapsedMilliseconds: 3_600_000n })
+      expect(snapshot.energyTenThousandths).toBe(bill.totalEnergyTenThousandths)
+      expect(snapshot.amountTenThousandths).toBe(bill.totalAmountTenThousandths)
+      expect(bill.stopReason).toBe(0x44)
     } finally { await services.close() }
   })
 
@@ -404,8 +545,10 @@ describe('Task11 production runtime integration', () => {
     const baseline = (await services.scenarioStore.load('dc-normal'))!
     const first = {
       ...baseline, mode: 'MANUAL' as const, initialSoc: 31, voltageV: '610.0', currentA: '19.0',
+      realtimeReportIntervalSeconds: 10,
       bms: {
         ...baseline.bms!,
+        bmsReportIntervalSeconds: 3,
         handshake: { ...baseline.bms!.handshake, manufacturer: 'OLD1', vin: 'OLDSESSION0000001' },
       },
     }
@@ -425,18 +568,38 @@ describe('Task11 production runtime integration', () => {
       expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 6_100 })
 
       const next = {
-        ...first, initialSoc: 55, voltageV: '720.0', currentA: '20.0',
+        ...first, speed: 3600, initialSoc: 55, voltageV: '720.0', currentA: '20.0',
+        realtimeReportIntervalSeconds: 4,
         bms: {
           ...first.bms,
+          bmsReportIntervalSeconds: 2,
           handshake: { ...first.bms.handshake, manufacturer: 'NEW1', vin: 'NEWSESSION0000001' },
         },
       }
       runner.applyScenario(next, { kind: 'CURRENT_GUN', target })
       expect(gun.gunState.initialSocPercent).toBe(31)
-      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 7_200 })
+      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 6_100 })
+      expect((await services.sessionLog.readLines('events')).some(({ kind }) => kind === 'scenario-next-order-fields-deferred')).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(1_000)
+      runner.advanceInterval(1_000)
+      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ outputVoltageTenths: 7_200 })
+      expect(runner.snapshot(target).elapsedMilliseconds).toBe(1_000n)
+      const committedAt = Date.now()
       await vi.waitFor(async () => expect((await services.sessionLog.readLines('events'))).toContainEqual(expect.objectContaining({
         kind: 'scenario-next-order-fields-deferred', pileId: pileCode, gunId: gunCode,
       })))
+      await vi.advanceTimersByTimeAsync(1_000)
+      runner.advanceInterval(1_000)
+      expect(runner.snapshot(target).elapsedMilliseconds)
+        .toBe(1_000n + BigInt(Date.now() - committedAt) * 3_600n)
+      transport.writes.length = 0
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(transport.writes.map(({ type }) => type)).toEqual([
+        MessageType.BMS_DEMAND, MessageType.BMS_INFORMATION,
+      ])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(transport.writes.filter(({ type }) => type === MessageType.REALTIME_DATA)).toHaveLength(1)
 
       await gun.dispatch({ type: 'localStop', now: base + 1_000 })
       await vi.advanceTimersByTimeAsync(1_000)

@@ -82,6 +82,7 @@ export class GunRuntime {
   private cadenceCharging = false
   private billingEngine?: BillingEngine
   private billingAt?: number
+  private simulatedElapsedMilliseconds = 0n
   private state: GunState
   private liveScenario?: ScenarioRuntimeParameters
   private lockedSessionScenario?: ScenarioRuntimeParameters
@@ -224,7 +225,7 @@ export class GunRuntime {
       totalEnergyTenThousandths: snapshot.totalEnergy4,
       totalAmountTenThousandths: snapshot.totalAmount4,
       socPercent: snapshot.socPercent,
-      elapsedMilliseconds: BigInt(Math.max(0, snapshot.endTime.getTime() - snapshot.startTime.getTime())),
+      elapsedMilliseconds: this.simulatedElapsedMilliseconds,
       capturedAt: snapshot.endTime.getTime(),
     }
   }
@@ -526,6 +527,7 @@ export class GunRuntime {
       initialSocPercent: this.state.initialSocPercent,
     })
     this.billingAt = attempt.createdAt
+    this.simulatedElapsedMilliseconds = 0n
     this.advanceBilling(now)
   }
 
@@ -549,11 +551,13 @@ export class GunRuntime {
     if (!this.billingEngine || this.billingAt === undefined) return
     const at = Math.max(now, this.billingAt)
     if (at === this.billingAt) return
+    const speed = this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1
     this.billingEngine.advance({
       systemTimeMs: at,
       powerWatts: this.scenarioParameters()?.powerWatts ?? this.options.chargingPowerWatts ?? 10_000n,
-      speed: this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1,
+      speed,
     })
+    this.simulatedElapsedMilliseconds += BigInt(at - this.billingAt) * BigInt(speed)
     this.billingAt = at
   }
 

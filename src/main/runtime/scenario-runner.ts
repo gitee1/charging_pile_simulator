@@ -125,6 +125,7 @@ export interface ScenarioRunnerOptions {
 export type FaultApplicationResult = 'APPLIED' | 'QUEUED' | 'REJECTED'
 export interface ScenarioRuntimePort {
   applyFault(target: ScenarioTarget, fault: ScenarioFault): Promise<Exclude<FaultApplicationResult, 'QUEUED'>>
+  hasTarget?(target: ScenarioTarget): boolean
   stopTarget?(target: ScenarioTarget, cause: ScenarioStopCause): Promise<boolean>
   readProgress?(target: ScenarioTarget): ScenarioProgressSnapshot | undefined
   applyScenarioSnapshots?(updates: readonly ScenarioSnapshotUpdate[]): boolean
@@ -162,6 +163,7 @@ export class ScenarioRunner {
   private readonly scopedPending = new Map<string, RunningParameters>()
   private readonly states = new Map<string, TargetState>()
   private readonly scenarios = new Map<string, Scenario>()
+  private readonly pendingScenarioKeys = new Set<string>()
   private readonly eventFlights = new Set<Promise<void>>()
   private readonly pendingFaults = new Map<string, ScenarioFault[]>()
   private readonly targets: readonly ScenarioTarget[]
@@ -265,18 +267,30 @@ export class ScenarioRunner {
     if (this.paused) return
     if (!Number.isSafeInteger(realMilliseconds) || realMilliseconds < 0)
       throw new RangeError('Interval must be a non-negative safe integer')
+    const progressSnapshots = new Map<string, ScenarioProgressSnapshot>()
+    for (const target of this.targets) {
+      const state = this.states.get(targetKey(target))
+      if (!state || state.stopped) continue
+      const progress = this.options.runtimePort?.readProgress?.(target)
+      if (progress) progressSnapshots.set(targetKey(target), structuredClone(progress))
+    }
     const updates: ScenarioSnapshotUpdate[] = []
     for (const target of this.targets) {
       const state = this.states.get(targetKey(target))
       if (!state || state.stopped) continue
       const nextParameters = { ...(this.scopedPending.get(targetKey(target)) ?? this.pending) }
       if (state.runtimeParameters) {
-        const parameters = {
-          ...state.runtimeParameters,
-          powerWatts: decimalToScaled(nextParameters.powerKw, 3),
-          batteryCapacityWh: decimalToScaled(nextParameters.batteryCapacityKwh, 3),
-          initialSoc: nextParameters.initialSoc,
-        }
+        const pendingScenario = this.pendingScenarioKeys.has(targetKey(target))
+          ? this.scenarios.get(targetKey(target))
+          : undefined
+        const parameters = pendingScenario
+          ? runtimeParametersFromScenario(pendingScenario)
+          : {
+              ...state.runtimeParameters,
+              powerWatts: decimalToScaled(nextParameters.powerKw, 3),
+              batteryCapacityWh: decimalToScaled(nextParameters.batteryCapacityKwh, 3),
+              initialSoc: nextParameters.initialSoc,
+            }
         if (!sameRuntimeParameters(state.runtimeParameters, parameters)) updates.push({ target, parameters })
       }
     }
@@ -290,7 +304,15 @@ export class ScenarioRunner {
       state.parameters = { ...(this.scopedPending.get(targetKey(target)) ?? this.pending) }
       const update = updates.find(({ target: candidate }) => targetKey(candidate) === targetKey(target))
       if (update) state.runtimeParameters = structuredClone(update.parameters)
-      const progress = this.options.runtimePort?.readProgress?.(target)
+      if (this.pendingScenarioKeys.delete(targetKey(target))) {
+        const scenario = this.scenarios.get(targetKey(target))
+        if (scenario) {
+          state.mode = scenario.mode
+          state.speed = scenario.speed
+          state.endCondition = scenarioEndCondition(scenario)
+        }
+      }
+      const progress = progressSnapshots.get(targetKey(target))
       if (progress) state.progress = structuredClone(progress)
       const stages = STAGES[target.pileType]
       const chargingStage = target.pileType === 'AC' ? 'AC_CHARGING' : 'DC_CHARGING'
@@ -363,18 +385,31 @@ export class ScenarioRunner {
       if (scenario.pileType !== 'BOTH' && scenario.pileType !== target.pileType)
         throw new TypeError('Scenario pile type does not match target')
     }
-    if (this.options.runtimePort?.applyScenarioSnapshots?.(updates) === false)
-      throw new Error('Scenario runtime rejected the atomic snapshot update')
+    const hasActiveOrder = targets.some((target) => {
+      const progress = this.options.runtimePort?.readProgress?.(target)
+      return progress !== undefined && progress.phase !== 'idle'
+    })
+    const allTargetsRegistered = targets.every((target) =>
+      this.options.runtimePort?.hasTarget?.(target) ?? this.states.has(targetKey(target)))
+    if (!hasActiveOrder && allTargetsRegistered) {
+      if (this.options.runtimePort?.applyScenarioSnapshots?.(updates) === false)
+        throw new Error('Scenario runtime rejected the atomic snapshot update')
+    }
     for (const target of targets) {
-      this.scenarios.set(targetKey(target), structuredClone(scenario))
+      const key = targetKey(target)
+      this.scenarios.set(key, structuredClone(scenario))
       const parameters = parametersFromScenario(scenario)
-      this.scopedPending.set(targetKey(target), parameters)
-      const state = this.states.get(targetKey(target))
+      this.scopedPending.set(key, parameters)
+      const state = this.states.get(key)
       if (state) {
-        state.mode = scenario.mode
-        state.speed = scenario.speed
-        state.endCondition = scenarioEndCondition(scenario)
-        state.runtimeParameters = runtimeParametersFromScenario(scenario)
+        if (hasActiveOrder) {
+          this.pendingScenarioKeys.add(key)
+        } else {
+          state.mode = scenario.mode
+          state.speed = scenario.speed
+          state.endCondition = scenarioEndCondition(scenario)
+          state.runtimeParameters = runtimeParametersFromScenario(scenario)
+        }
       }
     }
   }

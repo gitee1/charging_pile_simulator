@@ -306,6 +306,7 @@ describe('ScenarioRunner', () => {
       targets: [ac], mode: 'MANUAL', speed: 1,
       runtimePort: {
         applyFault: async () => 'APPLIED',
+        hasTarget: () => true,
         applyScenarioSnapshots: (updates) => { applied.push(structuredClone(updates)); return true },
       },
     })
