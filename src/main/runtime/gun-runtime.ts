@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { BillingEngine, type BillingSnapshot } from '../../core/billing/engine'
 import { ProtocolClock } from '../../core/billing/clock'
 import type { BillingModel } from '../../core/billing/model'
-import type { ScenarioRuntimeParameters } from './scenario-runner'
+import type { ScenarioProgressSnapshot, ScenarioRuntimeParameters, ScenarioStopCause } from './scenario-runner'
 import {
   createInitialGunState,
   reduceGun,
@@ -40,6 +40,7 @@ export interface GunRuntimeOptions {
   readonly gunCode: GunCode
   readonly pileType: 'AC' | 'DC'
   readonly send: (message: PeriodicMessage) => Promise<void>
+  readonly sendBatch?: (messages: readonly PeriodicMessage[]) => Promise<void>
   readonly respond?: (sequence: number, message: PeriodicMessage) => Promise<void>
   readonly billingModel?: BillingModel
   readonly dcProfile?: DcProtocolProfile
@@ -82,6 +83,13 @@ export class GunRuntime {
   private billingEngine?: BillingEngine
   private billingAt?: number
   private state: GunState
+  private liveScenario?: ScenarioRuntimeParameters
+  private lockedSessionScenario?: ScenarioRuntimeParameters
+  private readonly settlementWaiters = new Map<string, {
+    readonly promise: Promise<void>
+    readonly resolve: () => void
+    readonly reject: (error: Error) => void
+  }>()
 
   constructor(private readonly options: GunRuntimeOptions) {
     this.scheduler = options.scheduler ?? {
@@ -89,6 +97,7 @@ export class GunRuntime {
       clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     }
     const scenario = safeScenarioParameters(options.scenarioParameters)
+    this.liveScenario = scenario ? structuredClone(scenario) : undefined
     this.state = createInitialGunState({
       pileCode: options.pileCode,
       gunCode: options.gunCode,
@@ -158,9 +167,17 @@ export class GunRuntime {
   }
 
   async dispatch(command: GunCommand, responseSequence?: number): Promise<boolean> {
+    if (!this.state.startAttempt && canCreateStartAttempt(command)) this.applyNextSessionScenario()
+    if (command.type === 'enterCharging' && this.lockedSessionScenario?.bms) {
+      this.state = { ...this.state, dcProfile: dcProfileFromScenario(this.lockedSessionScenario) }
+    }
     const previousPhase = this.state.phase
+    const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
     const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
+    if (!transactionKey && this.state.startAttempt) {
+      this.lockedSessionScenario = this.liveScenario ? structuredClone(this.liveScenario) : undefined
+    }
     if (transition.accepted && previousPhase !== 'charging' && this.state.phase === 'charging') {
       this.startBilling(this.commandTime(command))
     }
@@ -171,13 +188,63 @@ export class GunRuntime {
     }
     try {
       await this.applyEffects(transition.effects, responseSequence)
+      if (transactionKey && this.state.phase === 'idle') this.settleWaiter(transactionKey)
+    } catch (error) {
+      if (transactionKey && this.state.phase === 'idle') this.settleWaiter(transactionKey, asError(error))
+      throw error
     } finally {
       if (previousPhase === 'charging' && this.state.phase !== 'charging') {
         this.billingEngine = undefined
         this.billingAt = undefined
       }
+      if (this.state.phase === 'idle') this.lockedSessionScenario = undefined
     }
     return transition.accepted
+  }
+
+  applyScenario(parameters: ScenarioRuntimeParameters): 'APPLIED' | 'NEXT_ORDER_FIELDS_DEFERRED' {
+    const next = structuredClone(parameters)
+    const deferred = this.state.startAttempt !== undefined && sessionFieldsChanged(this.lockedSessionScenario, next)
+    this.liveScenario = next
+    if (!this.state.startAttempt) this.applyNextSessionScenario()
+    if (this.running) {
+      this.schedulePeriodic()
+      this.scheduleBms()
+    }
+    return deferred ? 'NEXT_ORDER_FIELDS_DEFERRED' : 'APPLIED'
+  }
+
+  scenarioProgress(): ScenarioProgressSnapshot | undefined {
+    const attempt = this.state.startAttempt
+    if (!attempt) return undefined
+    const snapshot = this.currentBillingSnapshot(this.now()) ?? attempt.snapshot
+    return {
+      phase: this.state.phase,
+      transactionId: attempt.transactionId.toString('hex'),
+      totalEnergyTenThousandths: snapshot.totalEnergy4,
+      totalAmountTenThousandths: snapshot.totalAmount4,
+      socPercent: snapshot.socPercent,
+      elapsedMilliseconds: BigInt(Math.max(0, snapshot.endTime.getTime() - snapshot.startTime.getTime())),
+      capturedAt: snapshot.endTime.getTime(),
+    }
+  }
+
+  async stopAndWait(cause: ScenarioStopCause): Promise<boolean> {
+    const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
+    if (!transactionKey || !['charging', 'settlement-pending'].includes(this.state.phase)) return false
+    const waiter = this.settlementWaiter(transactionKey)
+    if (this.state.phase === 'charging') {
+      let accepted: boolean
+      try {
+        accepted = await this.dispatch({ type: 'stopCharging', now: this.now(), cause })
+      } catch {
+        await waiter.promise
+        return false
+      }
+      if (!accepted) return false
+    }
+    await waiter.promise
+    return true
   }
 
   async sendRealtime(): Promise<void> {
@@ -234,6 +301,15 @@ export class GunRuntime {
   private async periodicTick(generation: number): Promise<void> {
     if (!this.running || generation !== this.periodicGeneration) return
     try {
+      if (this.cadenceCharging && this.options.pileType === 'DC' && this.usesSharedBmsCadence() &&
+        this.options.sendBatch) {
+        await this.options.sendBatch([
+          this.realtimeMessage(),
+          { type: MessageType.BMS_DEMAND, body: this.bmsDemand() },
+          { type: MessageType.BMS_INFORMATION, body: this.bmsInformation() },
+        ])
+        return
+      }
       await this.sendRealtime()
       if (!this.running || generation !== this.periodicGeneration) return
       if (this.cadenceCharging && this.options.pileType === 'DC' && this.usesSharedBmsCadence()) {
@@ -445,7 +521,8 @@ export class GunRuntime {
       attempt: clock.createStartAttempt(attempt.model),
       startSystemTimeMs: attempt.createdAt,
       meterStart4: attempt.snapshot.meterStart4,
-      batteryCapacityWh: this.scenarioParameters()?.batteryCapacityWh ?? this.options.batteryCapacityWh ?? 100_000n,
+      batteryCapacityWh: this.lockedSessionScenario?.batteryCapacityWh ??
+        this.scenarioParameters()?.batteryCapacityWh ?? this.options.batteryCapacityWh ?? 100_000n,
       initialSocPercent: this.state.initialSocPercent,
     })
     this.billingAt = attempt.createdAt
@@ -513,20 +590,53 @@ export class GunRuntime {
   }
 
   private scenarioParameters(): ScenarioRuntimeParameters | undefined {
+    if (this.liveScenario) return structuredClone(this.liveScenario)
     try { return this.options.scenarioParameters?.() } catch { return undefined }
   }
 
   private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {
     if (!scenario || scenario.powerWatts <= 0n) return 0
     const target = Math.max(soc, scenario.targetSoc)
-    const remainingWh = scenario.batteryCapacityWh * BigInt(Math.max(0, target - soc)) / 100n
+    const capacityWh = this.lockedSessionScenario?.batteryCapacityWh ?? scenario.batteryCapacityWh
+    const remainingWh = capacityWh * BigInt(Math.max(0, target - soc)) / 100n
     return Number((remainingWh * 60n + scenario.powerWatts - 1n) / scenario.powerWatts)
+  }
+
+  private settlementWaiter(transactionKey: string) {
+    const existing = this.settlementWaiters.get(transactionKey)
+    if (existing) return existing
+    let resolve!: () => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<void>((onResolve, onReject) => { resolve = onResolve; reject = onReject })
+    const waiter = { promise, resolve, reject }
+    this.settlementWaiters.set(transactionKey, waiter)
+    return waiter
+  }
+
+  private settleWaiter(transactionKey: string, error?: Error): void {
+    const waiter = this.settlementWaiters.get(transactionKey)
+    if (!waiter) return
+    this.settlementWaiters.delete(transactionKey)
+    if (error) waiter.reject(error)
+    else waiter.resolve()
   }
 
   private usesSharedBmsCadence(): boolean {
     const scenario = this.scenarioParameters()
     return (scenario?.bmsReportIntervalSeconds ?? 15) ===
       (scenario?.realtimeReportIntervalSeconds ?? 15)
+  }
+
+  private applyNextSessionScenario(): void {
+    const scenario = this.liveScenario
+    if (!scenario) return
+    this.state = {
+      ...this.state,
+      initialSocPercent: scenario.initialSoc,
+      dcProfile: this.options.pileType === 'DC' && scenario.bms
+        ? dcProfileFromScenario(scenario)
+        : this.state.dcProfile,
+    }
   }
 }
 
@@ -602,4 +712,18 @@ function dcProfileFromScenario(scenario: ScenarioRuntimeParameters): DcProtocolP
     },
     chargingEnd: defaults.chargingEnd,
   }
+}
+
+function canCreateStartAttempt(command: GunCommand): boolean {
+  return command.type === 'remoteStart' || command.type === 'authorizationResponse'
+}
+
+function sessionFieldsChanged(
+  locked: ScenarioRuntimeParameters | undefined,
+  next: ScenarioRuntimeParameters,
+): boolean {
+  if (!locked) return false
+  return locked.initialSoc !== next.initialSoc || locked.batteryCapacityWh !== next.batteryCapacityWh ||
+    JSON.stringify(locked.bms?.handshake) !== JSON.stringify(next.bms?.handshake) ||
+    JSON.stringify(locked.bms?.parameters) !== JSON.stringify(next.bms?.parameters)
 }

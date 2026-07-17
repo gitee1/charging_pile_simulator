@@ -26,6 +26,10 @@ const model = {
 
 class Transport extends EventEmitter {
   readonly writes: Array<{ type: number; body: Buffer; fault?: ScenarioFault; context?: TransportWriteContext }> = []
+  readonly batches: Array<{
+    requests: readonly { type: number; body: Buffer; context: TransportWriteContext }[]
+    fault?: ScenarioFault
+  }> = []
   readonly responses: Array<{ sequence: number; type: number; body: Buffer }> = []
   async start(): Promise<void> { this.emit('online') }
   async stop(): Promise<void> {}
@@ -34,6 +38,17 @@ class Transport extends EventEmitter {
   }
   async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> {
     this.responses.push({ sequence, type, body: Buffer.from(body) })
+  }
+  async writeActiveBatch(
+    requests: readonly { type: number; body: Buffer; context: TransportWriteContext }[],
+    _signal?: AbortSignal,
+    fault?: ScenarioFault,
+  ): Promise<readonly number[]> {
+    this.batches.push({ requests: requests.map((request) => ({ ...request, body: Buffer.from(request.body) })), fault })
+    return requests.map((request) => {
+      this.writes.push({ ...request, body: Buffer.from(request.body), fault })
+      return this.writes.length
+    })
   }
 }
 
@@ -51,11 +66,10 @@ describe('Task11 production runtime integration', () => {
     runner.applyScenario((await services.scenarioStore.load('dc-normal'))!, { kind: 'CURRENT_GUN', target })
     const transport = new Transport()
     const repository = new InMemoryBillRetryRepository()
-    const runtime = new PileRuntime({
+    const runtime = services.createPileRuntime({
       pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model, transport,
-      billRetryRepository: repository, scenarioController: runner, frameLog: services.sessionLog,
+      billRetryRepository: repository, scenarioController: runner,
     })
-    services.runtimePort.register(runtime)
     try {
       await runtime.start()
       await runner.start({ kind: 'CURRENT_GUN', target })
@@ -141,12 +155,11 @@ describe('Task11 production runtime integration', () => {
       realtimeReportIntervalSeconds: 300,
     }, { kind: 'CURRENT_GUN', target })
     const repository = new InMemoryBillRetryRepository()
-    const runtime = new PileRuntime({
+    const runtime = services.createPileRuntime({
       pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
       transport: new Transport(), billRetryRepository: repository,
       scenarioController: runner, now: () => Date.now(),
     })
-    services.runtimePort.register(runtime)
     try {
       await runtime.start()
       const gun = runtime.guns.get(gunCode)!
@@ -163,6 +176,152 @@ describe('Task11 production runtime integration', () => {
       expect(gun.gunState.phase).toBe('idle')
       expect(repository.list()).toHaveLength(1)
       expect(repository.list()[0]?.bill.record.stopReason).toBe(0x44)
+    } finally { await services.close() }
+  })
+
+  it('keeps STOPPING across a rejected first bill write and false retries until delivery succeeds', async () => {
+    vi.useFakeTimers()
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    class FailFirstBillTransport extends Transport {
+      failed = false
+      override async writeActive(
+        type: number, body: Buffer, signal?: AbortSignal, fault?: ScenarioFault, context?: TransportWriteContext,
+      ): Promise<number> {
+        if (type === MessageType.TRANSACTION_RECORD && !this.failed) {
+          this.failed = true
+          throw new Error('first bill write rejected')
+        }
+        return super.writeActive(type, body, signal, fault, context)
+      }
+    }
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-stop-retry-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: 1 })
+    const scenario = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', endCondition: 'DURATION', endTarget: '1',
+      realtimeReportIntervalSeconds: 300,
+    }, { kind: 'CURRENT_GUN', target })
+    const transport = new FailFirstBillTransport()
+    const repository = new InMemoryBillRetryRepository()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport, billRetryRepository: repository, scenarioController: runner,
+      now: () => Date.now(),
+    })
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base })
+      await gun.dispatch({ type: 'remoteStart', now: base, request: {
+        transactionId: Buffer.alloc(16, 5), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base })
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(runner.snapshot(target)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+      expect(transport.failed).toBe(true)
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(runner.snapshot(target)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+      expect(repository.list()[0]?.firstSentAt).toBeDefined()
+      expect((await services.sessionLog.readLines('events')).some(({ kind }) => kind === 'scenario-stop-failed')).toBe(true)
+    } finally { await services.close() }
+  })
+
+  it.each([
+    ['SOC', '30', 0x41, { initialSoc: 20, targetSoc: 30, batteryCapacityKwh: '1', speed: 3600 }],
+    ['ENERGY', '1.0000', 0x42, { initialSoc: 20, targetSoc: 80, batteryCapacityKwh: '10', speed: 3600 }],
+    ['DURATION', '1', 0x44, { initialSoc: 20, targetSoc: 80, batteryCapacityKwh: '10', speed: 1 }],
+  ] as const)('settles a real service-owned runtime for the %s target', async (
+    endCondition, endTarget, stopReason, overrides,
+  ) => {
+    vi.useFakeTimers()
+    const base = new Date(2026, 0, 1, 10, 0, 0).getTime()
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), `ykc-task11-${endCondition.toLowerCase()}-`))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: overrides.speed })
+    const baseline = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...baseline, mode: 'AUTO', powerKw: '1', realtimeReportIntervalSeconds: 300,
+      endCondition, endTarget, ...overrides,
+    }, { kind: 'CURRENT_GUN', target })
+    const repository = new InMemoryBillRetryRepository()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), billRetryRepository: repository,
+      scenarioController: runner, now: () => Date.now(),
+    })
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base })
+      await gun.dispatch({ type: 'remoteStart', now: base, request: {
+        transactionId: Buffer.alloc(16, stopReason), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base })
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(runner.snapshot(target)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+      expect(repository.list()).toHaveLength(1)
+      expect(repository.list()[0]?.bill.record.stopReason).toBe(stopReason)
+    } finally { await services.close() }
+  })
+
+  it('uses the real non-unit cross-period bill amount for the AMOUNT target', async () => {
+    vi.useFakeTimers()
+    const base = new Date(2026, 0, 1, 0, 29, 59).getTime()
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-amount-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: 3600 })
+    const scenario = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', powerKw: '1', speed: 3600,
+      endCondition: 'AMOUNT', endTarget: '2.0000', realtimeReportIntervalSeconds: 300,
+    }, { kind: 'CURRENT_GUN', target })
+    const crossPeriodModel = {
+      ...model,
+      sharpElectricityRate: 100_000n as never, sharpServiceRate: 0n as never,
+      peakElectricityRate: 300_000n as never, peakServiceRate: 0n as never,
+      periods: [0, 1, ...Array(46).fill(1)] as never,
+    }
+    const repository = new InMemoryBillRetryRepository()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: crossPeriodModel,
+      transport: new Transport(), billRetryRepository: repository,
+      scenarioController: runner, now: () => Date.now(),
+    })
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base })
+      await gun.dispatch({ type: 'remoteStart', now: base, request: {
+        transactionId: Buffer.alloc(16, 0x43), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base })
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(runner.snapshot(target)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+      const bill = repository.list()[0]!.bill.record
+      expect(bill.stopReason).toBe(0x43)
+      expect(bill.sharp.energyTenThousandths).toBeGreaterThan(0n)
+      expect(bill.peak.energyTenThousandths).toBeGreaterThan(0n)
+      expect(bill.totalAmountTenThousandths).toBeGreaterThanOrEqual(20_000n)
+      expect(runner.snapshot(target).amountTenThousandths).toBe(bill.totalAmountTenThousandths)
     } finally { await services.close() }
   })
 
@@ -190,11 +349,10 @@ describe('Task11 production runtime integration', () => {
     }, { kind: 'CURRENT_GUN', target })
     await runner.start({ kind: 'CURRENT_GUN', target })
     const transport = new Transport()
-    const runtime = new PileRuntime({
+    const runtime = services.createPileRuntime({
       pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model,
       transport, scenarioController: runner, now: () => Date.now(),
     })
-    services.runtimePort.register(runtime)
     try {
       await runtime.start()
       const gun = runtime.guns.get(gunCode)!
@@ -228,6 +386,105 @@ describe('Task11 production runtime integration', () => {
     } finally { await services.close() }
   })
 
+  it('atomically applies a scenario created after the pile and defers locked session fields to the next order', async () => {
+    vi.useFakeTimers()
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-dynamic-order-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'DC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const transport = new Transport()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model,
+      transport, scenarioController: runner, now: () => Date.now(),
+    })
+    const baseline = (await services.scenarioStore.load('dc-normal'))!
+    const first = {
+      ...baseline, mode: 'MANUAL' as const, initialSoc: 31, voltageV: '610.0', currentA: '19.0',
+      bms: {
+        ...baseline.bms!,
+        handshake: { ...baseline.bms!.handshake, manufacturer: 'OLD1', vin: 'OLDSESSION0000001' },
+      },
+    }
+    runner.applyScenario(first, { kind: 'CURRENT_GUN', target })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    try {
+      await runtime.start()
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: base })
+      await gun.dispatch({ type: 'remoteStart', now: base, request: {
+        transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base })
+      expect(bmsHandshakeCodec.decode(transport.writes.find(({ type }) => type === MessageType.BMS_HANDSHAKE)!.body))
+        .toMatchObject({ manufacturer: 'OLD1', vin: 'OLDSESSION0000001' })
+      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 6_100 })
+
+      const next = {
+        ...first, initialSoc: 55, voltageV: '720.0', currentA: '20.0',
+        bms: {
+          ...first.bms,
+          handshake: { ...first.bms.handshake, manufacturer: 'NEW1', vin: 'NEWSESSION0000001' },
+        },
+      }
+      runner.applyScenario(next, { kind: 'CURRENT_GUN', target })
+      expect(gun.gunState.initialSocPercent).toBe(31)
+      expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 7_200 })
+      await vi.waitFor(async () => expect((await services.sessionLog.readLines('events'))).toContainEqual(expect.objectContaining({
+        kind: 'scenario-next-order-fields-deferred', pileId: pileCode, gunId: gunCode,
+      })))
+
+      await gun.dispatch({ type: 'localStop', now: base + 1_000 })
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(gun.gunState.phase).toBe('idle')
+      transport.writes.length = 0
+      await gun.dispatch({ type: 'remoteStart', now: base + 2_000, request: {
+        transactionId: Buffer.alloc(16, 2), pileCode, gunCode,
+        logicalCard: '0000000000000002' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+      } })
+      await gun.dispatch({ type: 'enterCharging', now: base + 2_000 })
+      expect(gun.gunState.initialSocPercent).toBe(55)
+      expect(bmsHandshakeCodec.decode(transport.writes.find(({ type }) => type === MessageType.BMS_HANDSHAKE)!.body))
+        .toMatchObject({ manufacturer: 'NEW1', vin: 'NEWSESSION0000001' })
+    } finally { await services.close() }
+  })
+
+  it('merges only a natural distinct DC periodic batch into one transport write operation', async () => {
+    vi.useFakeTimers()
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-natural-batch-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'DC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    runner.applyScenario((await services.scenarioStore.load('dc-normal'))!, { kind: 'CURRENT_GUN', target })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    const transport = new Transport()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model,
+      transport, scenarioController: runner,
+    })
+    try {
+      await runtime.start()
+      await runner.injectFault({ kind: 'CURRENT_GUN', target }, { type: 'MERGE_FRAME' })
+      const gun = runtime.guns.get(gunCode)!
+      gun.stopPeriodic()
+      gun.setCharging(true)
+      gun.startPeriodic()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(transport.batches).toHaveLength(1)
+      expect(transport.batches[0]).toMatchObject({ fault: { type: 'MERGE_FRAME' } })
+      expect(transport.batches[0].requests.map(({ type }) => type)).toEqual([
+        MessageType.REALTIME_DATA, MessageType.BMS_DEMAND, MessageType.BMS_INFORMATION,
+      ])
+      expect(new Set(transport.batches[0].requests.map(({ type }) => type)).size).toBe(3)
+    } finally { await services.close() }
+  })
+
   it('settles a real charging gun with the injected protocol abort reason', async () => {
     vi.useFakeTimers()
     const base = Date.UTC(2026, 0, 1)
@@ -239,12 +496,11 @@ describe('Task11 production runtime integration', () => {
     const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
     const repository = new InMemoryBillRetryRepository()
     const transport = new Transport()
-    const runtime = new PileRuntime({
+    const runtime = services.createPileRuntime({
       pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model,
       transport, billRetryRepository: repository, scenarioController: runner,
       now: () => base + 10_000,
     })
-    services.runtimePort.register(runtime)
     try {
       await runtime.start()
       await runner.start({ kind: 'CURRENT_GUN', target })
@@ -286,8 +542,7 @@ describe('Task11 production runtime integration', () => {
     const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
     const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
     const transport = new Transport()
-    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, scenarioController: runner })
-    services.runtimePort.register(runtime)
+    const runtime = services.createPileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, scenarioController: runner })
     try {
       await runtime.start()
       await runner.start({ kind: 'CURRENT_GUN', target })

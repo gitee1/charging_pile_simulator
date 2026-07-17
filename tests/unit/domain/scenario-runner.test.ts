@@ -183,6 +183,158 @@ describe('ScenarioRunner', () => {
     expect(runner.runtimeParameters(ac).powerWatts).toBe(22_000n)
   })
 
+  it('uses the authoritative runtime progress for amount and completes only after settlement ack', async () => {
+    let progress = {
+      phase: 'charging' as const, transactionId: '01', totalEnergyTenThousandths: 5_000n,
+      totalAmountTenThousandths: 12_345n, socPercent: 35, elapsedMilliseconds: 9_000n,
+      capturedAt: 9_000,
+    }
+    let settle!: (value: boolean) => void
+    const stop = new Promise<boolean>((resolve) => { settle = resolve })
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      endCondition: { kind: 'AMOUNT', target: 1.2345, autoStop: true },
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => progress,
+        stopTarget: async () => stop,
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({
+      stage: 'AC_STOPPING', stopped: false, amountTenThousandths: 12_345n,
+      energyTenThousandths: 5_000n, soc: 35, elapsedMilliseconds: 9_000n,
+    })
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+    settle(true)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+    progress = { ...progress, totalAmountTenThousandths: 99_999n }
+  })
+
+  it('keeps STOPPING on false or rejected stop acknowledgements, logs and retries', async () => {
+    const events: Record<string, unknown>[] = []
+    const stopTarget = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('settlement unavailable'))
+      .mockResolvedValueOnce(true)
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      endCondition: { kind: 'DURATION', target: 1, autoStop: true },
+      eventLog: { appendBusinessEvent: async (event) => { events.push(event) } },
+      runtimePort: {
+        applyFault: async () => 'APPLIED', stopTarget,
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 1n,
+          totalAmountTenThousandths: 1n, socPercent: 20, elapsedMilliseconds: 1_000n,
+          capturedAt: 1_000,
+        }),
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+    expect(stopTarget).toHaveBeenCalledTimes(3)
+    expect(events.filter(({ kind }) => kind === 'scenario-stop-failed')).toHaveLength(2)
+  })
+
+  it('surfaces an unacknowledged stop failure from close after cancelling its scheduler', async () => {
+    const scheduler = { set: vi.fn(() => 1), clear: vi.fn() }
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1, scheduler,
+      endCondition: { kind: 'DURATION', target: 1, autoStop: true },
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 0n,
+          totalAmountTenThousandths: 0n, socPercent: 20, elapsedMilliseconds: 1_000n,
+          capturedAt: 1_000,
+        }),
+        stopTarget: async () => { throw new Error('persist failed') },
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    await expect(runner.close()).rejects.toThrow(/persist failed/i)
+    expect(scheduler.clear).toHaveBeenCalled()
+  })
+
+  it('cancels stale AUTO ticks across pause, resume and close', async () => {
+    let nextHandle = 0
+    const callbacks = new Map<number, () => void>()
+    const scheduler = {
+      set: vi.fn((callback: () => void) => {
+        nextHandle += 1
+        const handle = nextHandle
+        callbacks.set(handle, () => { callbacks.delete(handle); callback() })
+        return handle
+      }),
+      clear: vi.fn((handle: unknown) => callbacks.delete(handle as number)),
+    }
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'AUTO', speed: 1, scheduler })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    const stale = callbacks.get(1)!
+    runner.pause()
+    expect(callbacks.size).toBe(0)
+    stale()
+    expect(runner.snapshot(ac).stage).toBe('AC_PREPARE')
+    runner.resume()
+    expect(callbacks.size).toBe(1)
+    callbacks.get(2)!()
+    expect(runner.snapshot(ac).stage).toBe('AC_CHARGING')
+    await runner.close()
+    expect(callbacks.size).toBe(0)
+  })
+
+  it('publishes one complete scenario snapshot on apply and the next interval update', async () => {
+    const applied: unknown[] = []
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'MANUAL', speed: 1,
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        applyScenarioSnapshots: (updates) => { applied.push(structuredClone(updates)); return true },
+      },
+    })
+    runner.applyScenario(scenario, { kind: 'CURRENT_GUN', target: ac })
+    expect(applied).toHaveLength(1)
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.updateParameters({ powerKw: 22 }, { kind: 'CURRENT_GUN', target: ac })
+    expect(applied).toHaveLength(1)
+    runner.advanceInterval(1_000)
+    expect(applied).toHaveLength(2)
+    expect(applied[1]).toEqual([{ target: ac, parameters: expect.objectContaining({ powerWatts: 22_000n }) }])
+  })
+
+  it('rejects and logs a queued merge fault when no distinct production batch arrives before close', async () => {
+    const events: Record<string, unknown>[] = []
+    const runner = new ScenarioRunner({
+      targets: [dc], mode: 'MANUAL', speed: 1,
+      eventLog: { appendBusinessEvent: async (event) => { events.push(event) } },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: dc })
+    await runner.injectFault({ kind: 'CURRENT_GUN', target: dc }, { type: 'MERGE_FRAME' })
+    expect(runner.takeTransportFault(dc, { ...activeContext, pileId: dc.pileId, gunId: dc.gunId })).toBeUndefined()
+    await runner.close()
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: 'fault-unapplied', pileId: dc.pileId, gunId: dc.gunId,
+      parameters: { type: 'MERGE_FRAME' }, result: 'REJECTED',
+    }))
+  })
+
   it('keeps an automatic charging stage active across intervals until its target is reached', () => {
     const runner = new ScenarioRunner({
       targets: [ac], mode: 'AUTO', speed: 3600,
@@ -400,13 +552,26 @@ describe('TransportFaultAdapter', () => {
     expect(Buffer.concat(writes)).toEqual(valid)
   })
 
-  it('merges one valid frame into one parseable multi-frame write without waiting for another caller', async () => {
+  it('merges a natural batch of distinct encoded messages and settles both from one write callback', async () => {
     const writes: Buffer[] = []
-    const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)); await gate })
     const first = Buffer.from('6804000102030000', 'hex')
-    adapter.setSavedFault({ type: 'MERGE_FRAME' })
-    await adapter.send(first, activeContext)
-    expect(writes).toEqual([Buffer.concat([first, first])])
+    const second = Buffer.from('6804010102040000', 'hex')
+    const completions = adapter.sendBatch([
+      { wire: first, context: activeContext },
+      { wire: second, context: { ...activeContext, type: 0x23, sequence: 2 } },
+    ], { type: 'MERGE_FRAME' })
+    expect(completions).toHaveLength(2)
+    expect(writes).toEqual([Buffer.concat([first, second])])
+    let settled = 0
+    completions.forEach((completion) => void completion.then(() => { settled += 1 }))
+    await Promise.resolve()
+    expect(settled).toBe(0)
+    release()
+    await Promise.all(completions)
+    expect(settled).toBe(2)
   })
 
   it('omits a selected heartbeat and delays a platform response at the transport boundary', async () => {
@@ -435,7 +600,7 @@ describe('TransportFaultAdapter', () => {
     expect(writes).toEqual([valid, valid])
   })
 
-  it('has no pending merge to reject or flush after a successful merged write', async () => {
+  it('keeps a merge fault queued when a single outbound message is not an eligible batch', async () => {
     const writes: Buffer[] = []
     const valid = Buffer.from('6804000102030000', 'hex')
     const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
@@ -443,6 +608,7 @@ describe('TransportFaultAdapter', () => {
     await adapter.send(valid, activeContext)
     await adapter.flushPending()
     adapter.close()
-    expect(writes).toEqual([Buffer.concat([valid, valid])])
+    expect(writes).toEqual([valid])
+    expect(adapter.savedFault).toEqual({ type: 'MERGE_FRAME' })
   })
 })

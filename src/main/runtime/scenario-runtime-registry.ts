@@ -3,6 +3,8 @@ import type {
   FaultApplicationResult,
   ScenarioFault,
   ScenarioRuntimePort,
+  ScenarioProgressSnapshot,
+  ScenarioSnapshotUpdate,
   ScenarioStopCause,
   ScenarioTarget,
 } from './scenario-runner'
@@ -32,5 +34,21 @@ export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
     const runtime = this.runtimes.get(target.pileId)
     if (!runtime) return false
     return runtime.stopScenarioTarget(target.gunId, cause)
+  }
+  readProgress(target: ScenarioTarget): ScenarioProgressSnapshot | undefined {
+    return this.runtimes.get(target.pileId)?.scenarioProgress(target.gunId)
+  }
+  applyScenarioSnapshots(updates: readonly ScenarioSnapshotUpdate[]): boolean {
+    const grouped = new Map<PileRuntime, ScenarioSnapshotUpdate[]>()
+    for (const update of updates) {
+      const runtime = this.runtimes.get(update.target.pileId)
+      if (!runtime) continue
+      const group = grouped.get(runtime) ?? []
+      group.push(update)
+      grouped.set(runtime, group)
+    }
+    for (const [runtime, group] of grouped) if (!runtime.canApplyScenarioSnapshots(group)) return false
+    for (const [runtime, group] of grouped) runtime.commitScenarioSnapshots(group)
+    return true
   }
 }

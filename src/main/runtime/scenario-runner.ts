@@ -30,6 +30,19 @@ export interface ScenarioRuntimeParameters {
   readonly targetSoc: number
   readonly speed: number
 }
+export interface ScenarioProgressSnapshot {
+  readonly phase: 'idle' | 'waiting-for-auth' | 'waiting-for-plug' | 'starting' | 'charging' | 'settlement-pending'
+  readonly transactionId?: string
+  readonly totalEnergyTenThousandths: bigint
+  readonly totalAmountTenThousandths: bigint
+  readonly socPercent: number
+  readonly elapsedMilliseconds: bigint
+  readonly capturedAt: number
+}
+export interface ScenarioSnapshotUpdate {
+  readonly target: ScenarioTarget
+  readonly parameters: ScenarioRuntimeParameters
+}
 export type ScenarioFault =
   | {
       readonly type: 'START_FAILURE'
@@ -79,7 +92,9 @@ interface TargetState {
   speed: number
   endCondition?: EndCondition
   runtimeParameters?: ScenarioRuntimeParameters
-  stopEffectStarted?: boolean
+  progress?: ScenarioProgressSnapshot
+  stopStatus?: 'REQUESTED' | 'RETRY_WAIT' | 'SETTLED'
+  stopFailure?: Error
 }
 interface Template { readonly mode: 'AUTO' | 'MANUAL'; readonly speed: number; readonly parameters: RunningParameters; readonly endCondition?: EndCondition }
 export interface ScenarioTemplateStore {
@@ -111,6 +126,8 @@ export type FaultApplicationResult = 'APPLIED' | 'QUEUED' | 'REJECTED'
 export interface ScenarioRuntimePort {
   applyFault(target: ScenarioTarget, fault: ScenarioFault): Promise<Exclude<FaultApplicationResult, 'QUEUED'>>
   stopTarget?(target: ScenarioTarget, cause: ScenarioStopCause): Promise<boolean>
+  readProgress?(target: ScenarioTarget): ScenarioProgressSnapshot | undefined
+  applyScenarioSnapshots?(updates: readonly ScenarioSnapshotUpdate[]): boolean
 }
 export type ScenarioStopCause = 'soc-target' | 'energy-target' | 'amount-target' | 'time-target'
 export interface ScenarioScheduler {
@@ -211,7 +228,29 @@ export class ScenarioRunner {
   async close(): Promise<void> {
     this.closed = true
     this.clearTimer()
-    await Promise.allSettled([...this.eventFlights])
+    const rejectedFaults: Promise<void>[] = []
+    for (const target of this.targets) {
+      const state = this.states.get(targetKey(target))
+      if (!state) continue
+      const retained: ScenarioFault[] = []
+      for (const fault of state.faults) {
+        if (fault.type !== 'MERGE_FRAME') {
+          retained.push(fault)
+          continue
+        }
+        rejectedFaults.push(Promise.resolve(this.options.eventLog?.appendBusinessEvent({
+          timestamp: this.options.now?.() ?? Date.now(), kind: 'fault-unapplied',
+          pileId: target.pileId, gunId: target.gunId, parameters: structuredClone(fault), result: 'REJECTED',
+        })).then(() => undefined))
+      }
+      state.faults = retained
+    }
+    await Promise.all([...this.eventFlights, ...rejectedFaults])
+    const failures = [...this.states.values()]
+      .filter((state) => state.stopStatus !== 'SETTLED' && state.stopFailure)
+      .map((state) => state.stopFailure as Error)
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, 'Scenario stops were not acknowledged')
   }
 
   nextStage(target: ScenarioTarget): void {
@@ -226,21 +265,37 @@ export class ScenarioRunner {
     if (this.paused) return
     if (!Number.isSafeInteger(realMilliseconds) || realMilliseconds < 0)
       throw new RangeError('Interval must be a non-negative safe integer')
+    const updates: ScenarioSnapshotUpdate[] = []
+    for (const target of this.targets) {
+      const state = this.states.get(targetKey(target))
+      if (!state || state.stopped) continue
+      const nextParameters = { ...(this.scopedPending.get(targetKey(target)) ?? this.pending) }
+      if (state.runtimeParameters) {
+        const parameters = {
+          ...state.runtimeParameters,
+          powerWatts: decimalToScaled(nextParameters.powerKw, 3),
+          batteryCapacityWh: decimalToScaled(nextParameters.batteryCapacityKwh, 3),
+          initialSoc: nextParameters.initialSoc,
+        }
+        if (!sameRuntimeParameters(state.runtimeParameters, parameters)) updates.push({ target, parameters })
+      }
+    }
+    if (updates.length > 0 && this.options.runtimePort?.applyScenarioSnapshots?.(updates) === false) {
+      this.recordScenarioPublishFailure(updates)
+      return
+    }
     for (const target of this.targets) {
       const state = this.states.get(targetKey(target))
       if (!state || state.stopped) continue
       state.parameters = { ...(this.scopedPending.get(targetKey(target)) ?? this.pending) }
-      if (state.runtimeParameters) {
-        state.runtimeParameters = {
-          ...state.runtimeParameters,
-          powerWatts: decimalToScaled(state.parameters.powerKw, 3),
-          batteryCapacityWh: decimalToScaled(state.parameters.batteryCapacityKwh, 3),
-          initialSoc: state.parameters.initialSoc,
-        }
-      }
+      const update = updates.find(({ target: candidate }) => targetKey(candidate) === targetKey(target))
+      if (update) state.runtimeParameters = structuredClone(update.parameters)
+      const progress = this.options.runtimePort?.readProgress?.(target)
+      if (progress) state.progress = structuredClone(progress)
       const stages = STAGES[target.pileType]
       const chargingStage = target.pileType === 'AC' ? 'AC_CHARGING' : 'DC_CHARGING'
       const charging = stages[state.stageIndex] === chargingStage
+      let enteredStopping = false
       if (charging) {
         const simulatedMilliseconds = BigInt(realMilliseconds) * BigInt(state.speed)
         const deltaWattMilliseconds = decimalToScaled(state.parameters.powerKw, 3) * simulatedMilliseconds
@@ -249,8 +304,17 @@ export class ScenarioRunner {
         state.amountNumerator += deltaWattMilliseconds * decimalToScaled(state.parameters.pricePerKwh, 4)
         if (this.reachedTarget(state) && state.endCondition?.autoStop) {
           state.stageIndex = stages.length - 2
-          this.stopRuntimeTarget(target, state)
+          enteredStopping = true
+          if (this.options.runtimePort?.stopTarget) this.stopRuntimeTarget(target, state)
         }
+      }
+      const stopping = stages[state.stageIndex] === stages[stages.length - 2]
+      if (stopping) {
+        if (!this.options.runtimePort?.stopTarget && !enteredStopping) {
+          state.stageIndex = stages.length - 1
+          state.stopped = true
+        } else if (state.stopStatus === 'RETRY_WAIT') this.stopRuntimeTarget(target, state)
+        continue
       }
       if (state.mode === 'AUTO' && !state.stopped && !charging) {
         state.stageIndex = Math.min(state.stageIndex + 1, stages.length - 1)
@@ -276,15 +340,16 @@ export class ScenarioRunner {
 
   snapshot(target: ScenarioTarget) {
     const state = this.requireState(target)
-    const energy4 = state.energyWattMilliseconds / 360_000n
-    const amount4 = state.amountNumerator / 3_600_000_000n
-    const elapsedSeconds = Number(state.elapsedMilliseconds / 1_000n)
-    const soc = this.soc(state)
+    const energy4 = state.progress?.totalEnergyTenThousandths ?? state.energyWattMilliseconds / 360_000n
+    const amount4 = state.progress?.totalAmountTenThousandths ?? state.amountNumerator / 3_600_000_000n
+    const elapsedMilliseconds = state.progress?.elapsedMilliseconds ?? state.elapsedMilliseconds
+    const elapsedSeconds = Number(elapsedMilliseconds / 1_000n)
+    const soc = state.progress?.socPercent ?? this.soc(state)
     return {
       stage: STAGES[target.pileType][state.stageIndex], parameters: { ...state.parameters },
       energyKwh: Number(energy4) / 10_000, amount: Number(amount4) / 10_000, elapsedSeconds,
       energyTenThousandths: energy4, amountTenThousandths: amount4,
-      elapsedMilliseconds: state.elapsedMilliseconds, soc, stopped: state.stopped, faults: [...state.faults],
+      elapsedMilliseconds, soc, stopped: state.stopped, faults: [...state.faults],
       failureReason: state.failureReason,
     }
   }
@@ -292,9 +357,15 @@ export class ScenarioRunner {
   applyScenario(input: Scenario, scope: ScenarioScope): void {
     const scenario = scenarioSchema.parse(input)
     if (!SPEEDS.has(scenario.speed)) throw new RangeError('Unsupported scenario speed')
-    for (const target of this.resolveScope(scope)) {
+    const targets = this.resolveScope(scope)
+    const updates = targets.map((target) => ({ target, parameters: runtimeParametersFromScenario(scenario) }))
+    for (const target of targets) {
       if (scenario.pileType !== 'BOTH' && scenario.pileType !== target.pileType)
         throw new TypeError('Scenario pile type does not match target')
+    }
+    if (this.options.runtimePort?.applyScenarioSnapshots?.(updates) === false)
+      throw new Error('Scenario runtime rejected the atomic snapshot update')
+    for (const target of targets) {
       this.scenarios.set(targetKey(target), structuredClone(scenario))
       const parameters = parametersFromScenario(scenario)
       this.scopedPending.set(targetKey(target), parameters)
@@ -366,9 +437,23 @@ export class ScenarioRunner {
   takeTransportFault(target: ScenarioTarget, context: TransportWriteContext): TransportFault | undefined {
     const state = this.states.get(targetKey(target))
     if (!state) return undefined
-    const index = state.faults.findIndex((fault) => isTransportFault(fault) && transportFaultMatches(fault, context))
+    const index = state.faults.findIndex((fault) => isTransportFault(fault) && fault.type !== 'MERGE_FRAME' &&
+      transportFaultMatches(fault, context))
     if (index < 0) return undefined
     return state.faults.splice(index, 1)[0] as TransportFault
+  }
+
+  takeBatchTransportFault(
+    target: ScenarioTarget,
+    contexts: readonly TransportWriteContext[],
+  ): Extract<TransportFault, { type: 'MERGE_FRAME' }> | undefined {
+    if (contexts.length < 2 || !contexts.some((context, index) => index > 0 && context.type !== contexts[0].type))
+      return undefined
+    const state = this.states.get(targetKey(target))
+    if (!state) return undefined
+    const index = state.faults.findIndex((fault) => fault.type === 'MERGE_FRAME')
+    if (index < 0) return undefined
+    return state.faults.splice(index, 1)[0] as Extract<TransportFault, { type: 'MERGE_FRAME' }>
   }
 
   async prepareBills<T extends Record<string, unknown>>(target: ScenarioTarget, bill: T): Promise<T[]> {
@@ -448,10 +533,15 @@ export class ScenarioRunner {
     const condition = state.endCondition
     if (!condition) return false
     switch (condition.kind) {
-      case 'SOC': return this.soc(state) >= condition.target
-      case 'ENERGY': return state.energyWattMilliseconds >= decimalToScaled(condition.target, 4) * 360_000n
-      case 'AMOUNT': return state.amountNumerator >= decimalToScaled(condition.target, 4) * 3_600_000_000n
-      case 'DURATION': return state.elapsedMilliseconds >= decimalToScaled(condition.target, 0) * 1_000n
+      case 'SOC': return (state.progress?.socPercent ?? this.soc(state)) >= condition.target
+      case 'ENERGY': return state.progress
+        ? state.progress.totalEnergyTenThousandths >= decimalToScaled(condition.target, 4)
+        : state.energyWattMilliseconds >= decimalToScaled(condition.target, 4) * 360_000n
+      case 'AMOUNT': return state.progress
+        ? state.progress.totalAmountTenThousandths >= decimalToScaled(condition.target, 4)
+        : state.amountNumerator >= decimalToScaled(condition.target, 4) * 3_600_000_000n
+      case 'DURATION': return (state.progress?.elapsedMilliseconds ?? state.elapsedMilliseconds) >=
+        decimalToScaled(condition.target, 0) * 1_000n
     }
   }
   private applyDeferredStartFailure(state: TargetState): void {
@@ -523,12 +613,47 @@ export class ScenarioRunner {
   }
 
   private stopRuntimeTarget(target: ScenarioTarget, state: TargetState): void {
-    if (state.stopEffectStarted || !state.endCondition) return
-    state.stopEffectStarted = true
+    if (state.stopStatus === 'REQUESTED' || state.stopStatus === 'SETTLED' || !state.endCondition) return
+    state.stopStatus = 'REQUESTED'
     const cause = ({ SOC: 'soc-target', ENERGY: 'energy-target', AMOUNT: 'amount-target', DURATION: 'time-target' } as const)[state.endCondition.kind]
-    const flight = Promise.resolve(this.options.runtimePort?.stopTarget?.(target, cause)).then(() => undefined)
+    const flight = Promise.resolve().then(() => this.options.runtimePort?.stopTarget?.(target, cause)).then(
+      (acknowledged) => {
+        if (acknowledged) {
+          state.stopStatus = 'SETTLED'
+          state.stopFailure = undefined
+          state.stageIndex = STAGES[target.pileType].length - 1
+          state.stopped = true
+          return
+        }
+        return this.recordStopFailure(target, state, new Error('Scenario stop was not acknowledged'))
+      },
+      (error: unknown) => this.recordStopFailure(target, state, asError(error)),
+    )
     this.eventFlights.add(flight)
     void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
+  }
+
+  private async recordStopFailure(target: ScenarioTarget, state: TargetState, error: Error): Promise<void> {
+    state.stopStatus = 'RETRY_WAIT'
+    state.stopFailure = error
+    await this.options.eventLog?.appendBusinessEvent({
+      timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-stop-failed',
+      pileId: target.pileId, gunId: target.gunId, result: 'RETRY_WAIT', error: error.message,
+    })
+  }
+
+  private recordScenarioPublishFailure(updates: readonly ScenarioSnapshotUpdate[]): void {
+    for (const { target } of updates) {
+      const result = this.options.eventLog?.appendBusinessEvent({
+        timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-update-deferred',
+        pileId: target.pileId, gunId: target.gunId, result: 'RETRY_NEXT_INTERVAL',
+      })
+      if (result && typeof (result as PromiseLike<void>).then === 'function') {
+        const flight = Promise.resolve(result)
+        this.eventFlights.add(flight)
+        void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
+      }
+    }
   }
 }
 
@@ -593,6 +718,10 @@ export interface TransportWriteContext {
   readonly role: 'ACTIVE' | 'RESPONSE'
   readonly sequence?: number
 }
+export interface TransportBatchFrame {
+  readonly wire: Buffer
+  readonly context: TransportWriteContext
+}
 
 export class TransportFaultAdapter {
   private saved?: TransportFault
@@ -600,7 +729,7 @@ export class TransportFaultAdapter {
   constructor(private readonly write: (
     chunk: Buffer,
     signal?: AbortSignal,
-    context?: TransportWriteContext,
+    context?: TransportWriteContext | readonly TransportWriteContext[],
   ) => Promise<void>) {}
   get savedFault(): TransportFault | undefined { return this.saved ? structuredClone(this.saved) : undefined }
   setSavedFault(fault?: TransportFault): void { this.saved = fault ? structuredClone(fault) : undefined }
@@ -623,7 +752,7 @@ export class TransportFaultAdapter {
     if (fault?.type === 'PLATFORM_RESPONSE_DELAY') await new Promise((resolve) => setTimeout(resolve, fault.delayMs))
     const wire = Buffer.from(validFrame)
     if (fault?.type === 'MERGE_FRAME') {
-      await this.write(Buffer.concat([wire, wire]), signal, context)
+      await this.write(wire, signal, context)
       return
     }
     if (fault?.type === 'CRC_CORRUPTION' && wire.length > 0) wire[wire.length - 1] ^= 0xff
@@ -637,6 +766,29 @@ export class TransportFaultAdapter {
       return
     }
     await this.write(wire, signal, context)
+  }
+
+  sendBatch(
+    frames: readonly TransportBatchFrame[],
+    oneShotOverride?: TransportFault,
+    signal?: AbortSignal,
+  ): readonly Promise<void>[] {
+    if (this.closed) return frames.map(() => Promise.reject(new Error('Transport fault adapter is closed')))
+    if (frames.length < 2) return frames.map(({ wire, context }) => this.send(wire, context, oneShotOverride, signal))
+    const fault = oneShotOverride ?? this.saved
+    const distinct = frames.some((frame, index) => index > 0 &&
+      (frame.context.type !== frames[0].context.type || !frame.wire.equals(frames[0].wire)))
+    if (fault?.type !== 'MERGE_FRAME' || !distinct) {
+      return frames.map(({ wire, context }, index) => this.send(
+        wire, context, index === 0 ? oneShotOverride : undefined, signal,
+      ))
+    }
+    const shared = this.write(
+      Buffer.concat(frames.map(({ wire }) => Buffer.from(wire))),
+      signal,
+      frames.map(({ context }) => ({ ...context })),
+    )
+    return frames.map(() => shared.then(() => undefined))
   }
 
   async flushPending(): Promise<void> {}
@@ -658,4 +810,17 @@ function cloneBillRecord(bill: BillRecord): BillRecord {
       physicalCard: Buffer.from(bill.record.physicalCard),
     },
   }
+}
+
+function asError(value: unknown): Error { return value instanceof Error ? value : new Error(String(value)) }
+
+function sameRuntimeParameters(a: ScenarioRuntimeParameters, b: ScenarioRuntimeParameters): boolean {
+  return a.powerMode === b.powerMode && a.powerWatts === b.powerWatts &&
+    a.voltageTenths === b.voltageTenths && a.currentTenths === b.currentTenths &&
+    a.batteryCapacityWh === b.batteryCapacityWh &&
+    a.batteryTemperatureCelsius === b.batteryTemperatureCelsius &&
+    a.realtimeReportIntervalSeconds === b.realtimeReportIntervalSeconds &&
+    a.bmsReportIntervalSeconds === b.bmsReportIntervalSeconds &&
+    a.initialSoc === b.initialSoc && a.targetSoc === b.targetSoc && a.speed === b.speed &&
+    JSON.stringify(a.bms) === JSON.stringify(b.bms)
 }

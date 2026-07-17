@@ -23,6 +23,7 @@ export async function createTask11Services(options: Task11ServicesOptions) {
     const runtime = new PileRuntime({
       ...runtimeOptions,
       frameLog: sessionLog,
+      eventLog: sessionLog,
       onStarted: (started) => {
         runtimeOptions.onStarted?.(started)
         runtimePort.register(started)
@@ -43,10 +44,16 @@ export async function createTask11Services(options: Task11ServicesOptions) {
     createScenarioRunner,
     createPileRuntime,
     close: async () => {
-      await Promise.all([...runners].map((runner) => runner.close()))
+      const failures: unknown[] = []
+      const runnerResults = await Promise.allSettled([...runners].map((runner) => runner.close()))
+      failures.push(...runnerResults
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map(({ reason }) => reason))
       runners.clear()
-      await runtimePort.stopAll()
-      await sessionLog.close()
+      try { await runtimePort.stopAll() } catch (error) { failures.push(error) }
+      try { await sessionLog.close() } catch (error) { failures.push(error) }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'Task 11 services failed to close cleanly')
     },
   }
 }

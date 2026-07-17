@@ -34,7 +34,10 @@ import {
   type BillRetryRepository,
 } from '../persistence/bill-retry-repository'
 import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
-import type { ScenarioFault, ScenarioRunner, ScenarioStopCause, TransportFault, TransportWriteContext } from './scenario-runner'
+import type {
+  ScenarioFault, ScenarioProgressSnapshot, ScenarioRunner, ScenarioRuntimeParameters,
+  ScenarioStopCause, ScenarioTarget, TransportFault, TransportWriteContext,
+} from './scenario-runner'
 import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session-log'
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
@@ -42,6 +45,11 @@ export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   start(): Promise<void>
   stop(): Promise<void>
   writeActive(type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<number>
+  writeActiveBatch?(requests: readonly {
+    readonly type: number
+    readonly body: Buffer
+    readonly context: TransportWriteContext
+  }[], signal?: AbortSignal, fault?: TransportFault): Promise<readonly number[]>
   writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<void>
   setPostLoginRecovery?(recovery: (signal: AbortSignal) => Promise<void>): void
 }
@@ -67,6 +75,7 @@ export interface PileRuntimeOptions {
   readonly disconnectPolicy?: 'CONTINUE_LOCAL_CHARGING' | 'STOP_IMMEDIATELY'
   readonly scenarioController?: ScenarioRunner
   readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
+  readonly eventLog?: Pick<SessionLog, 'appendBusinessEvent'>
   readonly onStarted?: (runtime: PileRuntime) => void
   readonly onStopped?: (runtime: PileRuntime) => void
 }
@@ -102,6 +111,7 @@ export class PileRuntime {
   private readonly frameLogFlights = new Set<Promise<void>>()
   private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
   private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
+  private readonly scenarioStopTransactions = new Map<GunCode, string>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -195,6 +205,7 @@ export class PileRuntime {
         scheduler: this.scheduler,
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
         send: (message) => this.send(gunCode, message),
+        sendBatch: (messages) => this.sendBatch(gunCode, messages),
         respond: (sequence, message) => this.writeResponse(sequence, message),
         onBill: (bill) => this.persistAndSendBill(gunCode, bill),
         onEvent: ({ event }) => this.recordEvent({
@@ -405,8 +416,54 @@ export class PileRuntime {
 
   async stopScenarioTarget(gunId: string, cause: ScenarioStopCause): Promise<boolean> {
     const gun = this.guns.get(gunId as GunCode)
-    if (!gun || gun.gunState.phase !== 'charging') return false
-    return gun.dispatch({ type: 'stopCharging', now: this.now(), cause })
+    if (!gun) return false
+    const gunCode = gunId as GunCode
+    const activeKey = gun.gunState.startAttempt?.transactionId.toString('hex')
+    if (activeKey) this.scenarioStopTransactions.set(gunCode, activeKey)
+    const transactionKey = activeKey ?? this.scenarioStopTransactions.get(gunCode)
+    if (!transactionKey) return false
+    try {
+      if (['charging', 'settlement-pending'].includes(gun.gunState.phase)) await gun.stopAndWait(cause)
+    } catch (error) {
+      const persisted = this.billRepository.read(transactionKey)
+      if (gun.gunState.phase === 'idle' && persisted?.firstSentAt !== undefined) return true
+      throw error
+    }
+    let persisted = this.billRepository.read(transactionKey)
+    if (gun.gunState.phase === 'idle' && persisted?.firstSentAt === undefined && persisted?.status === 'pending') {
+      await this.sendBill(persisted, this.lifecycleGeneration)
+      persisted = this.billRepository.read(transactionKey)
+    }
+    const acknowledged = gun.gunState.phase === 'idle' && persisted?.firstSentAt !== undefined
+    if (acknowledged) this.scenarioStopTransactions.delete(gunCode)
+    return acknowledged
+  }
+
+  scenarioProgress(gunId: string): ScenarioProgressSnapshot | undefined {
+    return this.guns.get(gunId as GunCode)?.scenarioProgress()
+  }
+
+  applyScenarioSnapshots(updates: readonly { target: ScenarioTarget; parameters: ScenarioRuntimeParameters }[]): boolean {
+    if (!this.canApplyScenarioSnapshots(updates)) return false
+    this.commitScenarioSnapshots(updates)
+    return true
+  }
+
+  canApplyScenarioSnapshots(updates: readonly { target: ScenarioTarget; parameters: ScenarioRuntimeParameters }[]): boolean {
+    return updates.every(({ target }) => target.pileId === this.options.pileCode && this.guns.has(target.gunId as GunCode))
+  }
+
+  commitScenarioSnapshots(updates: readonly { target: ScenarioTarget; parameters: ScenarioRuntimeParameters }[]): void {
+    for (const { target, parameters } of updates) {
+      const result = this.gun(target.gunId as GunCode).applyScenario(parameters)
+      if (result === 'NEXT_ORDER_FIELDS_DEFERRED') {
+        const flight = Promise.resolve(this.options.eventLog?.appendBusinessEvent({
+          timestamp: this.now(), kind: 'scenario-next-order-fields-deferred',
+          pileId: target.pileId, gunId: target.gunId, result,
+        })).then(() => undefined)
+        this.trackRuntimeOperation(flight)
+      }
+    }
   }
 
   snapshot(): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {
@@ -690,6 +747,36 @@ export class PileRuntime {
       }
       throw error
     }
+  }
+
+  private async sendBatch(gunCode: GunCode, messages: readonly PeriodicMessage[]): Promise<void> {
+    if (messages.length < 2 || messages.some(({ type }) => type === MessageType.TRANSACTION_RECORD)) {
+      for (const message of messages) await this.send(gunCode, message)
+      return
+    }
+    const target = this.scenarioTarget(gunCode)
+    const requests = messages.map((message) => {
+      const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
+      if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
+      return {
+        type: message.type,
+        body: codec.encode(message.body),
+        context: {
+          pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'ACTIVE' as const,
+        },
+      }
+    })
+    const fault = this.transport.writeActiveBatch
+      ? this.options.scenarioController?.takeBatchTransportFault(
+        target,
+        requests.map(({ context }) => context),
+      )
+      : undefined
+    if (fault && this.transport.writeActiveBatch) {
+      await this.transport.writeActiveBatch(requests, undefined, fault)
+      return
+    }
+    for (const message of messages) await this.send(gunCode, message)
   }
 
   private async writeResponse(sequence: number, message: PeriodicMessage): Promise<void> {

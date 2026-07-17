@@ -189,6 +189,28 @@ export class TcpClient extends EventEmitter {
     return this.write(sequence, type, body, signal, fault, context).then(() => sequence)
   }
 
+  async writeActiveBatch(
+    requests: readonly { readonly type: number; readonly body: Buffer; readonly context: TransportWriteContext }[],
+    signal?: AbortSignal,
+    fault?: TransportFault,
+  ): Promise<readonly number[]> {
+    if (requests.length < 2) throw new RangeError('An active write batch requires at least two messages')
+    const connectionSignal = this.connectionLifecycle.signal
+    if (signal?.aborted || this.lifecycle.signal.aborted || connectionSignal.aborted)
+      throw new Error('Write aborted')
+    const socket = this.socket
+    if (!socket || socket.destroyed || this._state !== 'online') throw new Error('TCP client is not writable')
+    const sequences = requests.map(() => this.nextSequence())
+    const frames = requests.map((request, index) => ({
+      wire: encodeFrame({ sequence: sequences[index], encryption: 0, type: request.type, body: request.body }),
+      context: { ...request.context, sequence: sequences[index] },
+    }))
+    const adapter = this.wireFaultAdapter
+    if (!adapter) throw new Error('TCP wire adapter is unavailable')
+    await Promise.all(adapter.sendBatch(frames, fault, signal))
+    return sequences
+  }
+
   writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<void> {
     return this.write(sequence, type, body, signal, fault, context)
   }
@@ -410,7 +432,7 @@ export class TcpClient extends EventEmitter {
     generation: number,
     wire: Buffer,
     signal?: AbortSignal,
-    context?: TransportWriteContext,
+    context?: TransportWriteContext | readonly TransportWriteContext[],
   ): Promise<void> {
     if (this.socket !== socket || socket.destroyed || generation !== this.connectionGeneration)
       return Promise.reject(new Error('TCP connection changed before wire write'))
@@ -425,16 +447,32 @@ export class TcpClient extends EventEmitter {
         connectionSignal.removeEventListener('abort', onAbort)
         if (error) reject(error)
         else {
-          let decoded: DecodedFrame | undefined
-          try { decoded = decodeFrame(wire) } catch { /* actual malformed chunks remain diagnosable */ }
-          this.emitProtocolFrame({
-            direction: 'tx', raw: wire, crc: decoded ? 'valid' : 'invalid',
-            sequence: decoded?.sequence ?? context?.sequence,
-            type: decoded?.type ?? context?.type,
-            body: decoded?.body,
-            context,
-            error: decoded ? undefined : 'TRANSPORT_FAULT',
-          })
+          if (Array.isArray(context)) {
+            const decoded = new FrameStreamDecoder().push(wire).filter((item) => item.ok)
+            for (let index = 0; index < context.length; index += 1) {
+              const item = decoded[index]
+              this.emitProtocolFrame({
+                direction: 'tx', raw: item?.wire ?? Buffer.alloc(0), crc: item ? 'valid' : 'invalid',
+                sequence: item?.frame.sequence ?? context[index].sequence,
+                type: item?.frame.type ?? context[index].type,
+                body: item?.frame.body,
+                context: context[index],
+                error: item ? undefined : 'TRANSPORT_FAULT',
+              })
+            }
+          } else {
+            const singleContext = context as TransportWriteContext | undefined
+            let decoded: DecodedFrame | undefined
+            try { decoded = decodeFrame(wire) } catch { /* actual malformed chunks remain diagnosable */ }
+            this.emitProtocolFrame({
+              direction: 'tx', raw: wire, crc: decoded ? 'valid' : 'invalid',
+              sequence: decoded?.sequence ?? singleContext?.sequence,
+              type: decoded?.type ?? singleContext?.type,
+              body: decoded?.body,
+              context: singleContext,
+              error: decoded ? undefined : 'TRANSPORT_FAULT',
+            })
+          }
           resolve()
         }
       }

@@ -10,6 +10,7 @@ import {
   heartbeatResponseCodec,
 } from '../../src/core/protocol/messages'
 import { decodeFrame } from '../../src/core/protocol/frame'
+import { FrameStreamDecoder } from '../../src/core/protocol/stream-decoder'
 import { ActiveSequence, TcpClient, type TcpProtocolFrameEvent } from '../../src/main/network/tcp-client'
 import { FakePlatform } from './fake-platform'
 
@@ -178,9 +179,25 @@ describe('TCP login and heartbeat supervision', () => {
       pileCode, gunCode: gunCodes[1], type: 0x31, sequence: sensitiveSequence,
     }))
 
-    await tcp.writeActive(0x13, Buffer.alloc(0), undefined, { type: 'MERGE_FRAME' }, {
-      pileId: pileCode, gunId: gunCodes[0], type: 0x13, role: 'ACTIVE',
-    })
+    const beforeBatch = platform.frames.length
+    platform.rawChunks.length = 0
+    const batchSequences = await tcp.writeActiveBatch([
+      { type: 0x13, body: Buffer.alloc(0), context: {
+        pileId: pileCode, gunId: gunCodes[0], type: 0x13, role: 'ACTIVE',
+      } },
+      { type: 0x23, body: Buffer.from([1]), context: {
+        pileId: pileCode, gunId: gunCodes[0], type: 0x23, role: 'ACTIVE',
+      } },
+    ], undefined, { type: 'MERGE_FRAME' })
+    await platform.waitForFrames(beforeBatch + 2)
+    expect(batchSequences[1]).toBe((batchSequences[0] + 1) & 0xffff)
+    expect(platform.rawChunks).toHaveLength(1)
+    const batchResults = new FrameStreamDecoder().push(platform.rawChunks[0])
+    expect(batchResults.filter(({ ok }) => ok).map((result) => result.ok && result.frame.type)).toEqual([0x13, 0x23])
+    expect(events).toEqual(expect.arrayContaining(batchSequences.map((sequence, index) => expect.objectContaining({
+      direction: 'tx', crc: 'valid', sequence, type: index === 0 ? 0x13 : 0x23,
+      pileCode, gunCode: gunCodes[0],
+    }))))
     await tcp.stop()
   })
 
