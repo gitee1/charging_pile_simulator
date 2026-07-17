@@ -1,0 +1,19 @@
+{
+  "id": "ac-normal",
+  "name": "交流正常充电",
+  "pileType": "AC",
+  "mode": "AUTO",
+  "powerMode": "POWER",
+  "powerKw": "7",
+  "voltageV": "220.0",
+  "currentA": "32.0",
+  "batteryCapacityKwh": "60",
+  "batteryTemperatureCelsius": 25,
+  "realtimeReportIntervalSeconds": 15,
+  "bms": null,
+  "initialSoc": 20,
+  "targetSoc": 80,
+  "speed": 1,
+  "endCondition": "SOC",
+  "endTarget": "80"
+}

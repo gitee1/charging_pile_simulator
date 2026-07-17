@@ -1,0 +1,50 @@
+{
+  "id": "dc-normal",
+  "name": "直流正常充电",
+  "pileType": "DC",
+  "mode": "AUTO",
+  "powerMode": "VOLTAGE_CURRENT",
+  "powerKw": "120",
+  "voltageV": "750.0",
+  "currentA": "160.0",
+  "batteryCapacityKwh": "100",
+  "batteryTemperatureCelsius": 30,
+  "realtimeReportIntervalSeconds": 15,
+  "bms": {
+    "bmsReportIntervalSeconds": 15,
+    "handshake": {
+      "bmsProtocolVersion": "010000",
+      "batteryType": 1,
+      "ratedCapacityTenthsAh": "1000",
+      "ratedTotalVoltageTenths": "7500",
+      "manufacturer": "SIM1",
+      "batteryPackSerial": "00000001",
+      "manufactureYear": 2026,
+      "manufactureMonth": 1,
+      "manufactureDay": 1,
+      "chargeCount": "1",
+      "property": 0,
+      "vin": "SIMULATOR00000001",
+      "softwareVersion": "0000000000000001"
+    },
+    "parameters": {
+      "maxCellVoltageHundredths": "420",
+      "maxChargeCurrentTenths": "1600",
+      "nominalEnergyTenths": "1000",
+      "maxTotalVoltageTenths": "8000",
+      "maxTemperatureCelsius": 60,
+      "socTenthsPercent": "200",
+      "currentBatteryVoltageRaw": "7000"
+    },
+    "demand": {
+      "requestedVoltageTenths": "7500",
+      "requestedCurrentTenths": "1600",
+      "chargingMode": 1
+    }
+  },
+  "initialSoc": 20,
+  "targetSoc": 80,
+  "speed": 1,
+  "endCondition": "SOC",
+  "endTarget": "80"
+}
