@@ -191,35 +191,39 @@ export class JsonBillRetryRepository extends InMemoryBillRetryRepository {
 
   override initialize(signal?: AbortSignal): Promise<void> {
     try { this.assertOpen(); throwIfAborted(signal) } catch (error) { return Promise.reject(error) }
-    if (this.jsonOwner.initializeFlight) return this.jsonOwner.initializeFlight
-    const prior = this.jsonOwner.operation
-    const flight = (async () => {
-      await prior
-      this.assertOpen(); throwIfAborted(signal)
-      if (this.jsonOwner.initialized) return
-      const stored = await this.jsonOwner.repository.load()
-      throwIfAborted(signal)
-      this.jsonOwner.states.clear()
-      this.jsonOwner.stagedSettlements.clear()
-      if (stored) {
-        for (const value of stored.states) {
-          const state = deserializeBillRetryState(value)
-          this.jsonOwner.states.set(state.transactionKey, state)
+    const owner = this.jsonOwner
+    if (!owner.initializeFlight) {
+      const prior = owner.operation
+      const flight = (async () => {
+        await prior
+        if (owner.initialized) return
+        const stored = await owner.repository.load()
+        owner.states.clear()
+        owner.stagedSettlements.clear()
+        if (stored) {
+          for (const value of stored.states) {
+            const state = deserializeBillRetryState(value)
+            owner.states.set(state.transactionKey, state)
+          }
+          for (const value of stored.stagedSettlements ?? []) {
+            const state = deserializeBillRetryState(value)
+            owner.stagedSettlements.set(state.transactionKey, state)
+          }
         }
-        for (const value of stored.stagedSettlements ?? []) {
-          const state = deserializeBillRetryState(value)
-          this.jsonOwner.stagedSettlements.set(state.transactionKey, state)
-        }
+        owner.initialized = true
+      })()
+      owner.initializeFlight = flight
+      owner.operation = flight.then(() => undefined, () => undefined)
+      const clear = (): void => {
+        if (owner.initializeFlight === flight) owner.initializeFlight = undefined
       }
-      this.jsonOwner.initialized = true
-    })()
-    this.jsonOwner.initializeFlight = flight
-    this.jsonOwner.operation = flight.then(() => undefined, () => undefined)
-    const clear = (): void => {
-      if (this.jsonOwner.initializeFlight === flight) this.jsonOwner.initializeFlight = undefined
+      void flight.then(clear, clear)
     }
-    void flight.then(clear, clear)
-    return flight
+    const sharedFlight = owner.initializeFlight
+    return (async () => {
+      await sharedFlight
+      this.assertOpen(); throwIfAborted(signal)
+    })()
   }
 
   async close(): Promise<void> {

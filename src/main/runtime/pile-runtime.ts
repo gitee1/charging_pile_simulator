@@ -520,8 +520,20 @@ export class PileRuntime {
     return { at: now, guns: [...this.guns.values()].map((gun) => gun.snapshot()) }
   }
 
-  private async onOnline(signal?: AbortSignal): Promise<void> {
-    if (!this.started) return
+  private async onOnline(transportSignal?: AbortSignal): Promise<void> {
+    const generation = this.lifecycleGeneration
+    const lifecycleSignal = this.lifecycleController.signal
+    const signal = transportSignal
+      ? AbortSignal.any([transportSignal, lifecycleSignal])
+      : lifecycleSignal
+    const assertCurrent = (): void => this.assertLifecycleCurrent(generation, signal)
+    const whileCurrent = <T>(operation: () => T): T => {
+      assertCurrent()
+      const result = operation()
+      assertCurrent()
+      return result
+    }
+    assertCurrent()
     const settlement = this.disconnectSettlementFlight
     if (settlement) {
       try {
@@ -532,43 +544,55 @@ export class PileRuntime {
         if (this.disconnectSettlementFlight === settlement) this.disconnectSettlementFlight = undefined
       }
     }
+    assertCurrent()
     await this.persistPendingSettlements(signal)
+    assertCurrent()
     this._billingModelValid = false
     this.modelRequestOutstanding = false
     for (const gun of this.guns.values()) gun.updateConnected(true)
     const coordinator = new RecoveryCoordinator({
-      now: () => this.now(),
-      listPendingBills: () => this.billRepository.list().filter((state) => state.status === 'pending'),
-      readBill: (transactionKey) => this.billRepository.read(transactionKey),
+      now: () => whileCurrent(() => this.now()),
+      listPendingBills: () => whileCurrent(
+        () => this.billRepository.list().filter((state) => state.status === 'pending'),
+      ),
+      readBill: (transactionKey) => whileCurrent(() => this.billRepository.read(transactionKey)),
       persistBill: async (state, expected) => {
-        this.assertRecoveryCurrent(signal)
+        assertCurrent()
         const persisted = await this.billRepository.compareAndSet(state, expected, signal)
-        this.assertRecoveryCurrent(signal)
+        assertCurrent()
         if (persisted) this.billRetries.set(state.transactionKey, state)
         return persisted
       },
-      restoreBillTimer: (effect) => {
+      restoreBillTimer: (effect) => whileCurrent(() => {
         const state = this.billRepository.read(effect.transactionKey)
         if (state) this.restoreBill(state)
-      },
-      listActiveGuns: () => [...this.guns.entries()]
-        .filter(([, gun]) => gun.gunState.phase === 'charging')
-        .map(([id]) => ({ id, pileType: this.options.pileType })),
+      }),
+      listActiveGuns: () => whileCurrent(
+        () => [...this.guns.entries()]
+          .filter(([, gun]) => gun.gunState.phase === 'charging')
+          .map(([id]) => ({ id, pileType: this.options.pileType })),
+      ),
       messages: {
-        realtime: ({ id }) => this.gun(id as GunCode).realtimeMessage(),
-        dcDemand: ({ id }) => this.gun(id as GunCode).dcDemandMessage(),
-        dcInformation: ({ id }) => this.gun(id as GunCode).dcInformationMessage(),
-        rateVerification: () => ({
-          type: MessageType.BILLING_MODEL_VERIFY_REQUEST,
-          body: { pileCode: this.options.pileCode, modelCode: this.options.billingModel.modelCode },
-        }),
+        realtime: ({ id }) => whileCurrent(() => this.gun(id as GunCode).realtimeMessage()),
+        dcDemand: ({ id }) => whileCurrent(() => this.gun(id as GunCode).dcDemandMessage()),
+        dcInformation: ({ id }) => whileCurrent(() => this.gun(id as GunCode).dcInformationMessage()),
+        rateVerification: () => whileCurrent(() => ({
+            type: MessageType.BILLING_MODEL_VERIFY_REQUEST,
+            body: { pileCode: this.options.pileCode, modelCode: this.options.billingModel.modelCode },
+        })),
       },
-      write: (message, signal) => this.writeActiveRaw(message, signal),
-      resumePeriodicTimers: () => {
+      write: async (message, operationSignal) => {
+        assertCurrent()
+        const written = await this.writeActiveRaw(message, operationSignal)
+        assertCurrent()
+        return written
+      },
+      resumePeriodicTimers: () => whileCurrent(() => {
         for (const gun of this.guns.values()) gun.startPeriodic()
-      },
+      }),
     })
     const result = await coordinator.recover(signal)
+    assertCurrent()
     if (!result.completed) throw result.error ?? new Error(`Recovery stopped at ${result.stage}`)
   }
 

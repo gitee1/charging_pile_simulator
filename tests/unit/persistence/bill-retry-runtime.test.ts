@@ -85,13 +85,66 @@ describe('bill retry runtime persistence', () => {
     await runtime.stop()
   })
 
+  it('fences a fallback online recovery CAS after runtime shutdown times out', async () => {
+    vi.useFakeTimers()
+    try {
+      let blockPersist = false
+      let releasePersist!: () => void
+      let markPersistStarted!: () => void
+      const persistStarted = new Promise<void>((resolve) => { markPersistStarted = resolve })
+      const persistGate = new Promise<void>((resolve) => { releasePersist = resolve })
+      class DeferredRepository extends InMemoryBillRetryRepository {
+        protected override async persist(
+          states: Parameters<InMemoryBillRetryRepository['persist']>[0],
+          staged: Parameters<InMemoryBillRetryRepository['persist']>[1],
+          signal?: AbortSignal,
+        ): Promise<void> {
+          void states; void staged; void signal
+          if (!blockPersist) return
+          markPersistStarted()
+          await persistGate
+        }
+      }
+      class Transport extends EventEmitter {
+        async start(): Promise<void> { this.emit('online') }
+        async stop(): Promise<void> {}
+        async writeActive(): Promise<number> { return 0 }
+        async writeResponse(): Promise<void> {}
+      }
+      const repository = new DeferredRepository()
+      const pending = createBillRetryState(bill(Date.now() - 10_000), 'COMBINED')
+      await repository.compareAndSet(pending, undefined)
+      blockPersist = true
+      const events: unknown[] = []
+      const runtime = new PileRuntime({
+        pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+        transport: new Transport(), billRetryRepository: repository, shutdownTimeoutMs: 100,
+        protocolEventSink: { append: (event) => { events.push(event) } },
+      })
+      const starting = runtime.start().then(() => 'RESOLVED', () => 'REJECTED')
+      await persistStarted
+      const stopping = runtime.stop().then(() => 'RESOLVED', () => 'REJECTED')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(await stopping).toBe('REJECTED')
+      const eventsAtClose = events.length
+
+      releasePersist()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await starting).toBe('REJECTED')
+      expect(repository.read(pending.transactionKey)).toEqual(pending)
+      expect(events).toHaveLength(eventsAtClose)
+      expect(runtime.billTimerCount).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shares one same-process owner for repositories targeting the same file', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-'))
     roots.push(root)
     const left = new JsonBillRetryRepository(root)
     const right = new JsonBillRetryRepository(root)
-    expect(right.initialize()).toBe(left.initialize())
-    await left.initialize()
+    await Promise.all([right.initialize(), left.initialize()])
     const state = createBillRetryState(bill(Date.now()), 'COMBINED')
     const [createdLeft, createdRight] = await Promise.all([
       left.compareAndSet(state, undefined),
@@ -397,7 +450,7 @@ describe('bill retry runtime persistence', () => {
     expect(JsonBillRetryRepository.ownerCount).toBe(before)
   })
 
-  it('keeps a loading owner until close and a new same-path initialize both cross the physical load barrier', async () => {
+  it('keeps a shared physical load independent from an aborted initialize caller', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-owner-loading-close-'))
     roots.push(root)
     let releaseLoad!: () => void
@@ -416,23 +469,23 @@ describe('bill retry runtime persistence', () => {
     try {
       const before = JsonBillRetryRepository.ownerCount
       const first = new JsonBillRetryRepository(root)
-      const firstInitializing = first.initialize()
-      expect(first.initialize()).toBe(firstInitializing)
+      const firstController = new AbortController()
+      const firstInitializing = first.initialize(firstController.signal)
       await loadStarted
 
+      const replacement = new JsonBillRetryRepository(root)
+      const replacementInitializing = replacement.initialize()
+      firstController.abort(new Error('first runtime stopped'))
       const closing = first.close()
       let closeSettled = false
       void closing.finally(() => { closeSettled = true })
       await Promise.resolve()
       expect(closeSettled).toBe(false)
-
-      const replacement = new JsonBillRetryRepository(root)
-      const replacementInitializing = replacement.initialize()
-      expect(replacementInitializing).toBe(firstInitializing)
       expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
 
       releaseLoad()
-      await Promise.all([firstInitializing, closing, replacementInitializing])
+      await expect(firstInitializing).rejects.toThrow(/stopped|abort|closed/i)
+      await Promise.all([closing, replacementInitializing])
       expect(load).toHaveBeenCalledTimes(1)
       expect(JsonBillRetryRepository.ownerCount).toBe(before + 1)
 
