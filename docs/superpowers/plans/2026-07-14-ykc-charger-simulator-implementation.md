@@ -758,6 +758,15 @@ git commit -m "feat: add scenarios and protocol exports"
 
 After Task 11 is complete and before Task 12 starts, pause implementation and ask the user to confirm the UI technology/component selection, visual direction, and key page layouts. Do not implement renderer UI code until the user confirms this gate.
 
+> **BLOCKED:** Tasks 12-15 below predate the reviewed UI supplement at
+> `docs/superpowers/specs/2026-07-17-ykc-simulator-ui-design.md` and must not be
+> executed as written. After the user approves that supplement, rewrite Tasks
+> 12-15 with `superpowers:writing-plans`. The replacement must first cover UI
+> design section 13.1: rated pile power and `0x52` limiting, platform-setting
+> runtime handlers and replies, controlled manual bill resend, shared fault
+> command validation, the four-value speed contract, and explicit BMS action
+> mappings. Renderer tasks must depend on those tested domain/service changes.
+
 ### Task 12: Build Secure Electron Shell And Typed IPC
 
 **Files:**
