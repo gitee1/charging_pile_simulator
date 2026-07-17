@@ -76,6 +76,7 @@ export interface PileRuntimeOptions {
   readonly scenarioController?: ScenarioRunner
   readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
   readonly eventLog?: Pick<SessionLog, 'appendBusinessEvent'>
+  readonly shutdownTimeoutMs?: number
   readonly onStarted?: (runtime: PileRuntime) => void
   readonly onStopped?: (runtime: PileRuntime) => void
 }
@@ -109,6 +110,7 @@ export class PileRuntime {
   private readonly settlementPersistenceFlights = new Map<string, Promise<void>>()
   private readonly runtimeOperationFlights = new Set<Promise<unknown>>()
   private readonly frameLogFlights = new Set<Promise<void>>()
+  private readonly frameLogFailures: Error[] = []
   private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
   private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
   private readonly scenarioStopTransactions = new Map<GunCode, string>()
@@ -125,6 +127,7 @@ export class PileRuntime {
   private onlineRecoveryFlight?: Promise<void>
   private lastSnapshotAt = 0
   private _billingModelValid = false
+  private readonly shutdownTimeoutMs: number
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
     this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
@@ -164,7 +167,11 @@ export class PileRuntime {
       crc: event.crc === 'valid' ? 'VALID' : event.crc === 'invalid' ? 'INVALID' : 'NOT_CHECKED',
       hex: event.rawHex,
       sensitiveRanges: sensitiveRangesForFrame(event.type ?? null, event.rawHex),
-    })).then(() => undefined)
+    })).then(() => undefined).catch((error: unknown) => {
+      const failure = error instanceof Error ? error : new Error(String(error))
+      this.frameLogFailures.push(failure)
+      this.logError(new Error(`frame-log-failed: ${failure.message}`, { cause: failure }))
+    })
     this.frameLogFlights.add(frameFlight)
     void frameFlight.finally(() => this.frameLogFlights.delete(frameFlight)).catch(() => undefined)
   }
@@ -181,6 +188,9 @@ export class PileRuntime {
     if (!Number.isInteger(this.protocolEventLimit) || this.protocolEventLimit < 1) {
       throw new RangeError('Protocol event limit must be a positive integer')
     }
+    this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 30_000
+    if (!Number.isSafeInteger(this.shutdownTimeoutMs) || this.shutdownTimeoutMs < 1)
+      throw new RangeError('Shutdown timeout must be a positive safe integer')
     this.billRepository = options.billRetryRepository ?? new InMemoryBillRetryRepository()
     this.transport = options.transport ?? new TcpClient({
       host: options.host ?? '127.0.0.1',
@@ -203,6 +213,7 @@ export class PileRuntime {
         billingSpeed: options.billingSpeed,
         batteryCapacityWh: options.batteryCapacityWh,
         scheduler: this.scheduler,
+        settlementTimeoutMs: this.shutdownTimeoutMs,
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
         send: (message) => this.send(gunCode, message),
         sendBatch: (messages) => this.sendBatch(gunCode, messages),
@@ -290,15 +301,30 @@ export class PileRuntime {
       } catch (error) {
         failures.push(error)
       }
-      const persistenceResults = await Promise.allSettled([
+      const ownedFlights = [
         ...(this.disconnectSettlementFlight ? [this.disconnectSettlementFlight] : []),
         ...this.settlementPersistenceFlights.values(),
         ...this.runtimeOperationFlights,
         ...this.frameLogFlights,
-      ])
-      failures.push(...persistenceResults
-        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-        .map(({ reason }) => reason))
+      ]
+      let timeoutHandle: unknown
+      const timeout = new Promise<'TIMEOUT'>((resolve) => {
+        timeoutHandle = this.scheduler.set(() => resolve('TIMEOUT'), this.shutdownTimeoutMs)
+      })
+      const persistenceResults = await Promise.race([Promise.allSettled(ownedFlights), timeout])
+      this.scheduler.clear(timeoutHandle)
+      if (persistenceResults === 'TIMEOUT') {
+        failures.push(new Error(`Pile runtime shutdown timed out after ${this.shutdownTimeoutMs}ms`))
+        this.settlementPersistenceFlights.clear()
+        this.runtimeOperationFlights.clear()
+        this.frameLogFlights.clear()
+      } else {
+        failures.push(...persistenceResults
+          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+          .map(({ reason }) => reason))
+      }
+      failures.push(...this.frameLogFailures)
+      this.frameLogFailures.length = 0
       this.clearRuntimeTimers()
       try {
         await this.billRepository.close?.()

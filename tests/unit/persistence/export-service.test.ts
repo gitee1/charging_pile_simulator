@@ -14,10 +14,14 @@ describe('ExportService', () => {
     const root = await temporaryRoot()
     const log = await SessionLog.open({ dataRoot: root })
     await log.appendBusinessEvent({ timestamp: 1, kind: 'auth', card: '1234567890', vin: 'LTESTVIN123456789' })
+    const frameHex = `${'00'.repeat(16)}${'31'.repeat(8)}${'00'.repeat(16)}${'41'.repeat(17)}${'00'.repeat(3)}`
     await log.appendFrameEvent({
       timestamp: 2, pileId: 'p1', gunId: '01', direction: 'IN', sequence: 1, type: 0x31, parseResult: 'OK', crc: 'VALID',
-      hex: '6830313233343536373839aa',
-      sensitiveRanges: [{ offset: 1, length: 10, kind: 'CARD' }],
+      hex: frameHex,
+      sensitiveRanges: [
+        { offset: 16, length: 8, kind: 'CARD' },
+        { offset: 40, length: 17, kind: 'VIN' },
+      ],
     })
     const output = path.join(root, redactSensitive ? 'redacted' : 'plain')
     const service = new ExportService(log)
@@ -40,9 +44,9 @@ describe('ExportService', () => {
     const frames = await readFile(path.join(output, 'frames.txt'), 'utf8')
     expect(frames).toContain('IN seq=1 type=0x31 parse=OK crc=VALID')
     if (redactSensitive) {
-      expect(frames).toContain('hex=68********************aa')
-      expect(frames).not.toContain('30313233343536373839')
-    } else expect(frames).toContain('hex=6830313233343536373839aa')
+      expect(frames).not.toContain('31'.repeat(8))
+      expect(frames).not.toContain('41'.repeat(17))
+    } else expect(frames).toContain(`hex=${frameHex}`)
     await log.close()
   })
 
@@ -72,6 +76,23 @@ describe('ExportService', () => {
       destination: path.join(root, 'blocked-unknown'), redactSensitive: true,
       config: {}, orders: [],
     })).rejects.toThrow(/sensitive|malformed|metadata/i)
+    await log.close()
+  })
+
+  it('fails closed for an unknown parsed frame instead of exporting its body unchanged', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-export-unknown-parsed-frame-'))
+    const log = await SessionLog.open({ dataRoot: root })
+    const sensitiveHex = '31323334353637383930'
+    await log.appendFrameEvent({
+      timestamp: 1, pileId: '10000000000001', gunId: '02', direction: 'OUT',
+      sequence: 7, type: 0x99, parseResult: 'OK', crc: 'VALID',
+      hex: `680499${sensitiveHex}${'00'.repeat(16)}`,
+    })
+    const destination = path.join(root, 'blocked-unknown-parsed')
+    await expect(new ExportService(log).exportBundle({
+      destination, redactSensitive: true, config: {}, orders: [],
+    })).rejects.toThrow(/unknown|allowlist|sensitive/i)
+    await expect(readFile(path.join(destination, 'frames.txt'), 'utf8')).rejects.toThrow()
     await log.close()
   })
 })

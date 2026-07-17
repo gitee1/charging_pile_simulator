@@ -1,7 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import type { SessionLog } from './session-log'
+import { MessageType } from '../../core/protocol/messages'
+import { sensitiveRangesForFrame, type SessionLog } from './session-log'
 
 export interface ExportBundleOptions {
   readonly destination: string
@@ -62,13 +63,37 @@ function toFrames(frames: Record<string, unknown>[], redactSensitive: boolean): 
   return frames.map((frame) => {
     if (redactSensitive && (frame.type === null || frame.parseResult !== 'OK'))
       throw new Error('Unknown or malformed frame cannot be safely included in a masked export')
-    if (redactSensitive && [0x15, 0x31, 0x32, 0x34, 0x3b].includes(Number(frame.type)) &&
-      (!Array.isArray(frame.sensitiveRanges) || frame.sensitiveRanges.length === 0))
-      throw new Error(`Sensitive frame 0x${Number(frame.type).toString(16)} lacks sensitive metadata`)
+    if (redactSensitive) assertMaskedFrameLayout(frame)
     const type = Number(frame.type).toString(16).padStart(2, '0')
     const hex = redactSensitive ? redactFrameHex(String(frame.hex), frame.sensitiveRanges) : frame.hex
     return `${frame.timestamp} ${frame.direction} seq=${frame.sequence} type=0x${type} parse=${frame.parseResult} crc=${frame.crc} hex=${hex}`
   }).join('\n') + (frames.length ? '\n' : '')
+}
+
+const SENSITIVE_FRAME_TYPES = new Set<number>([
+  MessageType.BMS_HANDSHAKE,
+  MessageType.PILE_START_REQUEST,
+  MessageType.PLATFORM_START_RESPONSE,
+  MessageType.REMOTE_START_REQUEST,
+  MessageType.TRANSACTION_RECORD,
+])
+const SAFE_FRAME_TYPES = new Set<number>(
+  Object.values(MessageType).filter((type) => !SENSITIVE_FRAME_TYPES.has(type)),
+)
+
+function assertMaskedFrameLayout(frame: Record<string, unknown>): void {
+  const type = Number(frame.type)
+  if (SAFE_FRAME_TYPES.has(type)) return
+  if (!SENSITIVE_FRAME_TYPES.has(type))
+    throw new Error(`Unknown frame type 0x${type.toString(16)} is not in the masked export allowlist`)
+  const expected = sensitiveRangesForFrame(type, String(frame.hex))
+  if (!expected || expected.length === 0 || !Array.isArray(frame.sensitiveRanges))
+    throw new Error(`Sensitive frame 0x${type.toString(16)} lacks complete sensitive metadata`)
+  const actual = frame.sensitiveRanges as Array<Record<string, unknown>>
+  const complete = expected.every((range) => actual.some((candidate) =>
+    candidate.offset === range.offset && candidate.length === range.length && candidate.kind === range.kind))
+  if (!complete)
+    throw new Error(`Sensitive frame 0x${type.toString(16)} lacks complete sensitive metadata`)
 }
 
 function redactFrameHex(hex: string, ranges: unknown): string {

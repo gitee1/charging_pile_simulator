@@ -13,7 +13,12 @@ import type {
 export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {
   private readonly runtimes = new Map<string, PileRuntime>()
 
-  register(runtime: PileRuntime): void { this.runtimes.set(runtime.options.pileCode, runtime) }
+  register(runtime: PileRuntime): void {
+    const existing = this.runtimes.get(runtime.options.pileCode)
+    if (existing && existing !== runtime)
+      throw new Error(`Pile code ${runtime.options.pileCode} is already registered`)
+    this.runtimes.set(runtime.options.pileCode, runtime)
+  }
   hasTarget(target: ScenarioTarget): boolean {
     const runtime = this.runtimes.get(target.pileId)
     return runtime?.guns.has(target.gunId as GunCode) ?? false

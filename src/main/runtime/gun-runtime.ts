@@ -53,6 +53,7 @@ export interface GunRuntimeOptions {
   readonly batteryCapacityWh?: bigint
   readonly scheduler?: RuntimeScheduler
   readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
+  readonly settlementTimeoutMs?: number
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -90,13 +91,18 @@ export class GunRuntime {
     readonly promise: Promise<void>
     readonly resolve: () => void
     readonly reject: (error: Error) => void
+    readonly timer: unknown
   }>()
+  private readonly settlementTimeoutMs: number
 
   constructor(private readonly options: GunRuntimeOptions) {
     this.scheduler = options.scheduler ?? {
       set: (callback, delayMs) => setTimeout(callback, delayMs),
       clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     }
+    this.settlementTimeoutMs = options.settlementTimeoutMs ?? 30_000
+    if (!Number.isSafeInteger(this.settlementTimeoutMs) || this.settlementTimeoutMs < 1)
+      throw new RangeError('Settlement timeout must be a positive safe integer')
     const scenario = safeScenarioParameters(options.scenarioParameters)
     this.liveScenario = scenario ? structuredClone(scenario) : undefined
     this.state = createInitialGunState({
@@ -121,6 +127,8 @@ export class GunRuntime {
     return this.state
   }
 
+  get settlementWaiterCount(): number { return this.settlementWaiters.size }
+
   startPeriodic(): void {
     if (this.running) return
     this.running = true
@@ -134,6 +142,12 @@ export class GunRuntime {
     this.stopPeriodic()
     for (const timer of this.domainTimers.values()) this.scheduler.clear(timer)
     this.domainTimers.clear()
+    const error = new Error('Gun runtime stopped before settlement completed')
+    for (const [transactionKey, waiter] of this.settlementWaiters) {
+      this.scheduler.clear(waiter.timer)
+      this.settlementWaiters.delete(transactionKey)
+      waiter.reject(error)
+    }
   }
 
   stopPeriodic(): void {
@@ -234,18 +248,23 @@ export class GunRuntime {
     const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
     if (!transactionKey || !['charging', 'settlement-pending'].includes(this.state.phase)) return false
     const waiter = this.settlementWaiter(transactionKey)
-    if (this.state.phase === 'charging') {
-      let accepted: boolean
-      try {
-        accepted = await this.dispatch({ type: 'stopCharging', now: this.now(), cause })
-      } catch {
-        await waiter.promise
-        return false
+    try {
+      if (this.state.phase === 'charging') {
+        const accepted = await Promise.race([
+          this.dispatch({ type: 'stopCharging', now: this.now(), cause }),
+          waiter.promise.then(() => true),
+        ])
+        if (!accepted) {
+          this.settleWaiter(transactionKey)
+          return false
+        }
       }
-      if (!accepted) return false
+      await waiter.promise
+      return true
+    } catch (error) {
+      this.settleWaiter(transactionKey, asError(error))
+      throw error
     }
-    await waiter.promise
-    return true
   }
 
   async sendRealtime(): Promise<void> {
@@ -518,12 +537,16 @@ export class GunRuntime {
     if (!attempt) return
     const clock = new ProtocolClock(() => attempt.createdAt)
     clock.enableTestOffset(attempt.clockOffsetMs)
+    const batteryCapacityDeciWh = this.lockedSessionScenario?.batteryCapacityDeciWh ??
+      this.scenarioParameters()?.batteryCapacityDeciWh
     this.billingEngine = new BillingEngine({
       attempt: clock.createStartAttempt(attempt.model),
       startSystemTimeMs: attempt.createdAt,
       meterStart4: attempt.snapshot.meterStart4,
-      batteryCapacityWh: this.lockedSessionScenario?.batteryCapacityWh ??
-        this.scenarioParameters()?.batteryCapacityWh ?? this.options.batteryCapacityWh ?? 100_000n,
+      ...(batteryCapacityDeciWh !== undefined
+        ? { batteryCapacityDeciWh }
+        : { batteryCapacityWh: this.options.batteryCapacityWh ?? 100_000n }
+      ),
       initialSocPercent: this.state.initialSocPercent,
     })
     this.billingAt = attempt.createdAt
@@ -601,9 +624,9 @@ export class GunRuntime {
   private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {
     if (!scenario || scenario.powerWatts <= 0n) return 0
     const target = Math.max(soc, scenario.targetSoc)
-    const capacityWh = this.lockedSessionScenario?.batteryCapacityWh ?? scenario.batteryCapacityWh
-    const remainingWh = capacityWh * BigInt(Math.max(0, target - soc)) / 100n
-    return Number((remainingWh * 60n + scenario.powerWatts - 1n) / scenario.powerWatts)
+    const capacityDeciWh = this.lockedSessionScenario?.batteryCapacityDeciWh ?? scenario.batteryCapacityDeciWh
+    const remainingDeciWh = capacityDeciWh * BigInt(Math.max(0, target - soc)) / 100n
+    return Number((remainingDeciWh * 6n + scenario.powerWatts - 1n) / scenario.powerWatts)
   }
 
   private settlementWaiter(transactionKey: string) {
@@ -612,7 +635,13 @@ export class GunRuntime {
     let resolve!: () => void
     let reject!: (error: Error) => void
     const promise = new Promise<void>((onResolve, onReject) => { resolve = onResolve; reject = onReject })
-    const waiter = { promise, resolve, reject }
+    const timer = this.scheduler.set(() => {
+      const current = this.settlementWaiters.get(transactionKey)
+      if (!current || current.timer !== timer) return
+      this.settlementWaiters.delete(transactionKey)
+      current.reject(new Error(`Settlement timed out after ${this.settlementTimeoutMs}ms`))
+    }, this.settlementTimeoutMs)
+    const waiter = { promise, resolve, reject, timer }
     this.settlementWaiters.set(transactionKey, waiter)
     return waiter
   }
@@ -621,6 +650,7 @@ export class GunRuntime {
     const waiter = this.settlementWaiters.get(transactionKey)
     if (!waiter) return
     this.settlementWaiters.delete(transactionKey)
+    this.scheduler.clear(waiter.timer)
     if (error) waiter.reject(error)
     else waiter.resolve()
   }
@@ -727,7 +757,7 @@ function sessionFieldsChanged(
   next: ScenarioRuntimeParameters,
 ): boolean {
   if (!locked) return false
-  return locked.initialSoc !== next.initialSoc || locked.batteryCapacityWh !== next.batteryCapacityWh ||
+  return locked.initialSoc !== next.initialSoc || locked.batteryCapacityDeciWh !== next.batteryCapacityDeciWh ||
     JSON.stringify(locked.bms?.handshake) !== JSON.stringify(next.bms?.handshake) ||
     JSON.stringify(locked.bms?.parameters) !== JSON.stringify(next.bms?.parameters)
 }

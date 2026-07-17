@@ -21,7 +21,7 @@ export interface ScenarioRuntimeParameters {
   readonly powerWatts: bigint
   readonly voltageTenths: bigint
   readonly currentTenths: bigint
-  readonly batteryCapacityWh: bigint
+  readonly batteryCapacityDeciWh: bigint
   readonly batteryTemperatureCelsius: number
   readonly realtimeReportIntervalSeconds: number
   readonly bmsReportIntervalSeconds?: number
@@ -71,7 +71,12 @@ export type ScenarioFault =
       }>>
     }
 
-type EndCondition = { readonly kind: 'SOC' | 'ENERGY' | 'AMOUNT' | 'DURATION'; readonly target: number; readonly autoStop: boolean }
+type EndCondition = {
+  readonly kind: 'SOC' | 'ENERGY' | 'AMOUNT' | 'DURATION'
+  readonly target: number
+  readonly exactTarget?: bigint
+  readonly autoStop: boolean
+}
 interface TargetState {
   stageIndex: number
   parameters: RunningParameters
@@ -144,12 +149,17 @@ const STAGES = {
   DC: ['DC_HANDSHAKE', 'DC_PARAMETERS', 'DC_CHARGING', 'DC_STOPPING', 'COMPLETE'],
 } as const
 const SPEEDS = new Set([1, 10, 60, 3600])
+const MAX_PLATFORM_RESPONSE_DELAY_MS = 300_000
 
 function targetKey(target: ScenarioTarget): string { return `${target.pileId}\u0000${target.gunId}` }
 function validateParameters(value: RunningParameters): RunningParameters {
-  if (![value.powerKw, value.batteryCapacityKwh, value.pricePerKwh].every((item) => Number.isFinite(item) && item >= 0))
-    throw new TypeError('Scenario parameters must be finite and non-negative')
-  if (value.batteryCapacityKwh <= 0 || value.initialSoc < 0 || value.initialSoc > 100)
+  const power = decimalToScaled(value.powerKw, 3)
+  const capacity = decimalToScaled(value.batteryCapacityKwh, 4)
+  const price = decimalToScaled(value.pricePerKwh, 4)
+  if (power > 999_999_999_999_999n || capacity > 9_999_999_999_999_999n ||
+    price > 9_999_999_999_999_999n)
+    throw new RangeError('Scenario parameter exceeds the 12-digit integer range')
+  if (capacity <= 0n || !Number.isInteger(value.initialSoc) || value.initialSoc < 0 || value.initialSoc > 100)
     throw new TypeError('Battery capacity and initial SOC are invalid')
   return { ...value }
 }
@@ -196,6 +206,9 @@ export class ScenarioRunner {
   async start(scope: ScenarioScope): Promise<void> {
     if (this.closed) throw new Error('Scenario runner is closed')
     const targets = this.resolveScope(scope)
+    const alreadyRunning = targets.find((target) => this.states.get(targetKey(target))?.stopped === false)
+    if (alreadyRunning)
+      throw new Error(`Scenario target is already running: ${alreadyRunning.pileId}/${alreadyRunning.gunId}`)
     for (const target of targets) {
       const parameters = this.scopedPending.get(targetKey(target)) ?? this.pending
       const scenario = this.scenarios.get(targetKey(target))
@@ -288,7 +301,7 @@ export class ScenarioRunner {
           : {
               ...state.runtimeParameters,
               powerWatts: decimalToScaled(nextParameters.powerKw, 3),
-              batteryCapacityWh: decimalToScaled(nextParameters.batteryCapacityKwh, 3),
+              batteryCapacityDeciWh: decimalToScaled(nextParameters.batteryCapacityKwh, 4),
               initialSoc: nextParameters.initialSoc,
             }
         if (!sameRuntimeParameters(state.runtimeParameters, parameters)) updates.push({ target, parameters })
@@ -352,10 +365,13 @@ export class ScenarioRunner {
       for (const target of this.targets) this.recordParameterChange(target, 'ALL_TARGETS')
       return
     }
-    for (const target of this.resolveScope(scope)) {
+    const updates = this.resolveScope(scope).map((target) => {
       const key = targetKey(target)
       const base = this.scopedPending.get(key) ?? this.states.get(key)?.parameters ?? this.pending
-      this.scopedPending.set(key, validateParameters({ ...base, ...parameters }))
+      return { target, key, parameters: validateParameters({ ...base, ...parameters }) }
+    })
+    for (const { target, key, parameters: next } of updates) {
+      this.scopedPending.set(key, next)
       this.recordParameterChange(target, scope.kind)
     }
   }
@@ -454,6 +470,7 @@ export class ScenarioRunner {
   async deleteTemplate(id: string): Promise<void> { await this.templateStore.delete(id) }
 
   async injectFault(scope: ScenarioScope, fault: ScenarioFault): Promise<void> {
+    validateScenarioFault(fault)
     for (const target of this.resolveScope(scope)) {
       const state = this.states.get(targetKey(target))
       if (!state) {
@@ -570,13 +587,13 @@ export class ScenarioRunner {
     switch (condition.kind) {
       case 'SOC': return (state.progress?.socPercent ?? this.soc(state)) >= condition.target
       case 'ENERGY': return state.progress
-        ? state.progress.totalEnergyTenThousandths >= decimalToScaled(condition.target, 4)
-        : state.energyWattMilliseconds >= decimalToScaled(condition.target, 4) * 360_000n
+        ? state.progress.totalEnergyTenThousandths >= (condition.exactTarget ?? decimalToScaled(condition.target, 4))
+        : state.energyWattMilliseconds >= (condition.exactTarget ?? decimalToScaled(condition.target, 4)) * 360_000n
       case 'AMOUNT': return state.progress
-        ? state.progress.totalAmountTenThousandths >= decimalToScaled(condition.target, 4)
-        : state.amountNumerator >= decimalToScaled(condition.target, 4) * 3_600_000_000n
+        ? state.progress.totalAmountTenThousandths >= (condition.exactTarget ?? decimalToScaled(condition.target, 4))
+        : state.amountNumerator >= (condition.exactTarget ?? decimalToScaled(condition.target, 4)) * 3_600_000_000n
       case 'DURATION': return (state.progress?.elapsedMilliseconds ?? state.elapsedMilliseconds) >=
-        decimalToScaled(condition.target, 0) * 1_000n
+        (condition.exactTarget ?? decimalToScaled(condition.target, 0) * 1_000n)
     }
   }
   private applyDeferredStartFailure(state: TargetState): void {
@@ -614,19 +631,25 @@ export class ScenarioRunner {
     })
   }
   private soc(state: TargetState): number {
-    const capacityWh = decimalToScaled(state.parameters.batteryCapacityKwh, 3)
-    const addedBasisPoints = capacityWh === 0n ? 0n : state.energyWattMilliseconds * 10_000n / (capacityWh * 3_600_000n)
+    const capacityDeciWh = decimalToScaled(state.parameters.batteryCapacityKwh, 4)
+    const addedBasisPoints = capacityDeciWh === 0n
+      ? 0n
+      : state.energyWattMilliseconds * 10_000n / (capacityDeciWh * 360_000n)
     return Math.min(100, state.parameters.initialSoc + Number(addedBasisPoints) / 100)
   }
   private recordParameterChange(target: ScenarioTarget, scope: string): void {
-    const result = this.options.eventLog?.appendBusinessEvent({
-      timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-parameters-updated', scope,
-      pileId: target.pileId, gunId: target.gunId, result: 'PENDING_NEXT_INTERVAL',
-    })
-    if (result && typeof (result as PromiseLike<void>).then === 'function') {
-      const flight = Promise.resolve(result)
-      this.eventFlights.add(flight)
-      void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
+    try {
+      const result = this.options.eventLog?.appendBusinessEvent({
+        timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-parameters-updated', scope,
+        pileId: target.pileId, gunId: target.gunId, result: 'PENDING_NEXT_INTERVAL',
+      })
+      if (result && typeof (result as PromiseLike<void>).then === 'function') {
+        const flight = Promise.resolve(result).catch(() => undefined)
+        this.eventFlights.add(flight)
+        void flight.finally(() => this.eventFlights.delete(flight)).catch(() => undefined)
+      }
+    } catch {
+      // A diagnostic observer cannot prevent a validated parameter update.
     }
   }
 
@@ -636,10 +659,28 @@ export class ScenarioRunner {
     const timer = this.scheduler.set(() => {
       if (this.timer !== timer) return
       this.timer = undefined
-      this.advanceInterval(1_000)
-      this.scheduleTick()
+      try {
+        this.advanceInterval(1_000)
+      } catch (error) {
+        this.recordTickFailure(error)
+      } finally {
+        this.scheduleTick()
+      }
     }, 1_000)
     this.timer = timer
+  }
+
+  private recordTickFailure(error: unknown): void {
+    try {
+      const result = this.options.eventLog?.appendBusinessEvent({
+        timestamp: this.options.now?.() ?? Date.now(), kind: 'scenario-tick-failed',
+        result: 'RETRY_NEXT_INTERVAL', error: asError(error).message,
+      })
+      if (result && typeof (result as PromiseLike<void>).then === 'function')
+        void Promise.resolve(result).catch(() => undefined)
+    } catch {
+      // Tick recovery must continue even when its diagnostic observer fails.
+    }
   }
 
   private clearTimer(): void {
@@ -712,7 +753,7 @@ function runtimeParametersFromScenario(scenario: Scenario): ScenarioRuntimeParam
     powerWatts: decimalToScaled(scenario.powerKw, 3),
     voltageTenths: decimalToScaled(scenario.voltageV, 1),
     currentTenths: decimalToScaled(scenario.currentA, 1),
-    batteryCapacityWh: decimalToScaled(scenario.batteryCapacityKwh, 3),
+    batteryCapacityDeciWh: decimalToScaled(scenario.batteryCapacityKwh, 4),
     batteryTemperatureCelsius: scenario.batteryTemperatureCelsius,
     realtimeReportIntervalSeconds: scenario.realtimeReportIntervalSeconds,
     bmsReportIntervalSeconds: scenario.bms?.bmsReportIntervalSeconds,
@@ -732,11 +773,25 @@ function sumBuckets(
 
 function scenarioEndCondition(scenario?: Scenario): EndCondition | undefined {
   if (!scenario || scenario.endCondition === 'NONE') return undefined
-  return { kind: scenario.endCondition, target: Number(scenario.endTarget), autoStop: true }
+  if (scenario.endCondition === 'SOC')
+    return { kind: 'SOC', target: scenario.targetSoc, autoStop: true }
+  if (scenario.endCondition === 'DURATION')
+    return { kind: 'DURATION', target: 0, exactTarget: BigInt(scenario.endTarget) * 1_000n, autoStop: true }
+  return {
+    kind: scenario.endCondition,
+    target: 0,
+    exactTarget: decimalToScaled(scenario.endTarget, 4),
+    autoStop: true,
+  }
 }
 
 function isTransportFault(fault: ScenarioFault): fault is TransportFault {
   return ['CRC_CORRUPTION', 'SPLIT_WRITE', 'MERGE_FRAME', 'OMIT_HEARTBEAT', 'PLATFORM_RESPONSE_DELAY'].includes(fault.type)
+}
+function validateScenarioFault(fault: ScenarioFault): void {
+  if (fault.type === 'PLATFORM_RESPONSE_DELAY' &&
+    (!Number.isSafeInteger(fault.delayMs) || fault.delayMs < 0 || fault.delayMs > MAX_PLATFORM_RESPONSE_DELAY_MS))
+    throw new RangeError(`Platform response delay must be from 0 to ${MAX_PLATFORM_RESPONSE_DELAY_MS}ms`)
 }
 function transportFaultMatches(fault: TransportFault, context: TransportWriteContext): boolean {
   if (fault.type === 'OMIT_HEARTBEAT') return context.type === 0x03
@@ -761,13 +816,17 @@ export interface TransportBatchFrame {
 export class TransportFaultAdapter {
   private saved?: TransportFault
   private closed = false
+  private readonly lifecycle = new AbortController()
   constructor(private readonly write: (
     chunk: Buffer,
     signal?: AbortSignal,
     context?: TransportWriteContext | readonly TransportWriteContext[],
   ) => Promise<void>) {}
   get savedFault(): TransportFault | undefined { return this.saved ? structuredClone(this.saved) : undefined }
-  setSavedFault(fault?: TransportFault): void { this.saved = fault ? structuredClone(fault) : undefined }
+  setSavedFault(fault?: TransportFault): void {
+    if (fault) validateScenarioFault(fault)
+    this.saved = fault ? structuredClone(fault) : undefined
+  }
 
   async send(
     validFrame: Buffer,
@@ -779,12 +838,13 @@ export class TransportFaultAdapter {
     if (signal?.aborted) throw new Error('Transport write aborted')
     if (!Buffer.isBuffer(validFrame)) throw new TypeError('Transport adapter requires encoded bytes')
     const fault = oneShotOverride ?? this.saved
+    if (fault) validateScenarioFault(fault)
     if (fault && !transportFaultMatches(fault, context)) {
       await this.write(Buffer.from(validFrame), signal, context)
       return
     }
     if (fault?.type === 'OMIT_HEARTBEAT') return
-    if (fault?.type === 'PLATFORM_RESPONSE_DELAY') await new Promise((resolve) => setTimeout(resolve, fault.delayMs))
+    if (fault?.type === 'PLATFORM_RESPONSE_DELAY') await this.delay(fault.delayMs, signal)
     const wire = Buffer.from(validFrame)
     if (fault?.type === 'MERGE_FRAME') {
       await this.write(wire, signal, context)
@@ -829,10 +889,35 @@ export class TransportFaultAdapter {
   async flushPending(): Promise<void> {}
 
   close(error = new Error('Transport fault adapter closed')): void {
-    void error
     if (this.closed) return
     this.closed = true
+    this.lifecycle.abort(error)
   }
+
+  private delay(delayMs: number, callerSignal?: AbortSignal): Promise<void> {
+    const lifecycleSignal = this.lifecycle.signal
+    if (this.closed || lifecycleSignal.aborted)
+      return Promise.reject(abortReason(lifecycleSignal, 'Transport fault adapter is closed'))
+    if (callerSignal?.aborted)
+      return Promise.reject(abortReason(callerSignal, 'Transport write aborted'))
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        lifecycleSignal.removeEventListener('abort', onLifecycleAbort)
+        callerSignal?.removeEventListener('abort', onCallerAbort)
+      }
+      const finish = (): void => { cleanup(); resolve() }
+      const onLifecycleAbort = (): void => { cleanup(); reject(abortReason(lifecycleSignal, 'Transport fault adapter closed')) }
+      const onCallerAbort = (): void => { cleanup(); reject(abortReason(callerSignal, 'Transport write aborted')) }
+      const timer = setTimeout(finish, delayMs)
+      lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true })
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+    })
+  }
+}
+
+function abortReason(signal: AbortSignal | undefined, fallback: string): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error(fallback)
 }
 
 function cloneBillRecord(bill: BillRecord): BillRecord {
@@ -852,7 +937,7 @@ function asError(value: unknown): Error { return value instanceof Error ? value 
 function sameRuntimeParameters(a: ScenarioRuntimeParameters, b: ScenarioRuntimeParameters): boolean {
   return a.powerMode === b.powerMode && a.powerWatts === b.powerWatts &&
     a.voltageTenths === b.voltageTenths && a.currentTenths === b.currentTenths &&
-    a.batteryCapacityWh === b.batteryCapacityWh &&
+    a.batteryCapacityDeciWh === b.batteryCapacityDeciWh &&
     a.batteryTemperatureCelsius === b.batteryTemperatureCelsius &&
     a.realtimeReportIntervalSeconds === b.realtimeReportIntervalSeconds &&
     a.bmsReportIntervalSeconds === b.bmsReportIntervalSeconds &&

@@ -169,7 +169,7 @@ export class BillingEngine {
   private readonly model: Readonly<BillingModel>;
   private readonly startSystemTimeMs: number;
   private readonly meterStart4: bigint;
-  private readonly batteryCapacityWh: bigint;
+  private readonly batteryCapacityDeciWh: bigint;
   private readonly initialSocPercent: number;
   private previousSystemTimeMs: number;
   private readonly wattMilliseconds = emptyAccumulation();
@@ -178,7 +178,8 @@ export class BillingEngine {
     attempt: FrozenStartAttempt<BillingModel>;
     startSystemTimeMs: number;
     meterStart4: bigint;
-    batteryCapacityWh: bigint;
+    batteryCapacityWh?: bigint;
+    batteryCapacityDeciWh?: bigint;
     initialSocPercent: number;
   }) {
     validateSystemTime(input.startSystemTimeMs, "startSystemTimeMs");
@@ -200,12 +201,15 @@ export class BillingEngine {
       );
     }
     validateNonnegativeBigint(input.meterStart4, "meterStart4");
-    if (
-      typeof input.batteryCapacityWh !== "bigint" ||
-      input.batteryCapacityWh <= 0n
-    ) {
-      invalidBillingField("batteryCapacityWh", input.batteryCapacityWh);
-    }
+    const hasWh = input.batteryCapacityWh !== undefined;
+    const hasDeciWh = input.batteryCapacityDeciWh !== undefined;
+    if (hasWh === hasDeciWh)
+      invalidBillingField("batteryCapacity", { wh: input.batteryCapacityWh, deciWh: input.batteryCapacityDeciWh });
+    const batteryCapacityDeciWh = hasDeciWh
+      ? input.batteryCapacityDeciWh
+      : typeof input.batteryCapacityWh === "bigint" ? input.batteryCapacityWh * 10n : undefined;
+    if (typeof batteryCapacityDeciWh !== "bigint" || batteryCapacityDeciWh <= 0n)
+      invalidBillingField(hasDeciWh ? "batteryCapacityDeciWh" : "batteryCapacityWh", batteryCapacityDeciWh);
     if (
       !Number.isInteger(input.initialSocPercent) ||
       input.initialSocPercent < 0 ||
@@ -220,7 +224,7 @@ export class BillingEngine {
     this.startSystemTimeMs = input.startSystemTimeMs;
     this.previousSystemTimeMs = input.startSystemTimeMs;
     this.meterStart4 = input.meterStart4;
-    this.batteryCapacityWh = input.batteryCapacityWh;
+    this.batteryCapacityDeciWh = batteryCapacityDeciWh;
     this.initialSocPercent = input.initialSocPercent;
   }
 
@@ -319,7 +323,7 @@ export class BillingEngine {
       (sum, category) => sum + this.wattMilliseconds[category],
       0n,
     );
-    const capacityScale = 3_600_000n * this.batteryCapacityWh;
+    const capacityScale = 360_000n * this.batteryCapacityDeciWh;
     const socPercent = Number(
       new Fraction(
         BigInt(this.initialSocPercent) * capacityScale +

@@ -117,6 +117,31 @@ describe('Task11 production runtime integration', () => {
     }
   })
 
+  it('retains an early frame-log failure until stop while completing transport cleanup', async () => {
+    class CountingTransport extends Transport {
+      stops = 0
+      override async stop(): Promise<void> { this.stops += 1 }
+    }
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transport = new CountingTransport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      frameLog: { appendFrameEvent: async () => { throw new Error('frame disk write failed') } },
+    })
+    await runtime.start()
+    transport.emit('protocolFrame', {
+      at: 123, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+      sequence: 7, crc: 'valid', pileCode, gunCode,
+    })
+    await vi.waitFor(() => expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
+      direction: 'error', detail: expect.stringMatching(/frame-log-failed.*disk write failed/i),
+    })))
+
+    await expect(runtime.stop()).rejects.toThrow(/frame disk write failed/i)
+    expect(transport.stops).toBe(1)
+  })
+
   it('owns pile construction, scenario wiring, registry binding and teardown through the service API', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-service-factory-'))
     const services = await createTask11Services({ dataRoot: root })
@@ -137,6 +162,33 @@ describe('Task11 production runtime integration', () => {
     await runtime.start()
     await services.close()
     expect(runtime.guns.get(gunCode)?.snapshot().phase).toBe('idle')
+  })
+
+  it('rejects a second runtime with the same pile code without leaking the first runtime', async () => {
+    class CountingTransport extends Transport {
+      stops = 0
+      override async stop(): Promise<void> { this.stops += 1 }
+    }
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-duplicate-runtime-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    const firstTransport = new CountingTransport()
+    const first = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: firstTransport, scenarioController: runner,
+    })
+    await first.start()
+
+    expect(() => services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new CountingTransport(), scenarioController: runner,
+    })).toThrow(/duplicate|already registered|pile code/i)
+
+    await services.close()
+    expect(firstTransport.stops).toBe(1)
   })
 
   it('rejects an atomic runtime snapshot batch containing an unregistered target', async () => {
@@ -372,6 +424,111 @@ describe('Task11 production runtime integration', () => {
       expect(repository.list()[0]?.firstSentAt).toBeDefined()
       expect((await services.sessionLog.readLines('events')).some(({ kind }) => kind === 'scenario-stop-failed')).toBe(true)
     } finally { await services.close() }
+  })
+
+  it('cancels a pending settlement waiter when the gun stops', async () => {
+    vi.useFakeTimers()
+    class HangingBillTransport extends Transport {
+      override async writeActive(
+        type: number, body: Buffer, signal?: AbortSignal, fault?: ScenarioFault, context?: TransportWriteContext,
+      ): Promise<number> {
+        if (type === MessageType.TRANSACTION_RECORD) return new Promise<number>(() => undefined)
+        return super.writeActive(type, body, signal, fault, context)
+      }
+    }
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-cancel-settlement-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    runner.applyScenario((await services.scenarioStore.load('ac-normal'))!, { kind: 'CURRENT_GUN', target })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new HangingBillTransport(), scenarioController: runner, now: () => Date.now(), shutdownTimeoutMs: 100,
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: base })
+    await gun.dispatch({ type: 'remoteStart', now: base, request: {
+      transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+    } })
+    await gun.dispatch({ type: 'enterCharging', now: base })
+
+    const stop = runtime.stopScenarioTarget(gunCode, 'time-target')
+    await vi.advanceTimersByTimeAsync(0)
+    gun.stop()
+    const observed = Promise.race([
+      stop.then(() => 'RESOLVED', () => 'REJECTED'),
+      new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await observed).toBe('REJECTED')
+    expect((gun as unknown as { settlementWaiterCount?: number }).settlementWaiterCount).toBe(0)
+    const close = services.close().then(() => undefined, () => undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(100)
+    await close
+  })
+
+  it('closes services within the runtime deadline while an automatic settlement is pending', async () => {
+    vi.useFakeTimers()
+    class HangingBillTransport extends Transport {
+      stops = 0
+      override async stop(): Promise<void> { this.stops += 1 }
+      override async writeActive(
+        type: number, body: Buffer, signal?: AbortSignal, fault?: ScenarioFault, context?: TransportWriteContext,
+      ): Promise<number> {
+        if (type === MessageType.TRANSACTION_RECORD) return new Promise<number>(() => undefined)
+        return super.writeActive(type, body, signal, fault, context)
+      }
+    }
+    const base = Date.UTC(2026, 0, 1)
+    vi.setSystemTime(base)
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-bounded-close-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'AUTO', speed: 1 })
+    const scenario = (await services.scenarioStore.load('ac-normal'))!
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', endCondition: 'DURATION', endTarget: '1',
+      realtimeReportIntervalSeconds: 300,
+    }, { kind: 'CURRENT_GUN', target })
+    const transport = new HangingBillTransport()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport, scenarioController: runner, now: () => Date.now(), shutdownTimeoutMs: 100,
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: base })
+    await gun.dispatch({ type: 'remoteStart', now: base, request: {
+      transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000_000n,
+    } })
+    await gun.dispatch({ type: 'enterCharging', now: base })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    runner.nextStage(target)
+    vi.setSystemTime(base + 1_000)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(target).stage).toBe('AC_STOPPING')
+
+    const close = services.close()
+    await vi.advanceTimersByTimeAsync(0)
+    const observed = Promise.race([
+      close.then(() => 'RESOLVED', () => 'REJECTED'),
+      new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1_000)),
+    ])
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await observed).toBe('REJECTED')
+    expect(transport.stops).toBe(1)
+    expect(gun.settlementWaiterCount).toBe(0)
   })
 
   it.each([

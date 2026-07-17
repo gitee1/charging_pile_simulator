@@ -14,12 +14,16 @@ export async function createTask11Services(options: Task11ServicesOptions) {
   const sessionLog = await SessionLog.open({ dataRoot: options.dataRoot })
   const runtimePort = new ScenarioRuntimeRegistry()
   const runners = new Set<ScenarioRunner>()
+  const rollbackFlights = new Set<Promise<void>>()
+  let closing = false
   const createScenarioRunner = (runnerOptions: Omit<ScenarioRunnerOptions, 'runtimePort' | 'eventLog'>) => {
+    if (closing) throw new Error('Task 11 services are closing')
     const runner = new ScenarioRunner({ ...runnerOptions, runtimePort, eventLog: sessionLog })
     runners.add(runner)
     return runner
   }
   const createPileRuntime = (runtimeOptions: PileRuntimeOptions & { readonly scenarioController: ScenarioRunner }) => {
+    if (closing) throw new Error('Task 11 services are closing')
     const runtime = new PileRuntime({
       ...runtimeOptions,
       frameLog: sessionLog,
@@ -33,7 +37,14 @@ export async function createTask11Services(options: Task11ServicesOptions) {
         runtimeOptions.onStopped?.(stopped)
       },
     })
-    runtimePort.register(runtime)
+    try {
+      runtimePort.register(runtime)
+    } catch (error) {
+      const rollback = runtime.stop()
+      rollbackFlights.add(rollback)
+      void rollback.catch(() => undefined)
+      throw error
+    }
     return runtime
   }
   return {
@@ -44,13 +55,19 @@ export async function createTask11Services(options: Task11ServicesOptions) {
     createScenarioRunner,
     createPileRuntime,
     close: async () => {
+      closing = true
       const failures: unknown[] = []
+      try { await runtimePort.stopAll() } catch (error) { failures.push(error) }
+      const rollbackResults = await Promise.allSettled(rollbackFlights)
+      failures.push(...rollbackResults
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map(({ reason }) => reason))
+      rollbackFlights.clear()
       const runnerResults = await Promise.allSettled([...runners].map((runner) => runner.close()))
       failures.push(...runnerResults
         .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
         .map(({ reason }) => reason))
       runners.clear()
-      try { await runtimePort.stopAll() } catch (error) { failures.push(error) }
       try { await sessionLog.close() } catch (error) { failures.push(error) }
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'Task 11 services failed to close cleanly')

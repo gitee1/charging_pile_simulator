@@ -23,11 +23,89 @@ describe('ScenarioRunner', () => {
     expect(runner.scenarioFor(dc)).toEqual(dcScenario)
     expect(runner.runtimeParameters(dc)).toMatchObject({
       powerMode: 'VOLTAGE_CURRENT', powerWatts: 120_000n, voltageTenths: 7_500n,
-      currentTenths: 1_600n, batteryCapacityWh: 100_000n, batteryTemperatureCelsius: 30,
+      currentTenths: 1_600n, batteryCapacityDeciWh: 1_000_000n, batteryTemperatureCelsius: 30,
       realtimeReportIntervalSeconds: 15, bmsReportIntervalSeconds: 15,
       initialSoc: 20, targetSoc: 80, speed: 1,
     })
     expect(runner.runtimeParameters(dc).bms?.handshake.vin).toBe('SIMULATOR00000001')
+  })
+
+  it('accepts four-decimal battery capacity text without routing through a three-decimal parser', async () => {
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    expect(() => runner.applyScenario({
+      ...scenario, batteryCapacityKwh: '60.0000',
+    }, { kind: 'CURRENT_GUN', target: ac })).not.toThrow()
+    expect(runner.runtimeParameters(ac).batteryCapacityDeciWh).toBe(600_000n)
+
+    const precise = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    precise.applyScenario({
+      ...scenario, batteryCapacityKwh: '60.0001',
+    }, { kind: 'CURRENT_GUN', target: ac })
+    await precise.start({ kind: 'CURRENT_GUN', target: ac })
+    precise.nextStage(ac)
+    precise.advanceInterval(1_000)
+    expect(() => precise.snapshot(ac)).not.toThrow()
+    expect(precise.runtimeParameters(ac).batteryCapacityDeciWh).toBe(600_001n)
+  })
+
+  it('keeps a maximum four-decimal amount target exact without Number rounding', async () => {
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    let amount = 9_999_999_999_999_998n
+    const stopTarget = vi.fn(async () => true)
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 0n,
+          totalAmountTenThousandths: amount, socPercent: 20, elapsedMilliseconds: 0n,
+          capturedAt: 0,
+        }),
+        stopTarget,
+      },
+    })
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', endCondition: 'AMOUNT', endTarget: '999999999999.9999',
+    }, { kind: 'CURRENT_GUN', target: ac })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.nextStage(ac)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac).stage).toBe('AC_CHARGING')
+    amount = 9_999_999_999_999_999n
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac).stage).toBe('COMPLETE')
+    expect(stopTarget).toHaveBeenCalledOnce()
+  })
+
+  it('does not round a four-decimal amount target down through Number conversion', async () => {
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    const exactTarget = 9_999_999_999_990_003n
+    let amount = exactTarget - 1n
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 0n,
+          totalAmountTenThousandths: amount, socPercent: 20, elapsedMilliseconds: 0n,
+          capturedAt: 0,
+        }),
+        stopTarget: async () => true,
+      },
+    })
+    runner.applyScenario({
+      ...scenario, mode: 'AUTO', endCondition: 'AMOUNT', endTarget: '999999999999.0003',
+    }, { kind: 'CURRENT_GUN', target: ac })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.nextStage(ac)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac).stage).toBe('AC_CHARGING')
+    amount = exactTarget
+    runner.advanceInterval(1_000)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac).stage).toBe('COMPLETE')
   })
 
   it('accumulates energy and amount with BigInt fixed-point accounting', () => {
@@ -171,6 +249,46 @@ describe('ScenarioRunner', () => {
     expect(runner.snapshot(ac).parameters.powerKw).toBe(2)
   })
 
+  it('validates update precision and range before mutating pending parameters', () => {
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    const before = runner.pendingParameters
+    expect(() => runner.updateParameters({ powerKw: 0.0001 })).toThrow(/decimal|precision|places/i)
+    expect(() => runner.updateParameters({ powerKw: 1e21 })).toThrow(/decimal|range|value/i)
+    expect(() => runner.updateParameters({ batteryCapacityKwh: 1e-7 })).toThrow(/decimal|precision|value/i)
+    expect(runner.pendingParameters).toEqual(before)
+  })
+
+  it('contains automatic tick and diagnostic observer failures while reliably rescheduling', async () => {
+    const callbacks = new Map<number, () => void>()
+    let handle = 0
+    const scheduler = {
+      set: vi.fn((callback: () => void) => {
+        handle += 1
+        callbacks.set(handle, callback)
+        return handle
+      }),
+      clear: vi.fn((candidate: unknown) => callbacks.delete(candidate as number)),
+    }
+    const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1, scheduler,
+      eventLog: { appendBusinessEvent: () => { throw new Error('diagnostic observer failed') } },
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        applyScenarioSnapshots: () => { throw new Error('runtime publish failed') },
+      },
+    })
+    runner.applyScenario(scenario, { kind: 'CURRENT_GUN', target: ac })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    expect(() => runner.updateParameters({ powerKw: 22 }, { kind: 'CURRENT_GUN', target: ac })).not.toThrow()
+    const tick = callbacks.get(1)!
+    callbacks.delete(1)
+    expect(() => tick()).not.toThrow()
+    expect(callbacks.size).toBe(1)
+    expect(callbacks.has(2)).toBe(true)
+    await runner.close()
+  })
+
   it('publishes scoped parameter changes through the live runtime snapshot on the next interval', async () => {
     const scenario = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
     const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
@@ -247,6 +365,35 @@ describe('ScenarioRunner', () => {
     expect(runner.snapshot(ac)).toMatchObject({ stage: 'COMPLETE', stopped: true })
     expect(stopTarget).toHaveBeenCalledTimes(3)
     expect(events.filter(({ kind }) => kind === 'scenario-stop-failed')).toHaveLength(2)
+  })
+
+  it('rejects a repeated start until the previous settlement flight is observed', async () => {
+    let settle!: (value: boolean) => void
+    const settlement = new Promise<boolean>((resolve) => { settle = resolve })
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 1,
+      endCondition: { kind: 'DURATION', target: 1, autoStop: true },
+      runtimePort: {
+        applyFault: async () => 'APPLIED',
+        readProgress: () => ({
+          phase: 'charging', transactionId: '01', totalEnergyTenThousandths: 1n,
+          totalAmountTenThousandths: 1n, socPercent: 20, elapsedMilliseconds: 1_000n,
+          capturedAt: 1_000,
+        }),
+        stopTarget: async () => settlement,
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+
+    await expect(runner.start({ kind: 'CURRENT_GUN', target: ac })).rejects.toThrow(/already running|settlement/i)
+    settle(true)
+    await runner.flushEvents()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+    await expect(runner.start({ kind: 'CURRENT_GUN', target: ac })).resolves.toBeUndefined()
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_PREPARE', stopped: false })
   })
 
   it('surfaces an unacknowledged stop failure from close after cancelling its scheduler', async () => {
@@ -589,6 +736,29 @@ describe('TransportFaultAdapter', () => {
       await vi.advanceTimersByTimeAsync(1)
       await delayed
       expect(writes).toEqual([valid])
+    } finally { vi.useRealTimers() }
+  })
+
+  it('validates response delay bounds and aborts every pending delay on close', async () => {
+    vi.useFakeTimers()
+    try {
+      const writes: Buffer[] = []
+      const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+      const valid = Buffer.from('6804000102030000', 'hex')
+      expect(() => adapter.setSavedFault({
+        type: 'PLATFORM_RESPONSE_DELAY', delayMs: 300_001,
+      })).toThrow(/delay|maximum|range/i)
+      const pending = adapter.send(valid, { ...activeContext, role: 'RESPONSE' }, {
+        type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10_000,
+      })
+      const observed = Promise.race([
+        pending.then(() => 'RESOLVED', () => 'REJECTED'),
+        new Promise<'TIMED_OUT'>((resolve) => setTimeout(() => resolve('TIMED_OUT'), 1)),
+      ])
+      adapter.close(new Error('runtime closing'))
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await observed).toBe('REJECTED')
+      expect(writes).toEqual([])
     } finally { vi.useRealTimers() }
   })
 
