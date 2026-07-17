@@ -1007,6 +1007,22 @@ describe('charging and stop settlement', () => {
     })
   })
 
+  it('settles an injected BMS demand timeout with its protocol stop reason', () => {
+    const charging = startCharging(state({ pileType: 'DC' }), 'DC')
+    const now = at(4_000)
+    const stopped = reduceGun(charging, {
+      type: 'stopCharging',
+      now,
+      cause: 'bms-demand-timeout',
+      snapshot: meteredSnapshot(charging, now),
+    })
+
+    expect(
+      stopped.effects.find((effect) => effect.type === 'persistBill')?.bill.record
+        .stopReason,
+    ).toBe(0x5e)
+  })
+
   it.each(['AC', 'DC'] as const)('%s enters charging with required protocol frames', (pileType) => {
     let current = state({ pileType })
     current = reduceGun(current, { type: 'plugIn', now: at(1_000) }).state

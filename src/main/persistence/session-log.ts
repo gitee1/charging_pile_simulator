@@ -1,13 +1,17 @@
 import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
+import { z } from 'zod'
+
 export type LogStream = 'events' | 'frames'
 export interface BusinessLogEvent { readonly timestamp: number; readonly kind: string; readonly [key: string]: unknown }
 export interface FrameLogEvent {
   readonly timestamp: number
+  readonly pileId: string
+  readonly gunId: string
   readonly direction: 'IN' | 'OUT'
-  readonly sequence: number
-  readonly type: number
+  readonly sequence: number | null
+  readonly type: number | null
   readonly parseResult: string
   readonly crc: string
   readonly hex: string
@@ -29,6 +33,26 @@ export interface SessionLogScheduler {
   set(callback: () => void, delayMs: number): unknown
   clear(handle: unknown): void
 }
+
+const sensitiveRangeSchema = z.object({
+  offset: z.number().int().min(0), length: z.number().int().min(1), kind: z.enum(['CARD', 'VIN']),
+}).strict()
+export const frameLogEventSchema = z.object({
+  timestamp: z.number().int().nonnegative(), pileId: z.string().min(1), gunId: z.string().min(1),
+  direction: z.enum(['IN', 'OUT']), sequence: z.number().int().min(0).max(0xffff).nullable(),
+  type: z.number().int().min(0).max(0xff).nullable(), parseResult: z.enum(['OK', 'FRAME_ERROR', 'MESSAGE_ERROR']),
+  crc: z.enum(['VALID', 'INVALID', 'NOT_CHECKED']), hex: z.string().regex(/^(?:[0-9a-fA-F]{2})*$/),
+  sensitiveRanges: z.array(sensitiveRangeSchema).optional(),
+}).strict().superRefine((event, context) => {
+  const bytes = event.hex.length / 2
+  event.sensitiveRanges?.forEach((range, index) => {
+    if (range.offset + range.length > bytes)
+      context.addIssue({ code: 'custom', path: ['sensitiveRanges', index], message: 'Sensitive range exceeds frame bytes' })
+  })
+})
+const businessLogEventSchema = z.object({
+  timestamp: z.number().int().nonnegative(), kind: z.string().min(1),
+}).passthrough()
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 const DEFAULT_MAX_FILES = 10
@@ -79,9 +103,15 @@ export class SessionLog {
   }
 
   appendBusinessEvent(event: BusinessLogEvent | Record<string, unknown>): Promise<void> {
-    return this.append('events', event)
+    const parsed = businessLogEventSchema.safeParse(event)
+    if (!parsed.success) return Promise.reject(new TypeError(`Invalid business log event: ${parsed.error.message}`))
+    return this.append('events', parsed.data)
   }
-  appendFrameEvent(event: FrameLogEvent): Promise<void> { return this.append('frames', event) }
+  appendFrameEvent(event: FrameLogEvent): Promise<void> {
+    const parsed = frameLogEventSchema.safeParse(event)
+    if (!parsed.success) return Promise.reject(new TypeError(`Invalid frame log event: ${parsed.error.message}`))
+    return this.append('frames', parsed.data)
+  }
 
   currentFile(stream: LogStream): string | undefined { return this.current[stream] }
 
@@ -110,7 +140,12 @@ export class SessionLog {
     const records: Record<string, unknown>[] = []
     for (const name of names) {
       const text = await readFile(path.join(this.directory, path.basename(name)), 'utf8')
-      for (const line of text.split('\n')) if (line) records.push(JSON.parse(line) as Record<string, unknown>)
+      for (const line of text.split('\n')) if (line) {
+        const value = JSON.parse(line) as Record<string, unknown>
+        const parsed = stream === 'frames' ? frameLogEventSchema.safeParse(value) : businessLogEventSchema.safeParse(value)
+        if (!parsed.success) throw new TypeError(`Invalid ${stream === 'frames' ? 'frame' : 'business'} log in ${name}: ${parsed.error.message}`)
+        records.push(parsed.data as Record<string, unknown>)
+      }
     }
     return records
   }
@@ -194,4 +229,17 @@ export class SessionLog {
       excess -= 1
     }
   }
+}
+
+export function sensitiveRangesForFrame(type: number | null, hex: string): FrameLogEvent['sensitiveRanges'] {
+  const ranges = type === 0x31
+    ? [{ offset: 16, length: 8, kind: 'CARD' as const }, { offset: 40, length: 17, kind: 'VIN' as const }]
+    : type === 0x32 ? [{ offset: 30, length: 8, kind: 'CARD' as const }]
+      : type === 0x34 ? [{ offset: 30, length: 8, kind: 'CARD' as const }, { offset: 38, length: 8, kind: 'CARD' as const }]
+        : type === 0x3b ? [{ offset: 130, length: 17, kind: 'VIN' as const }, { offset: 156, length: 8, kind: 'CARD' as const }]
+          : type === 0x15 ? [{ offset: 54, length: 17, kind: 'VIN' as const }]
+            : undefined
+  if (!ranges) return undefined
+  const bytes = hex.length / 2
+  return ranges.filter((range) => range.offset + range.length <= bytes)
 }

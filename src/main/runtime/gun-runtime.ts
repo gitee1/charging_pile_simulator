@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { BillingEngine, type BillingSnapshot } from '../../core/billing/engine'
 import { ProtocolClock } from '../../core/billing/clock'
 import type { BillingModel } from '../../core/billing/model'
+import type { ScenarioRuntimeParameters } from './scenario-runner'
 import {
   createInitialGunState,
   reduceGun,
@@ -50,6 +51,7 @@ export interface GunRuntimeOptions {
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
   readonly scheduler?: RuntimeScheduler
+  readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -196,7 +198,9 @@ export class GunRuntime {
     if (this.periodicTimer !== undefined) this.scheduler.clear(this.periodicTimer)
     this.periodicGeneration += 1
     if (!this.running) return
-    const delay = this.cadenceCharging ? 15_000 : 300_000
+    const delay = this.cadenceCharging
+      ? (this.scenarioParameters()?.realtimeReportIntervalSeconds ?? 15) * 1_000
+      : 300_000
     const generation = this.periodicGeneration
     const timer = this.scheduler.set(() => {
       if (this.periodicTimer !== timer || generation !== this.periodicGeneration) return
@@ -388,7 +392,7 @@ export class GunRuntime {
       attempt: clock.createStartAttempt(attempt.model),
       startSystemTimeMs: attempt.createdAt,
       meterStart4: attempt.snapshot.meterStart4,
-      batteryCapacityWh: this.options.batteryCapacityWh ?? 100_000n,
+      batteryCapacityWh: this.scenarioParameters()?.batteryCapacityWh ?? this.options.batteryCapacityWh ?? 100_000n,
       initialSocPercent: this.state.initialSocPercent,
     })
     this.billingAt = attempt.createdAt
@@ -417,17 +421,21 @@ export class GunRuntime {
     if (at === this.billingAt) return
     this.billingEngine.advance({
       systemTimeMs: at,
-      powerWatts: this.options.chargingPowerWatts ?? 10_000n,
-      speed: this.options.billingSpeed ?? 1,
+      powerWatts: this.scenarioParameters()?.powerWatts ?? this.options.chargingPowerWatts ?? 10_000n,
+      speed: this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1,
     })
     this.billingAt = at
   }
 
   private bmsDemand(): BmsDemand {
+    const scenario = this.scenarioParameters()
+    const voltage = Number(scenario?.voltageTenths ?? 7_500n)
+    const current = Number(scenario?.currentTenths ?? 160n)
     return {
       transactionId: this.transactionId(), pileCode: this.options.pileCode, gunCode: this.options.gunCode,
-      requestedVoltageTenths: 7_500, requestedCurrentTenths: 160, chargingMode: 1,
-      measuredVoltageTenths: 7_500, measuredCurrentTenths: 160,
+      requestedVoltageTenths: voltage, requestedCurrentTenths: current,
+      chargingMode: scenario?.bms?.demand.chargingMode ?? 1,
+      measuredVoltageTenths: voltage, measuredCurrentTenths: current,
       maxCellVoltageHundredths: 420, maxCellVoltageGroup: 1, socPercent: 20,
       remainingMinutes: 60, chargerOutputVoltageTenths: 7_500,
       chargerOutputCurrentTenths: 160, chargedMinutes: 0,
@@ -435,13 +443,18 @@ export class GunRuntime {
   }
 
   private bmsInformation(): BmsInformation {
+    const temperature = this.scenarioParameters()?.batteryTemperatureCelsius ?? 30
     return {
       transactionId: this.transactionId(), pileCode: this.options.pileCode, gunCode: this.options.gunCode,
-      maxCellVoltageNumber: 1, maxBatteryTemperatureCelsius: 30, maxTemperaturePoint: 1,
-      minBatteryTemperatureCelsius: 25, minTemperaturePoint: 1, cellVoltageStatus: 0,
+      maxCellVoltageNumber: 1, maxBatteryTemperatureCelsius: temperature, maxTemperaturePoint: 1,
+      minBatteryTemperatureCelsius: temperature, minTemperaturePoint: 1, cellVoltageStatus: 0,
       socStatus: 0, chargingOvercurrentStatus: 0, batteryOvertemperatureStatus: 0,
       insulationStatus: 0, outputConnectorStatus: 0, chargingPermission: 0,
     }
+  }
+
+  private scenarioParameters(): ScenarioRuntimeParameters | undefined {
+    try { return this.options.scenarioParameters?.() } catch { return undefined }
   }
 }
 

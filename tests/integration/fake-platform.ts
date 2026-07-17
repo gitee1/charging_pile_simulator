@@ -23,6 +23,7 @@ export class FakePlatform {
   private readonly server: Server
   private readonly sockets = new Set<Socket>()
   readonly frames: ReceivedFrame[] = []
+  readonly rawChunks: Buffer[] = []
   autoLogin = true
   autoHeartbeat = true
   loginResult: 0 | 1 = 0
@@ -39,6 +40,7 @@ export class FakePlatform {
       socket.on('error', () => undefined)
       socket.on('close', () => this.sockets.delete(socket))
       socket.on('data', (chunk) => {
+        this.rawChunks.push(Buffer.from(chunk))
         for (const result of decoder.push(chunk)) {
           if (!result.ok) continue
           const received = { ...result.frame, socket }

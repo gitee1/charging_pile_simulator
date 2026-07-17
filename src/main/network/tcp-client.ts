@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { Socket } from 'node:net'
 
-import { encodeFrame, type DecodedFrame } from '../../core/protocol/frame'
+import { decodeFrame, encodeFrame, type DecodedFrame } from '../../core/protocol/frame'
 import {
   heartbeatRequestCodec,
   heartbeatResponseCodec,
@@ -14,6 +14,7 @@ import {
   type PileCode,
 } from '../../core/protocol/messages'
 import { FrameStreamDecoder } from '../../core/protocol/stream-decoder'
+import { TransportFaultAdapter, type TransportFault, type TransportWriteContext } from '../runtime/scenario-runner'
 
 export type TcpClientState =
   | 'disconnected'
@@ -109,6 +110,7 @@ export class TcpClient extends EventEmitter {
   private readonly reconnectDelaysMs: readonly number[]
   private readonly reconnectScheduler: ReconnectScheduler
   private _state: TcpClientState = 'disconnected'
+  private wireFaultAdapter?: TransportFaultAdapter
 
   constructor(readonly options: TcpClientOptions) {
     super()
@@ -161,6 +163,8 @@ export class TcpClient extends EventEmitter {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.wireFaultAdapter?.close(new Error('TCP client stopped'))
+    this.wireFaultAdapter = undefined
     this.lifecycle.abort()
     this.connectionLifecycle.abort()
     this.clearTimers()
@@ -180,13 +184,13 @@ export class TcpClient extends EventEmitter {
     this.rejectStartup(new Error('TCP client stopped'))
   }
 
-  writeActive(type: number, body: Buffer, signal?: AbortSignal): Promise<number> {
+  writeActive(type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<number> {
     const sequence = this.nextSequence()
-    return this.write(sequence, type, body, signal).then(() => sequence)
+    return this.write(sequence, type, body, signal, fault, context).then(() => sequence)
   }
 
-  writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal): Promise<void> {
-    return this.write(sequence, type, body, signal)
+  writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<void> {
+    return this.write(sequence, type, body, signal, fault, context)
   }
 
   private connect(recovery: boolean): void {
@@ -199,9 +203,11 @@ export class TcpClient extends EventEmitter {
     this.connectionLifecycle.abort()
     this.connectionLifecycle = new AbortController()
     const generation = ++this.connectionGeneration
+    const socket = new Socket()
+    this.wireFaultAdapter?.close(new Error('TCP connection replaced'))
+    this.wireFaultAdapter = new TransportFaultAdapter((chunk, signal) => this.writeWireChunk(socket, generation, chunk, signal))
     this.connectionIsRecovery = recovery
     this.setState(recovery ? 'recovering' : 'connecting')
-    const socket = new Socket()
     this.socket = socket
     const listeners: SocketListeners = {
       connect: () => void this.authenticate(socket),
@@ -368,7 +374,14 @@ export class TcpClient extends EventEmitter {
     }
   }
 
-  private write(sequence: number, type: number, body: Buffer, signal?: AbortSignal): Promise<void> {
+  private write(
+    sequence: number,
+    type: number,
+    body: Buffer,
+    signal?: AbortSignal,
+    fault?: TransportFault,
+    suppliedContext?: TransportWriteContext,
+  ): Promise<void> {
     const connectionSignal = this.connectionLifecycle.signal
     if (signal?.aborted || this.lifecycle.signal.aborted || connectionSignal.aborted) {
       return Promise.reject(new Error('Write aborted'))
@@ -378,7 +391,23 @@ export class TcpClient extends EventEmitter {
       return Promise.reject(new Error('TCP client is not writable'))
     }
     const wire = encodeFrame({ sequence, encryption: 0, type, body })
-    this.emitProtocolFrame({ direction: 'tx', raw: wire, crc: 'valid', sequence, type, body })
+    const identity = decodeFrameIdentity(type, body)
+    const context: TransportWriteContext = suppliedContext ?? {
+      pileId: identity.pileCode ?? this.options.pileCode,
+      gunId: identity.gunCode ?? this.options.gunCodes[0],
+      type,
+      role: 'ACTIVE',
+      sequence,
+    }
+    const adapter = this.wireFaultAdapter
+    if (!adapter) return Promise.reject(new Error('TCP wire adapter is unavailable'))
+    return adapter.send(wire, context, fault, signal)
+  }
+
+  private writeWireChunk(socket: Socket, generation: number, wire: Buffer, signal?: AbortSignal): Promise<void> {
+    if (this.socket !== socket || socket.destroyed || generation !== this.connectionGeneration)
+      return Promise.reject(new Error('TCP connection changed before wire write'))
+    const connectionSignal = this.connectionLifecycle.signal
     return new Promise<void>((resolve, reject) => {
       let settled = false
       const settle = (error?: Error): void => {
@@ -388,7 +417,16 @@ export class TcpClient extends EventEmitter {
         this.lifecycle.signal.removeEventListener('abort', onAbort)
         connectionSignal.removeEventListener('abort', onAbort)
         if (error) reject(error)
-        else resolve()
+        else {
+          let decoded: DecodedFrame | undefined
+          try { decoded = decodeFrame(wire) } catch { /* actual malformed chunks remain diagnosable */ }
+          this.emitProtocolFrame({
+            direction: 'tx', raw: wire, crc: decoded ? 'valid' : 'invalid',
+            sequence: decoded?.sequence, type: decoded?.type, body: decoded?.body,
+            error: decoded ? undefined : 'TRANSPORT_FAULT',
+          })
+          resolve()
+        }
       }
       const onAbort = (): void => settle(new Error('Write aborted'))
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -524,6 +562,8 @@ export class TcpClient extends EventEmitter {
   private terminateSocket(socket: Socket): void {
     if (this.socket !== socket) return
     this.socket = undefined
+    this.wireFaultAdapter?.close(new Error('TCP connection terminated'))
+    this.wireFaultAdapter = undefined
     this.connectionLifecycle.abort()
     this.clearConnectionTimers()
     this.detachSocket(socket)

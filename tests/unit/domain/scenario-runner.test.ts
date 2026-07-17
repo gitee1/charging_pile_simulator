@@ -8,12 +8,55 @@ import {
   TransportFaultAdapter,
   type ScenarioFault,
 } from '../../../src/main/runtime/scenario-runner'
+import { loadBundledDefaultScenarios } from '../../../src/main/persistence/default-scenarios'
 
 const ac = { pileId: 'ac-1', gunId: '01', pileType: 'AC' as const }
 const acPeer = { pileId: 'ac-1', gunId: '02', pileType: 'AC' as const }
 const dc = { pileId: 'dc-1', gunId: '01', pileType: 'DC' as const }
+const activeContext = { pileId: 'ac-1', gunId: '01', type: 0x13, role: 'ACTIVE' as const }
 
 describe('ScenarioRunner', () => {
+  it('maps the complete persisted Scenario contract into exact runtime parameters', async () => {
+    const [, dcScenario] = await loadBundledDefaultScenarios()
+    const runner = new ScenarioRunner({ targets: [dc], mode: 'AUTO', speed: 1 })
+    runner.applyScenario(dcScenario, { kind: 'CURRENT_GUN', target: dc })
+    expect(runner.scenarioFor(dc)).toEqual(dcScenario)
+    expect(runner.runtimeParameters(dc)).toMatchObject({
+      powerMode: 'VOLTAGE_CURRENT', powerWatts: 120_000n, voltageTenths: 7_500n,
+      currentTenths: 1_600n, batteryCapacityWh: 100_000n, batteryTemperatureCelsius: 30,
+      realtimeReportIntervalSeconds: 15, bmsReportIntervalSeconds: 15,
+      initialSoc: 20, targetSoc: 80, speed: 1,
+    })
+    expect(runner.runtimeParameters(dc).bms?.handshake.vin).toBe('SIMULATOR00000001')
+  })
+
+  it('accumulates energy and amount with BigInt fixed-point accounting', () => {
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'MANUAL', speed: 3600,
+      parameters: { powerKw: 0.1, batteryCapacityKwh: 100, initialSoc: 0, pricePerKwh: 0.2 },
+    })
+    runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.nextStage(ac)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({
+      energyTenThousandths: 1_000n, amountTenThousandths: 200n,
+      elapsedMilliseconds: 3_600_000n,
+    })
+  })
+
+  it('logs parameter changes with scope, each target and result', async () => {
+    const events: Record<string, unknown>[] = []
+    const runner = new ScenarioRunner({
+      targets: [ac, acPeer, dc], mode: 'MANUAL', speed: 1,
+      eventLog: { appendBusinessEvent: async (event) => { events.push(event) } },
+    })
+    runner.updateParameters({ powerKw: 22 }, { kind: 'ALL_SAME_TYPE', target: ac })
+    await runner.flushEvents()
+    expect(events).toEqual([
+      expect.objectContaining({ kind: 'scenario-parameters-updated', scope: 'ALL_SAME_TYPE', pileId: 'ac-1', gunId: '01', result: 'PENDING_NEXT_INTERVAL' }),
+      expect.objectContaining({ kind: 'scenario-parameters-updated', scope: 'ALL_SAME_TYPE', pileId: 'ac-1', gunId: '02', result: 'PENDING_NEXT_INTERVAL' }),
+    ])
+  })
   it('advances AC and DC through distinct automatic stages and supports manual single-step', () => {
     const automatic = new ScenarioRunner({ targets: [ac, dc], mode: 'AUTO', speed: 10 })
     automatic.start({ kind: 'CURRENT_GUN', target: ac })
@@ -32,6 +75,46 @@ describe('ScenarioRunner', () => {
     expect(manual.snapshot(dc).stage).toBe('DC_HANDSHAKE')
     manual.nextStage(dc)
     expect(manual.snapshot(dc).stage).toBe('DC_PARAMETERS')
+  })
+
+  it.each([
+    ['AC', ac, ['AC_PREPARE', 'AC_CHARGING', 'AC_STOPPING', 'COMPLETE']],
+    ['DC', dc, ['DC_HANDSHAKE', 'DC_PARAMETERS', 'DC_CHARGING', 'DC_STOPPING', 'COMPLETE']],
+  ] as const)('single-steps every manual stage for %s', async (_pileType, target, expected) => {
+    const runner = new ScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    await runner.start({ kind: 'CURRENT_GUN', target })
+    const actual = [runner.snapshot(target).stage]
+    while (!runner.snapshot(target).stopped) {
+      runner.nextStage(target)
+      actual.push(runner.snapshot(target).stage)
+    }
+    expect(actual).toEqual(expected)
+  })
+
+  it.each([
+    ['SOC', 1], ['ENERGY', 1], ['AMOUNT', 1], ['DURATION', 3_600],
+  ] as const)('advances %s target through stopping and complete', async (kind, targetValue) => {
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 3600,
+      parameters: { powerKw: 1, batteryCapacityKwh: 100, initialSoc: 0, pricePerKwh: 1 },
+      endCondition: { kind, target: targetValue, autoStop: true },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    runner.advanceInterval(1_000)
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_STOPPING', stopped: false })
+    runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'COMPLETE', stopped: true })
+  })
+
+  it('keeps NONE/no-auto-stop in charging after targets are exceeded', async () => {
+    const runner = new ScenarioRunner({
+      targets: [ac], mode: 'AUTO', speed: 3600,
+      parameters: { powerKw: 10, batteryCapacityKwh: 10, initialSoc: 0, pricePerKwh: 1 },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    for (let index = 0; index < 5; index += 1) runner.advanceInterval(1_000)
+    expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_CHARGING', stopped: false })
   })
 
   it.each([1, 10, 60, 3600])('accepts supported integer speed %i', (speed) => {
@@ -169,6 +252,23 @@ describe('ScenarioRunner', () => {
     expect(deferred.snapshot(dc)).toMatchObject({ stopped: true, failureReason: 'START_FAILURE' })
   })
 
+  it('queues faults per target before start and consumes them through the runtime port', async () => {
+    const effects: Array<{ target: typeof ac; fault: ScenarioFault }> = []
+    const events: Record<string, unknown>[] = []
+    const runner = new ScenarioRunner({
+      targets: [ac, acPeer], mode: 'MANUAL', speed: 1,
+      runtimePort: { applyFault: async (target, fault) => { effects.push({ target: target as typeof ac, fault }); return 'APPLIED' } },
+      eventLog: { appendBusinessEvent: async (event) => { events.push(event) } },
+    })
+    await runner.injectFault({ kind: 'CURRENT_GUN', target: ac }, { type: 'EMERGENCY_STOP' })
+    expect(effects).toEqual([])
+    expect(events.at(-1)).toMatchObject({ pileId: 'ac-1', gunId: '01', result: 'QUEUED' })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    expect(effects).toEqual([{ target: ac, fault: { type: 'EMERGENCY_STOP' } }])
+    expect(runner.snapshot(ac).stopped).toBe(true)
+    expect(events.at(-1)).toMatchObject({ pileId: 'ac-1', gunId: '01', result: 'APPLIED' })
+  })
+
   it('exposes executable BMS and bill fault effects', async () => {
     const runner = new ScenarioRunner({ targets: [dc], mode: 'MANUAL', speed: 1, now: () => 100 })
     runner.start({ kind: 'CURRENT_GUN', target: dc })
@@ -201,6 +301,47 @@ describe('ScenarioRunner', () => {
       await expect(delivery).resolves.toEqual([{ transactionId: 'tx' }])
     } finally { vi.useRealTimers() }
   })
+
+  it('transforms actual transaction records including every tariff bucket', async () => {
+    const runner = new ScenarioRunner({ targets: [ac], mode: 'MANUAL', speed: 1 })
+    await runner.start({ kind: 'CURRENT_GUN', target: ac })
+    const scope = { kind: 'CURRENT_GUN' as const, target: ac }
+    await runner.injectFault(scope, { type: 'DUPLICATE_BILL' })
+    await runner.injectFault(scope, { type: 'WRONG_TRANSACTION_ID', value: 'wrong-id' })
+    await runner.injectFault(scope, { type: 'WRONG_STOP_REASON', value: 0x40 })
+    await runner.injectFault(scope, {
+      type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 0, amount: 0,
+      buckets: {
+        sharp: { energyTenThousandths: '11', amountTenThousandths: '12' },
+        peak: { energyTenThousandths: '21', amountTenThousandths: '22' },
+        flat: { energyTenThousandths: '31', amountTenThousandths: '32' },
+        valley: { energyTenThousandths: '41', amountTenThousandths: '42' },
+      },
+    })
+    const bucket = { priceHundredThousandths: 1n, energyTenThousandths: 1n, lossEnergyTenThousandths: 0n, amountTenThousandths: 1n }
+    const bill = {
+      record: {
+        transactionId: Buffer.alloc(16, 1), pileCode: '10000000000001', gunCode: '01',
+        startTime: new Date(0), endTime: new Date(1), sharp: bucket, peak: bucket, flat: bucket, valley: bucket,
+        meterStartTenThousandths: 0n, meterEndTenThousandths: 104n,
+        totalEnergyTenThousandths: 4n, totalLossEnergyTenThousandths: 0n,
+        totalAmountTenThousandths: 4n, vin: '', transactionType: 1,
+        transactionTime: new Date(1), stopReason: 0x45, physicalCard: Buffer.alloc(8),
+      }, model: {}, clockOffsetMs: 0, createdAt: 1,
+    }
+    const transformed = await runner.prepareBillRecords(ac, bill as never)
+    expect(transformed).toHaveLength(2)
+    expect(transformed[0].record.transactionId).toHaveLength(16)
+    expect(transformed[0].record.transactionId).not.toEqual(bill.record.transactionId)
+    expect(transformed[0].record).toMatchObject({
+      stopReason: 0x40, totalEnergyTenThousandths: 104n, totalAmountTenThousandths: 108n,
+      sharp: { energyTenThousandths: 11n, amountTenThousandths: 12n },
+      peak: { energyTenThousandths: 21n, amountTenThousandths: 22n },
+      flat: { energyTenThousandths: 31n, amountTenThousandths: 32n },
+      valley: { energyTenThousandths: 41n, amountTenThousandths: 42n },
+    })
+    expect(transformed[1].record).toEqual(transformed[0].record)
+  })
 })
 
 describe('TransportFaultAdapter', () => {
@@ -209,11 +350,11 @@ describe('TransportFaultAdapter', () => {
     const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
     const valid = Buffer.from('6804000102030000', 'hex')
     adapter.setSavedFault({ type: 'SPLIT_WRITE', parts: 2 })
-    await adapter.send(valid, { type: 'CRC_CORRUPTION' })
+    await adapter.send(valid, activeContext, { type: 'CRC_CORRUPTION' })
     expect(Buffer.concat(writes)).not.toEqual(valid)
     expect(adapter.savedFault).toEqual({ type: 'SPLIT_WRITE', parts: 2 })
     writes.length = 0
-    await adapter.send(valid)
+    await adapter.send(valid, activeContext)
     expect(writes).toHaveLength(2)
     expect(Buffer.concat(writes)).toEqual(valid)
   })
@@ -224,9 +365,10 @@ describe('TransportFaultAdapter', () => {
     const first = Buffer.from('6804000102030000', 'hex')
     const second = Buffer.from('6804010102040000', 'hex')
     adapter.setSavedFault({ type: 'MERGE_FRAME' })
-    await adapter.send(first)
+    const firstSend = adapter.send(first, activeContext)
     expect(writes).toEqual([])
-    await adapter.send(second)
+    await adapter.send(second, activeContext)
+    await firstSend
     expect(writes).toEqual([Buffer.concat([first, second])])
   })
 
@@ -236,14 +378,41 @@ describe('TransportFaultAdapter', () => {
       const writes: Buffer[] = []
       const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
       const valid = Buffer.from('6804000102030000', 'hex')
-      await adapter.send(valid, { type: 'OMIT_HEARTBEAT' })
+      await adapter.send(valid, { ...activeContext, type: 0x03 }, { type: 'OMIT_HEARTBEAT' })
       expect(writes).toEqual([])
-      const delayed = adapter.send(valid, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 500 })
+      const delayed = adapter.send(valid, { ...activeContext, role: 'RESPONSE' }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 500 })
       await vi.advanceTimersByTimeAsync(499)
       expect(writes).toEqual([])
       await vi.advanceTimersByTimeAsync(1)
       await delayed
       expect(writes).toEqual([valid])
     } finally { vi.useRealTimers() }
+  })
+
+  it('does not apply contextual faults to unrelated messages', async () => {
+    const writes: Buffer[] = []
+    const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    const valid = Buffer.from('6804000102030000', 'hex')
+    await adapter.send(valid, activeContext, { type: 'OMIT_HEARTBEAT' })
+    await adapter.send(valid, activeContext, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10_000 })
+    expect(writes).toEqual([valid, valid])
+  })
+
+  it('rejects an unwritten merge on close and can explicitly flush it', async () => {
+    const writes: Buffer[] = []
+    const valid = Buffer.from('6804000102030000', 'hex')
+    const closing = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    closing.setSavedFault({ type: 'MERGE_FRAME' })
+    const pending = closing.send(valid, activeContext)
+    closing.close()
+    await expect(pending).rejects.toThrow(/closed/i)
+    expect(writes).toEqual([])
+
+    const flushing = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    flushing.setSavedFault({ type: 'MERGE_FRAME' })
+    const flushed = flushing.send(valid, activeContext)
+    await flushing.flushPending()
+    await expect(flushed).resolves.toBeUndefined()
+    expect(writes).toEqual([valid])
   })
 })

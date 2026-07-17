@@ -9,6 +9,7 @@ import {
   heartbeatRequestCodec,
   heartbeatResponseCodec,
 } from '../../src/core/protocol/messages'
+import { decodeFrame } from '../../src/core/protocol/frame'
 import { ActiveSequence, TcpClient, type TcpProtocolFrameEvent } from '../../src/main/network/tcp-client'
 import { FakePlatform } from './fake-platform'
 
@@ -143,6 +144,30 @@ describe('TCP login and heartbeat supervision', () => {
       { pileCode, gunCode: gunCodes[0], gunStatus: 0 },
       { pileCode, gunCode: gunCodes[1], gunStatus: 0 },
     ])
+  })
+
+  it('applies wire faults after encoding and rejects an unwritten merge on stop', async () => {
+    const platform = new FakePlatform()
+    platforms.push(platform)
+    const tcp = client(await platform.listen(), { heartbeatIntervalMs: 500 })
+    const events: TcpProtocolFrameEvent[] = []
+    tcp.on('protocolFrame', (event: TcpProtocolFrameEvent) => events.push(event))
+    await tcp.start()
+    await platform.waitForFrames(3)
+    platform.rawChunks.length = 0
+    await tcp.writeActive(0x13, Buffer.alloc(0), undefined, { type: 'CRC_CORRUPTION' }, {
+      pileId: pileCode, gunId: gunCodes[0], type: 0x13, role: 'ACTIVE',
+    })
+    await waitFor(() => platform.rawChunks.length > 0, 'corrupted wire')
+    expect(() => decodeFrame(platform.rawChunks.at(-1)!)).toThrow(/CRC/i)
+    expect(events).toContainEqual(expect.objectContaining({ direction: 'tx', crc: 'invalid', error: 'TRANSPORT_FAULT' }))
+
+    const pending = tcp.writeActive(0x13, Buffer.alloc(0), undefined, { type: 'MERGE_FRAME' }, {
+      pileId: pileCode, gunId: gunCodes[0], type: 0x13, role: 'ACTIVE',
+    })
+    const rejected = expect(pending).rejects.toThrow(/stopped|terminated/i)
+    await tcp.stop()
+    await rejected
   })
 
   it('shares one startup flight and can start again after stop without listener leaks', async () => {

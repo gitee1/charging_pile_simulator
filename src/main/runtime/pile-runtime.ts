@@ -10,6 +10,7 @@ import {
   type BillRetryStrategy,
 } from '../../core/domain/bill-retry'
 import type { BillRecord, GunFault } from '../../core/domain/gun-machine'
+import { remoteStartFailure, type RemoteStartFailure, type StartupFailure } from '../../core/domain/start-policy'
 import type { DecodedFrame } from '../../core/protocol/frame'
 import {
   billingModelRequestCodec,
@@ -33,13 +34,15 @@ import {
   type BillRetryRepository,
 } from '../persistence/bill-retry-repository'
 import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
+import type { ScenarioFault, ScenarioRunner, TransportFault, TransportWriteContext } from './scenario-runner'
+import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session-log'
 
 export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
   readonly protocolFrameEvents?: boolean
   start(): Promise<void>
   stop(): Promise<void>
-  writeActive(type: number, body: Buffer, signal?: AbortSignal): Promise<number>
-  writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal): Promise<void>
+  writeActive(type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<number>
+  writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<void>
   setPostLoginRecovery?(recovery: (signal: AbortSignal) => Promise<void>): void
 }
 
@@ -62,6 +65,8 @@ export interface PileRuntimeOptions {
   readonly protocolEventSink?: ProtocolEventSink
   readonly billRetryRepository?: BillRetryRepository
   readonly disconnectPolicy?: 'CONTINUE_LOCAL_CHARGING' | 'STOP_IMMEDIATELY'
+  readonly scenarioController?: ScenarioRunner
+  readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
 }
 
 export interface ProtocolEventSink {
@@ -92,6 +97,9 @@ export class PileRuntime {
   private readonly pendingSettlementBills = new Map<string, BillRetryState>()
   private readonly settlementPersistenceFlights = new Map<string, Promise<void>>()
   private readonly runtimeOperationFlights = new Set<Promise<unknown>>()
+  private readonly frameLogFlights = new Set<Promise<void>>()
+  private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
+  private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -133,6 +141,20 @@ export class PileRuntime {
       pileCode: event.pileCode,
       gunCode: event.gunCode,
     })
+    const frameFlight = Promise.resolve(this.options.frameLog?.appendFrameEvent({
+      timestamp: event.at,
+      pileId: event.pileCode ?? this.options.pileCode,
+      gunId: event.gunCode ?? this.options.gunCodes[0],
+      direction: event.direction === 'rx' ? 'IN' : 'OUT',
+      sequence: event.sequence ?? null,
+      type: event.type ?? null,
+      parseResult: event.error ? 'FRAME_ERROR' : 'OK',
+      crc: event.crc === 'valid' ? 'VALID' : event.crc === 'invalid' ? 'INVALID' : 'NOT_CHECKED',
+      hex: event.rawHex,
+      sensitiveRanges: sensitiveRangesForFrame(event.type ?? null, event.rawHex),
+    })).then(() => undefined)
+    this.frameLogFlights.add(frameFlight)
+    void frameFlight.finally(() => this.frameLogFlights.delete(frameFlight)).catch(() => undefined)
   }
 
   constructor(readonly options: PileRuntimeOptions) {
@@ -169,9 +191,10 @@ export class PileRuntime {
         billingSpeed: options.billingSpeed,
         batteryCapacityWh: options.batteryCapacityWh,
         scheduler: this.scheduler,
-        send: (message) => this.send(message),
+        scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
+        send: (message) => this.send(gunCode, message),
         respond: (sequence, message) => this.writeResponse(sequence, message),
-        onBill: (bill) => this.persistAndSendBill(bill),
+        onBill: (bill) => this.persistAndSendBill(gunCode, bill),
         onEvent: ({ event }) => this.recordEvent({
           at: event.at, direction: 'error', detail: `${event.kind}${event.detail ? `: ${event.detail}` : ''}`,
         }),
@@ -257,6 +280,7 @@ export class PileRuntime {
         ...(this.disconnectSettlementFlight ? [this.disconnectSettlementFlight] : []),
         ...this.settlementPersistenceFlights.values(),
         ...this.runtimeOperationFlights,
+        ...this.frameLogFlights,
       ])
       failures.push(...persistenceResults
         .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
@@ -344,6 +368,34 @@ export class PileRuntime {
 
   async clearFault(gunCode: GunCode): Promise<boolean> {
     return this.gun(gunCode).dispatch({ type: 'clearFault', now: this.now() })
+  }
+
+  async applyScenarioFault(gunId: string, fault: ScenarioFault): Promise<'APPLIED' | 'REJECTED'> {
+    const gun = this.guns.get(gunId as GunCode)
+    if (!gun) return 'REJECTED'
+    if (fault.type === 'EMERGENCY_STOP')
+      return await this.emergencyStop(gunId as GunCode) ? 'APPLIED' : 'REJECTED'
+    if (fault.type === 'START_FAILURE') {
+      const reason = fault.reason === 'number-mismatch' ? 'other' : (fault.reason ?? 'device-fault')
+      if (fault.timing === 'IMMEDIATE' && gun.gunState.phase === 'starting')
+        return await gun.dispatch({ type: 'startupFailed', now: this.now(), failure: reason }) ? 'APPLIED' : 'REJECTED'
+      const queue = this.scenarioStartFailures.get(gunId as GunCode) ?? []
+      queue.push(structuredClone(fault))
+      this.scenarioStartFailures.set(gunId as GunCode, queue)
+      return 'APPLIED'
+    }
+    if (fault.type === 'CHARGING_ABORT') {
+      if (['device-fault', 'module-fault', 'temperature', 'electronic-lock'].includes(fault.reason))
+        return await this.setFault(gunId as GunCode, fault.reason as GunFault) ? 'APPLIED' : 'REJECTED'
+      if (fault.reason === 'emergency-stop')
+        return await this.emergencyStop(gunId as GunCode) ? 'APPLIED' : 'REJECTED'
+      if (gun.gunState.phase === 'starting')
+        return await gun.dispatch({ type: 'startupFailed', now: this.now(), failure: fault.reason as StartupFailure }) ? 'APPLIED' : 'REJECTED'
+      if (gun.gunState.phase === 'charging' && isBmsTimeout(fault.reason))
+        return await gun.dispatch({ type: 'stopCharging', now: this.now(), cause: fault.reason }) ? 'APPLIED' : 'REJECTED'
+      return 'REJECTED'
+    }
+    return 'APPLIED'
   }
 
   snapshot(): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {
@@ -461,6 +513,24 @@ export class PileRuntime {
           return
         }
         const gun = this.matchGun(request.pileCode, request.gunCode)
+        const queuedFailure = this.scenarioStartFailures.get(request.gunCode)?.[0]
+        if (queuedFailure?.reason === 'number-mismatch') {
+          this.takeScenarioStartFailure(request.gunCode)
+          await this.writeResponse(frame.sequence, {
+            type: MessageType.REMOTE_START_RESPONSE,
+            body: { ...request, result: 0, failureReason: 1 },
+          })
+          return
+        }
+        if (queuedFailure?.reason && isRemoteStartFailure(queuedFailure.reason)) {
+          this.takeScenarioStartFailure(request.gunCode)
+          const policy = remoteStartFailure(queuedFailure.reason)
+          await this.writeResponse(frame.sequence, {
+            type: MessageType.REMOTE_START_RESPONSE,
+            body: { ...request, result: 0, failureReason: policy.failureReason },
+          })
+          return
+        }
         if (!this._billingModelValid) {
           await this.writeResponse(frame.sequence, {
             type: MessageType.REMOTE_START_RESPONSE,
@@ -469,6 +539,11 @@ export class PileRuntime {
           return
         }
         await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
+        const failure = this.takeScenarioStartFailure(request.gunCode)
+        if (failure) await gun.dispatch({
+          type: 'startupFailed', now: this.now(),
+          failure: failure.reason === 'number-mismatch' ? 'other' : (failure.reason ?? 'device-fault'),
+        })
         return
       }
       if (frame.type === MessageType.PLATFORM_START_RESPONSE) {
@@ -518,7 +593,7 @@ export class PileRuntime {
         this._billingModelValid = false
         if (!this.modelRequestOutstanding) {
           this.modelRequestOutstanding = true
-          await this.send({ type: MessageType.BILLING_MODEL_REQUEST, body: { pileCode: this.options.pileCode } })
+          await this.writeActiveRaw({ type: MessageType.BILLING_MODEL_REQUEST, body: { pileCode: this.options.pileCode } })
         }
       }
       return
@@ -564,7 +639,7 @@ export class PileRuntime {
     return this.options.now?.() ?? Date.now()
   }
 
-  private async send(message: PeriodicMessage | {
+  private async send(gunCode: GunCode, message: PeriodicMessage | {
     readonly type: typeof MessageType.BILLING_MODEL_VERIFY_REQUEST
     readonly body: Parameters<typeof billingModelVerifyRequestCodec.encode>[0]
   } | {
@@ -575,38 +650,66 @@ export class PileRuntime {
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
     if (message.type !== MessageType.TRANSACTION_RECORD) {
-      await this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage)
+      await this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage, undefined, gunCode)
       return
     }
     const transactionKey = message.body.transactionId.toString('hex')
+    const prepared = this.preparedScenarioBills.get(transactionKey)
+    if (prepared) this.preparedScenarioBills.delete(transactionKey)
+    const records = prepared ?? [{
+      record: message.body,
+      model: this.options.billingModel,
+      clockOffsetMs: 0,
+      createdAt: this.now(),
+    }]
     try {
-      await this.writeActiveRaw(message)
-      await this.advanceAndPersist(transactionKey, (state) => advanceBillRetry(state, {
-        type: 'writeSucceeded', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic',
-      }), generation)
+      for (const bill of records) {
+        const key = bill.record.transactionId.toString('hex')
+        await this.writeActiveRaw({ type: MessageType.TRANSACTION_RECORD, body: bill.record }, undefined, gunCode)
+        await this.advanceAndPersist(key, (state) => advanceBillRetry(state, {
+          type: 'writeSucceeded', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic',
+        }), generation)
+      }
     } catch (error) {
-      await this.advanceAndPersist(transactionKey, (state) => advanceBillRetry(state, {
-        type: 'writeFailed', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic', reason: String(error),
-      }), generation).catch((persistError: unknown) => this.logError(persistError))
+      for (const bill of records) {
+        const key = bill.record.transactionId.toString('hex')
+        await this.advanceAndPersist(key, (state) => advanceBillRetry(state, {
+          type: 'writeFailed', now: Math.max(this.now(), state.bill.createdAt), mode: 'automatic', reason: String(error),
+        }), generation).catch((persistError: unknown) => this.logError(persistError))
+      }
       throw error
     }
   }
 
   private async writeResponse(sequence: number, message: PeriodicMessage): Promise<void> {
     const codec = codecMap[message.type] as { encode(value: unknown): Buffer }
-    await this.transport.writeResponse(sequence, message.type, codec.encode(message.body))
+    const gunCode = 'gunCode' in message.body ? message.body.gunCode : this.options.gunCodes[0]
+    const target = this.scenarioTarget(gunCode)
+    const context: TransportWriteContext = {
+      pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'RESPONSE', sequence,
+    }
+    const fault = this.options.scenarioController?.takeTransportFault(target, context)
+    await this.transport.writeResponse(sequence, message.type, codec.encode(message.body), undefined, fault, context)
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
   }
 
-  private async persistAndSendBill(bill: BillRecord): Promise<void> {
-    const state = createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED')
-    this.pendingSettlementBills.set(state.transactionKey, state)
-    await this.runSettlementPersistence(state.transactionKey, async () => {
-      await this.billRepository.stageSettlement?.(state)
-      await this.commitStagedSettlement(state)
-    })
+  private async persistAndSendBill(gunCode: GunCode, bill: BillRecord): Promise<void> {
+    const originalKey = bill.record.transactionId.toString('hex')
+    const prepared = this.options.scenarioController
+      ? await this.options.scenarioController.prepareBillRecords(this.scenarioTarget(gunCode), bill)
+      : [bill]
+    this.preparedScenarioBills.set(originalKey, prepared)
+    const unique = new Map(prepared.map((candidate) => [candidate.record.transactionId.toString('hex'), candidate]))
+    for (const candidate of unique.values()) {
+      const state = createBillRetryState(candidate, this.options.billRetryStrategy ?? 'COMBINED')
+      this.pendingSettlementBills.set(state.transactionKey, state)
+      await this.runSettlementPersistence(state.transactionKey, async () => {
+        await this.billRepository.stageSettlement?.(state)
+        await this.commitStagedSettlement(state)
+      })
+    }
   }
 
   private async persistPendingSettlements(signal?: AbortSignal): Promise<void> {
@@ -701,13 +804,34 @@ export class PileRuntime {
     throw new Error(`Bill CAS conflict limit reached for ${transactionKey}`)
   }
 
-  private async writeActiveRaw(message: { readonly type: number; readonly body: unknown }, signal?: AbortSignal): Promise<void> {
+  private async writeActiveRaw(message: { readonly type: number; readonly body: unknown }, signal?: AbortSignal, explicitGunCode?: GunCode): Promise<void> {
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
-    const sequence = await this.transport.writeActive(message.type, codec.encode(message.body), signal)
+    const bodyGunCode = typeof message.body === 'object' && message.body !== null && 'gunCode' in message.body
+      ? (message.body as { gunCode: GunCode }).gunCode : undefined
+    const gunCode = explicitGunCode ?? bodyGunCode
+    if (gunCode && [MessageType.BMS_DEMAND, MessageType.BMS_INFORMATION].includes(message.type as never) &&
+      this.options.scenarioController?.shouldOmitBms(this.scenarioTarget(gunCode), this.now())) return
+    const target = this.scenarioTarget(gunCode ?? this.options.gunCodes[0])
+    const context: TransportWriteContext = {
+      pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'ACTIVE',
+    }
+    const fault = this.options.scenarioController?.takeTransportFault(target, context)
+    const sequence = await this.transport.writeActive(message.type, codec.encode(message.body), signal, fault, context)
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
+  }
+
+  private scenarioTarget(gunCode: GunCode) {
+    return { pileId: this.options.pileCode, gunId: gunCode, pileType: this.options.pileType }
+  }
+
+  private takeScenarioStartFailure(gunCode: GunCode) {
+    const queue = this.scenarioStartFailures.get(gunCode)
+    const failure = queue?.shift()
+    if (queue?.length === 0) this.scenarioStartFailures.delete(gunCode)
+    return failure
   }
 
   private bindListeners(): void {
@@ -799,4 +923,14 @@ export class PileRuntime {
 function sameBillRetryState(left: BillRetryState | undefined, right: BillRetryState): boolean {
   return left !== undefined &&
     JSON.stringify(serializeBillRetryState(left)) === JSON.stringify(serializeBillRetryState(right))
+}
+
+function isBmsTimeout(value: string): value is Extract<StartupFailure,
+  | 'bms-handshake-timeout' | 'bms-identification-timeout' | 'bms-parameters-timeout'
+  | 'bms-ready-timeout' | 'bms-status-timeout' | 'bms-demand-timeout' | 'bms-information-timeout'> {
+  return value.startsWith('bms-') && value.endsWith('-timeout')
+}
+
+function isRemoteStartFailure(value: string): value is RemoteStartFailure {
+  return ['unplugged', 'offline', 'device-fault', 'no-billing-model', 'already-charging'].includes(value)
 }

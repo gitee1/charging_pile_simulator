@@ -92,6 +92,13 @@ export type StopCause =
   | 'time-target'
   | 'platform-stop'
   | 'disconnect'
+  | 'bms-handshake-timeout'
+  | 'bms-identification-timeout'
+  | 'bms-parameters-timeout'
+  | 'bms-ready-timeout'
+  | 'bms-status-timeout'
+  | 'bms-demand-timeout'
+  | 'bms-information-timeout'
 
 export type SupportedMessage =
   | { type: typeof MessageType.PILE_START_REQUEST; body: PileStartRequest }
@@ -311,7 +318,30 @@ export const GUN_STOP_REASON = {
   'time-target': 0x44,
   'platform-stop': 0x40,
   disconnect: 0x83,
-} as const satisfies Readonly<Record<StopCause, StopReason>>
+} as const satisfies Readonly<
+  Record<Exclude<StopCause, ScenarioAbortStopCause>, StopReason>
+>
+
+type ScenarioAbortStopCause = Extract<StopCause, `bms-${string}-timeout`>
+
+const SCENARIO_ABORT_STOP_REASON = {
+  'bms-handshake-timeout': 0x59,
+  'bms-identification-timeout': 0x5a,
+  'bms-parameters-timeout': 0x5b,
+  'bms-ready-timeout': 0x5c,
+  'bms-status-timeout': 0x5d,
+  'bms-demand-timeout': 0x5e,
+  'bms-information-timeout': 0x5f,
+} as const satisfies Readonly<Record<ScenarioAbortStopCause, StopReason>>
+
+function stopReasonForCause(cause: StopCause): StopReason {
+  if (cause in SCENARIO_ABORT_STOP_REASON) {
+    return SCENARIO_ABORT_STOP_REASON[cause as ScenarioAbortStopCause]
+  }
+  return GUN_STOP_REASON[
+    cause as Exclude<StopCause, ScenarioAbortStopCause>
+  ]
+}
 
 const ABNORMAL_STOPS = new Set<StopCause>([
   'unplugged',
@@ -321,6 +351,13 @@ const ABNORMAL_STOPS = new Set<StopCause>([
   'temperature',
   'electronic-lock',
   'disconnect',
+  'bms-handshake-timeout',
+  'bms-identification-timeout',
+  'bms-parameters-timeout',
+  'bms-ready-timeout',
+  'bms-status-timeout',
+  'bms-demand-timeout',
+  'bms-information-timeout',
 ])
 
 function copyBuffer(value: Buffer): Buffer {
@@ -1516,7 +1553,7 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       const settled = settleAttempt(
         withSnapshot,
         state.pendingStop.settlementAt,
-        GUN_STOP_REASON[cause],
+        stopReasonForCause(cause),
         [
           ...(withSnapshot.pileType === 'DC'
             ? [dcChargingEndMessage(withSnapshot)]
@@ -1876,7 +1913,7 @@ function timerFired(
     return settleAttempt(
       withSnapshot,
       state.pendingStop.settlementAt,
-      GUN_STOP_REASON[state.pendingStop.cause],
+      stopReasonForCause(state.pendingStop.cause),
       [
         ...(withSnapshot.pileType === 'DC'
           ? [dcChargingEndMessage(withSnapshot)]
@@ -1950,7 +1987,7 @@ function stopCharging(
     )
   }
   effectiveState = withSnapshot
-  const reason = GUN_STOP_REASON[cause]
+  const reason = stopReasonForCause(cause)
   const abnormal = ABNORMAL_STOPS.has(cause)
   const status = abnormal ? 1 : 2
   const protocolEffects = [

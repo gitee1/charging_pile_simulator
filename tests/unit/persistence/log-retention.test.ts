@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, stat, utimes, writeFile, mkdir } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -46,6 +46,22 @@ describe('session log retention', () => {
     await log.cleanupRetention()
     expect(await readdir(path.join(root, 'logs'))).not.toContain(leased)
     await log.close()
+  })
+
+  it('deletes exactly the oldest stream file when the eleventh file is created', async () => {
+    const root = await temporaryRoot()
+    let now = 1_000
+    const log = await SessionLog.open({ dataRoot: root, maxBytes: 80, now: () => now })
+    for (let index = 0; index < 11; index += 1) {
+      await log.appendBusinessEvent({ timestamp: index, kind: 'roll', detail: 'x'.repeat(20) })
+      now += 1
+    }
+    await log.close()
+    const files = (await readdir(path.join(root, 'logs'))).filter((name) => name.startsWith('events-')).sort()
+    expect(files).toHaveLength(10)
+    const timestamps = await Promise.all(files.map(async (file) =>
+      JSON.parse(await readFile(path.join(root, 'logs', file), 'utf8')).timestamp as number))
+    expect(timestamps).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
   })
 
   it('runs daily cleanup on an idempotent cancellable lifecycle while protecting the current file', async () => {

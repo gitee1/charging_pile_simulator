@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
 import { scenarioSchema, type Scenario } from '../../core/domain/models'
+import { JsonScenarioTemplateStore, type ScenarioTemplateStore } from './scenario-template-store'
 
 const DEFAULT_FILES = ['ac-normal.json', 'dc-normal.json'] as const
 
@@ -17,9 +18,11 @@ export async function loadBundledDefaultScenarios(): Promise<[Scenario, Scenario
 export class DefaultScenarioSeeder {
   private readonly directory: string
   private readonly marker: string
-  constructor(dataRoot: string) {
+  private readonly store: ScenarioTemplateStore
+  constructor(dataRoot: string, store: ScenarioTemplateStore = new JsonScenarioTemplateStore(dataRoot)) {
     this.directory = path.join(dataRoot, 'scenario-templates')
     this.marker = path.join(this.directory, '.defaults-seeded-v1')
+    this.store = store
   }
 
   async seed(): Promise<{ seeded: number }> {
@@ -32,14 +35,10 @@ export class DefaultScenarioSeeder {
     }
     const defaults = await loadBundledDefaultScenarios()
     let seeded = 0
-    for (let index = 0; index < DEFAULT_FILES.length; index += 1) {
-      const destination = path.join(this.directory, DEFAULT_FILES[index])
-      try {
-        await writeFile(destination, `${JSON.stringify(defaults[index], null, 2)}\n`, { flag: 'wx' })
-        seeded += 1
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      }
+    for (const template of defaults) {
+      if (await this.store.load(template.id)) continue
+      await this.store.save(template)
+      seeded += 1
     }
     await writeFile(this.marker, '1\n', { flag: 'wx' }).catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== 'EEXIST') throw error

@@ -36,13 +36,19 @@ function redact<T>(value: T): T {
   if (Array.isArray(value)) return value.map((item) => redact(item)) as T
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-      if ((/card/i.test(key) || /vin/i.test(key)) && typeof item === 'string')
-        return [key, `${'*'.repeat(Math.max(0, item.length - 4))}${item.slice(-4)}`]
+      if (SENSITIVE_FIELDS.has(key.toLowerCase())) {
+        if (typeof item === 'string')
+          return [key, `${'*'.repeat(Math.max(0, item.length - 4))}${item.slice(-4)}`]
+        return [key, '<redacted>']
+      }
       return [key, redact(item)]
     })) as T
   }
   return value
 }
+const SENSITIVE_FIELDS = new Set([
+  'card', 'cardnumber', 'logicalcard', 'physicalcard', 'vin', 'vehiclevin',
+])
 function csvCell(value: unknown): string {
   const text = typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value)
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
@@ -54,6 +60,9 @@ function toCsv(records: Record<string, unknown>[]): string {
 }
 function toFrames(frames: Record<string, unknown>[], redactSensitive: boolean): string {
   return frames.map((frame) => {
+    if (redactSensitive && [0x15, 0x31, 0x32, 0x34, 0x3b].includes(Number(frame.type)) &&
+      (!Array.isArray(frame.sensitiveRanges) || frame.sensitiveRanges.length === 0))
+      throw new Error(`Sensitive frame 0x${Number(frame.type).toString(16)} lacks sensitive metadata`)
     const type = Number(frame.type).toString(16).padStart(2, '0')
     const hex = redactSensitive ? redactFrameHex(String(frame.hex), frame.sensitiveRanges) : frame.hex
     return `${frame.timestamp} ${frame.direction} seq=${frame.sequence} type=0x${type} parse=${frame.parseResult} crc=${frame.crc} hex=${hex}`

@@ -15,7 +15,7 @@ describe('ExportService', () => {
     const log = await SessionLog.open({ dataRoot: root })
     await log.appendBusinessEvent({ timestamp: 1, kind: 'auth', card: '1234567890', vin: 'LTESTVIN123456789' })
     await log.appendFrameEvent({
-      timestamp: 2, direction: 'IN', sequence: 1, type: 1, parseResult: 'OK', crc: 'VALID',
+      timestamp: 2, pileId: 'p1', gunId: '01', direction: 'IN', sequence: 1, type: 0x31, parseResult: 'OK', crc: 'VALID',
       hex: '6830313233343536373839aa',
       sensitiveRanges: [{ offset: 1, length: 10, kind: 'CARD' }],
     })
@@ -23,7 +23,7 @@ describe('ExportService', () => {
     const service = new ExportService(log)
     await service.exportBundle({
       destination: output, redactSensitive,
-      config: { schemaVersion: 1, card: '1234567890', vin: 'LTESTVIN123456789' },
+      config: { schemaVersion: 1, card: '1234567890', vin: 'LTESTVIN123456789', discard: 'keep-me' },
       orders: [{ transactionId: 'tx1', card: '1234567890', vin: 'LTESTVIN123456789' }],
     })
     expect((await readdir(output)).sort()).toEqual(['config.json', 'events.csv', 'frames.txt', 'orders.json'])
@@ -36,12 +36,26 @@ describe('ExportService', () => {
       expect(combined.join('\n')).toContain('1234567890')
       expect(combined.join('\n')).toContain('LTESTVIN123456789')
     }
+    expect(combined.join('\n')).toContain('keep-me')
     const frames = await readFile(path.join(output, 'frames.txt'), 'utf8')
-    expect(frames).toContain('IN seq=1 type=0x01 parse=OK crc=VALID')
+    expect(frames).toContain('IN seq=1 type=0x31 parse=OK crc=VALID')
     if (redactSensitive) {
       expect(frames).toContain('hex=68********************aa')
       expect(frames).not.toContain('30313233343536373839')
     } else expect(frames).toContain('hex=6830313233343536373839aa')
+    await log.close()
+  })
+
+  it('refuses a masked export when a known sensitive frame lacks structured ranges', async () => {
+    const root = await temporaryRoot()
+    const log = await SessionLog.open({ dataRoot: root })
+    await log.appendFrameEvent({
+      timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 1,
+      type: 0x31, parseResult: 'OK', crc: 'VALID', hex: `68${'00'.repeat(60)}`,
+    })
+    await expect(new ExportService(log).exportBundle({
+      destination: path.join(root, 'blocked'), redactSensitive: true, config: {}, orders: [],
+    })).rejects.toThrow(/sensitive.*metadata/i)
     await log.close()
   })
 })
