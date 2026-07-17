@@ -52,6 +52,39 @@ function bill(createdAt: number): BillRecord {
 }
 
 describe('bill retry runtime persistence', () => {
+  it('keeps fallback transport startup pending through synchronous online recovery', async () => {
+    let releaseVerification!: () => void
+    const verificationGate = new Promise<void>((resolve) => { releaseVerification = resolve })
+    class Transport extends EventEmitter {
+      verificationStarted = false
+      async start(): Promise<void> { this.emit('online') }
+      async stop(): Promise<void> {}
+      async writeActive(type: number): Promise<number> {
+        if (type === 0x05) {
+          this.verificationStarted = true
+          await verificationGate
+        }
+        return 0
+      }
+      async writeResponse(): Promise<void> {}
+    }
+    const transport = new Transport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+    })
+
+    const starting = runtime.start()
+    await expect.poll(() => transport.verificationStarted).toBe(true)
+    let settled = false
+    void starting.finally(() => { settled = true })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+
+    releaseVerification()
+    await starting
+    await runtime.stop()
+  })
+
   it('shares one same-process owner for repositories targeting the same file', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-bill-owner-'))
     roots.push(root)
@@ -237,7 +270,7 @@ describe('bill retry runtime persistence', () => {
       now: () => now + 3, transport, billRetryRepository: secondRepository,
     })
     await second.start()
-    await expect.poll(() => transport.writes.includes(0x05)).toBe(true)
+    expect(transport.writes).toContain(0x05)
     expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
     expect(secondRepository.list()).toHaveLength(1)
     expect(secondRepository.listStagedSettlements()).toHaveLength(0)

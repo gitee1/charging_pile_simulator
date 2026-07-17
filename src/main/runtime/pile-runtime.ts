@@ -102,6 +102,7 @@ export class PileRuntime {
   private lifecycleGeneration = 0
   private listenersBound = false
   private readonly usesPostLoginRecovery: boolean
+  private onlineRecoveryFlight?: Promise<void>
   private lastSnapshotAt = 0
   private _billingModelValid = false
 
@@ -109,7 +110,11 @@ export class PileRuntime {
     this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
   }
   private readonly onOnlineListener = (): void => {
-    this.trackRuntimeOperation(this.onOnline().catch((error: unknown) => this.logError(error)))
+    const flight = this.trackRuntimeOperation(this.onOnline().catch((error: unknown) => this.logError(error)))
+    this.onlineRecoveryFlight = flight
+    void flight.finally(() => {
+      if (this.onlineRecoveryFlight === flight) this.onlineRecoveryFlight = undefined
+    }).catch(() => undefined)
   }
   private readonly onRecoveringListener = (error: unknown): void => {
     this.logError(error)
@@ -205,6 +210,7 @@ export class PileRuntime {
       this.started = true
       try {
         await this.transport.start()
+        if (!this.usesPostLoginRecovery) await this.onlineRecoveryFlight
       } catch (error) {
         this.started = false
         this.unbindListeners()
