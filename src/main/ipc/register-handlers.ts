@@ -1,13 +1,15 @@
-import { IPC_OPERATION_CHANNELS } from './channels'
+import { IPC_OPERATION_CHANNELS, SNAPSHOT_EVENTS_CHANNEL } from './channels'
 import { errorResult, parseRequest, type Operation } from '../../shared/ipc-contract'
 
 export interface IpcMainLike {
   handle(channel: string, listener: (event: unknown, request: unknown) => unknown): void
   removeHandler(channel: string): void
 }
+type Sender = { send(channel: string, payload: unknown): void }
 type ServiceMethod = (request: unknown) => unknown | Promise<unknown>
 export interface AppServicePort {
   bootstrap: ServiceMethod; getSnapshotOperation: ServiceMethod; subscribeOperation: ServiceMethod; unsubscribeOperation: ServiceMethod
+  subscribe?: (id: string, observer: (snapshot: unknown) => unknown) => void; unsubscribe?: (id: string) => void
   pileList: ServiceMethod; pileGet: ServiceMethod; pileCreate: ServiceMethod; pileCopy: ServiceMethod; pileUpdate: ServiceMethod; pileDelete: ServiceMethod
   configurationImportJson: ServiceMethod; configurationImportCsv: ServiceMethod; exportConfiguration: ServiceMethod
   batchStart: ServiceMethod; batchStop: ServiceMethod; pileDisconnect: ServiceMethod; pileRecover: ServiceMethod; pileRestart: ServiceMethod
@@ -44,8 +46,15 @@ export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePor
   const registered: string[] = []
   for (const [operation, handler] of Object.entries(FIXED_HANDLERS) as [Operation, FixedHandler][]) {
     const channel = IPC_OPERATION_CHANNELS[operation]
-    ipcMain.handle(channel, async (_event, input) => {
-      return handler(service, input)
+    ipcMain.handle(channel, async (event, input) => {
+      const result = await handler(service, input)
+      if (operation === 'subscribe' && result && typeof result === 'object' && 'ok' in result && result.ok && 'value' in result && result.value && typeof result.value === 'object' && 'subscriptionId' in result.value) {
+        const id = String((result.value as { subscriptionId: string }).subscriptionId)
+        const sender = (event as { sender?: Sender }).sender
+        service.subscribe?.(id, (snapshot) => sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }))
+      }
+      if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) service.unsubscribe?.(String((input as { subscriptionId: string }).subscriptionId))
+      return result
     })
     registered.push(channel)
   }

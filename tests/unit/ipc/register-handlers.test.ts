@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { IPC_OPERATION_CHANNELS } from '../../../src/main/ipc/channels'
+import { SNAPSHOT_EVENTS_CHANNEL } from '../../../src/main/ipc/channels'
 import { registerIpcHandlers } from '../../../src/main/ipc/register-handlers'
 import type { AppServicePort } from '../../../src/main/ipc/register-handlers'
 
@@ -56,5 +57,17 @@ describe('registerIpcHandlers', () => {
     }
     expect(service.execute).not.toHaveBeenCalled()
     dispose()
+  })
+
+  it('relays subscribed snapshots to the renderer sender and unregisters on unsubscribe', async () => {
+    const handlers = new Map<string, (event: unknown, request: unknown) => Promise<unknown>>()
+    const sender = { send: vi.fn() }; let observer: ((snapshot: unknown) => unknown) | undefined
+    const service = makeAppServicePort({ subscribeOperation: vi.fn(async () => ({ contractVersion: 'v1', operation: 'subscribe', ok: true, value: { subscriptionId: 'sub-1' } })), subscribe: vi.fn((_id, cb) => { observer = cb }), unsubscribe: vi.fn() })
+    registerIpcHandlers({ handle: (_channel, fn) => handlers.set(_channel, async (event, request) => fn(event, request) as Promise<unknown>), removeHandler: vi.fn() }, service)
+    await handlers.get(IPC_OPERATION_CHANNELS.subscribe)?.({ sender }, {})
+    observer?.({ revision: 2, piles: [] })
+    expect(sender.send).toHaveBeenCalledWith(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: 'sub-1', snapshot: { revision: 2, piles: [] } })
+    await handlers.get(IPC_OPERATION_CHANNELS.unsubscribe)?.({}, { subscriptionId: 'sub-1' })
+    expect(service.unsubscribe).toHaveBeenCalledWith('sub-1')
   })
 })

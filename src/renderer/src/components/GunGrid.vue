@@ -1,1 +1,2 @@
-<template><div class="surface"><h2>充电枪</h2><p>暂无已配置设备</p></div></template><style scoped>.surface{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius);padding:16px}h2{font-size:16px;margin:0 0 8px}p{color:var(--color-muted);font-size:13px}</style>
+<script setup lang="ts">import { drawersStore } from '../stores/drawers'</script>
+<template><div class="surface"><h2>充电枪</h2><p>暂无已配置设备</p><button type="button" @click="drawersStore.openScenario('workbench')">打开场景</button></div></template><style scoped>.surface{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius);padding:16px}h2{font-size:16px;margin:0 0 8px}p{color:var(--color-muted);font-size:13px}</style>

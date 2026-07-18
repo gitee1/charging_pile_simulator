@@ -22,7 +22,7 @@ export function createAppStore(api: RendererApi = window.ykc as unknown as Rende
     selectPile(id: string | null) { state.selectedPileId = id },
     async start() {
       if (state.subscriptionId) return state.subscriptionId
-      const bootstrap = await api.bootstrap({}); if (bootstrap.ok) mergeSnapshot(bootstrap.value as Snapshot)
+      const bootstrap = await api.bootstrap({}); if (bootstrap.ok) { const value = bootstrap.value as { snapshot?: Snapshot }; mergeSnapshot(value.snapshot ?? value as unknown as Snapshot) }
       const initial = await api.getSnapshot({}); if (initial.ok) mergeSnapshot(initial.value as Snapshot)
       const result = await api.subscribe({}, (snapshot) => mergeSnapshot(snapshot as Snapshot))
       if (result.ok) state.subscriptionId = result.value.subscriptionId

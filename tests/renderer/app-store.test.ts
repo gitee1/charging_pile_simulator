@@ -6,7 +6,7 @@ import { createDrawersStore } from '../../src/renderer/src/stores/drawers'
 describe('renderer app store', () => {
   it('subscribes once, unsubscribes, drops stale revisions, and preserves selected pile', async () => {
     const onSnapshot = vi.fn()
-    const ykc = { bootstrap: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [{ id: 'pile-1' }] } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [{ id: 'pile-1' }] } })), subscribe: vi.fn(async (_request: unknown, callback?: (snapshot: unknown) => void) => { if (callback) onSnapshot.mockImplementation(callback); return { ok: true, value: { subscriptionId: 'sub-1' } } }), unsubscribe: vi.fn(async () => ({ ok: true, value: {} })) }
+    const ykc = { bootstrap: vi.fn(async () => ({ ok: true, value: { snapshot: { revision: 1, piles: [{ id: 'pile-1' }] } } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [{ id: 'pile-1' }] } })), subscribe: vi.fn(async (_request: unknown, callback?: (snapshot: unknown) => void) => { if (callback) onSnapshot.mockImplementation(callback); return { ok: true, value: { subscriptionId: 'sub-1' } } }), unsubscribe: vi.fn(async () => ({ ok: true, value: {} })) }
     window.ykc = ykc as never
     const store = createAppStore()
     await store.start()
