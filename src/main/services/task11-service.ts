@@ -5,8 +5,9 @@ import { SessionLog } from '../persistence/session-log'
 import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
 import { ScenarioRunner, type ScenarioRunnerOptions } from '../runtime/scenario-runner'
 import { PileRuntime, type PileRuntimeOptions } from '../runtime/pile-runtime'
+import type { RuntimeManager } from '../runtime/runtime-manager'
 
-export interface Task11ServicesOptions { readonly dataRoot: string }
+export interface Task11ServicesOptions { readonly dataRoot: string; readonly runtimeManager?: RuntimeManager }
 
 export async function createTask11Services(options: Task11ServicesOptions) {
   const scenarioStore = new JsonScenarioTemplateStore(options.dataRoot)
@@ -52,6 +53,7 @@ export async function createTask11Services(options: Task11ServicesOptions) {
     scenarioStore,
     sessionLog,
     exportService: new ExportService(sessionLog),
+    runtimeManager: options.runtimeManager,
     runtimePort,
     createScenarioRunner,
     createPileRuntime,
@@ -70,6 +72,9 @@ export async function createTask11Services(options: Task11ServicesOptions) {
         .map(({ reason }) => reason))
       runners.clear()
       try { await sessionLog.close() } catch (error) { failures.push(error) }
+      if (options.runtimeManager) {
+        try { await options.runtimeManager.stopAll() } catch (error) { failures.push(error) }
+      }
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'Task 11 services failed to close cleanly')
     },

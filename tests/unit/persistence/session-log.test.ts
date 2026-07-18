@@ -9,6 +9,18 @@ import { SessionLog } from '../../../src/main/persistence/session-log'
 const temporaryRoot = () => mkdtemp(path.join(tmpdir(), 'ykc-session-log-'))
 
 describe('SessionLog', () => {
+  it('recovers compact and legacy append sequences across restart', async () => {
+    const root = await temporaryRoot()
+    let log = await SessionLog.open({ dataRoot: root })
+    await log.appendBusinessEvent({ timestamp: 1, kind: 'one' })
+    await log.appendFrameEvent({ timestamp: 2, pileId: 'p1', gunId: '01', direction: 'IN', sequence: 1, type: 1, parseResult: 'OK', crc: 'VALID', hex: '01' })
+    await log.close()
+    log = await SessionLog.open({ dataRoot: root })
+    await log.appendBusinessEvent({ timestamp: 3, kind: 'three' })
+    const records = await log.readLines('events')
+    expect(records.at(-1)?.s).toBe(3)
+    await log.close()
+  })
   it('writes business and frame events into separate JSONL streams with diagnostic fields', async () => {
     const root = await temporaryRoot()
     const log = await SessionLog.open({ dataRoot: root })
@@ -23,7 +35,8 @@ describe('SessionLog', () => {
     const eventLine = JSON.parse(await readFile(path.join(root, 'logs', files.find((name) => name.startsWith('events-'))!), 'utf8'))
     const frameLine = JSON.parse(await readFile(path.join(root, 'logs', files.find((name) => name.startsWith('frames-'))!), 'utf8'))
     expect(eventLine).toMatchObject({ timestamp: 1, kind: 'charging-started', pileId: 'p1', gunId: '01' })
-    expect(frameLine).toEqual({ timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 7, type: 18, parseResult: 'OK', crc: 'VALID', hex: '6804' })
+    expect(frameLine).toMatchObject({ timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 7, type: 18, parseResult: 'OK', crc: 'VALID', hex: '6804' })
+    expect(frameLine.s).toBe(2)
   })
 
   it('rejects invalid frame events at the append boundary', async () => {

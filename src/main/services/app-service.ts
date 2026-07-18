@@ -1,0 +1,177 @@
+import { parseRequest, successResult, errorResult, type Operation, type OperationResult } from '../../shared/ipc-contract'
+import { RuntimeCommandService } from './runtime-command-service'
+import { ConfigService, type ApprovedConfigurationFilePort } from './config-service'
+import { ConfigurationRepository } from '../persistence/configuration-repository'
+import { BillingModelRepository } from '../persistence/billing-model-repository'
+import { ToolSettingsRepository } from '../persistence/tool-settings-repository'
+import { SessionLog } from '../persistence/session-log'
+import { LogQueryService } from './log-query-service'
+import { mapSnapshot, type SnapshotDto } from './snapshot-mapper'
+import type { PileInput } from '../../core/domain/models'
+import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
+import type { ScenarioTemplateStore } from '../persistence/scenario-template-store'
+
+export interface AppServiceOptions {
+  readonly dataRoot: string
+  readonly approvedFilePort?: ApprovedConfigurationFilePort
+  readonly runtimeCommandService?: RuntimeCommandService
+  readonly snapshotSource?: () => unknown
+  readonly operationPorts?: AppServiceOperationPorts
+  readonly requiredOperations?: readonly Operation[]
+}
+
+export interface AppServiceOperationPorts {
+  readonly batchStart?: OperationPort
+  readonly batchStop?: OperationPort
+  readonly scenarioApply?: OperationPort
+  readonly pauseScenario?: OperationPort
+  readonly resumeScenario?: OperationPort
+  readonly nextStage?: OperationPort
+  readonly injectFault?: OperationPort
+  readonly manualResend?: OperationPort
+  readonly orderQuery?: OperationPort
+  readonly effectiveBillingQuery?: OperationPort
+  readonly platformQuery?: OperationPort
+  readonly billingPresetImport?: OperationPort
+}
+export type OperationPort = (request: Record<string, unknown>) => unknown | Promise<unknown>
+
+export class AppService {
+  readonly configurations: ConfigurationRepository
+  readonly billingModels: BillingModelRepository
+  readonly toolSettings: ToolSettingsRepository
+  readonly sessionLogPromise: Promise<SessionLog>
+  readonly configService: ConfigService
+  readonly scenarios: ScenarioTemplateStore
+  logQueryPromise: Promise<LogQueryService>
+  private revision = 0
+  private snapshotWriteTail = Promise.resolve()
+  private snapshotPersistenceError?: unknown
+  private closeFlight?: Promise<void>
+  readonly ready: Promise<void>
+  private latest: SnapshotDto = mapSnapshot({ piles: [] }, 0)
+  private readonly subscribers = new Map<string, (snapshot: SnapshotDto) => unknown>()
+  private readonly pendingSubscribers = new Map<string, (snapshot: SnapshotDto) => unknown>()
+
+  constructor(private readonly options: AppServiceOptions) {
+    for (const operation of options.requiredOperations ?? []) {
+      const port = (options.operationPorts as Partial<Record<Operation, OperationPort>> | undefined)?.[operation]
+      if (!port) throw new Error(`Missing AppService operation port: ${operation}`)
+    }
+    this.configurations = new ConfigurationRepository({ dataRoot: options.dataRoot })
+    this.billingModels = new BillingModelRepository({ dataRoot: options.dataRoot })
+    this.toolSettings = new ToolSettingsRepository({ dataRoot: options.dataRoot })
+    this.revision = this.toolSettings.snapshotRevisionSync()
+    this.latest = mapSnapshot({ piles: [] }, this.revision)
+    this.scenarios = new JsonScenarioTemplateStore(options.dataRoot)
+    this.configService = new ConfigService(this.configurations, this.billingModels, options.approvedFilePort, this.scenarios)
+    this.sessionLogPromise = this.toolSettings.get().then((settings) => SessionLog.open({ dataRoot: options.dataRoot, retentionDays: settings.retentionDays }))
+    this.logQueryPromise = this.sessionLogPromise.then((log) => new LogQueryService(log))
+    this.ready = this.toolSettings.getSnapshotRevision().then((revision) => { this.revision = Math.max(this.revision, revision) })
+  }
+
+  static async open(options: AppServiceOptions): Promise<AppService> { return new AppService(options) }
+
+  async execute<O extends Operation>(operation: O, input: unknown): Promise<OperationResult<unknown>> {
+    await this.ready
+    const parsed = parseRequest(operation, input)
+    if (!parsed.ok) return parsed
+    try {
+      const request = parsed.value as Record<string, unknown>
+      const value = await this.dispatch(operation, request)
+      return successResult(operation, value)
+    } catch (error) { return errorResult(operation, 'OPERATION_FAILED', error instanceof Error ? error.message : String(error)) }
+  }
+
+  handle = this.execute.bind(this)
+
+  getSnapshot(): SnapshotDto { return this.latest }
+  subscribe(id: string, observer: (snapshot: SnapshotDto) => unknown): void {
+    this.pendingSubscribers.set(id, observer)
+    void this.ready.then(() => {
+      const pending = this.pendingSubscribers.get(id)
+      if (pending === observer) { this.pendingSubscribers.delete(id); this.subscribers.set(id, observer) }
+    })
+  }
+  unsubscribe(id: string): void { this.pendingSubscribers.delete(id); this.subscribers.delete(id) }
+  publishSnapshot(value = this.options.snapshotSource?.() ?? { piles: [] }): SnapshotDto {
+    const snapshot = mapSnapshot(value, ++this.revision)
+    this.latest = snapshot
+    const revision = snapshot.revision
+    this.snapshotWriteTail = this.snapshotWriteTail.then(() => this.toolSettings.updateSnapshotRevision(revision)).then(() => undefined, (error) => { this.snapshotPersistenceError ??= error })
+    for (const observer of this.subscribers.values()) { try { void Promise.resolve(observer(snapshot)).catch(() => undefined) } catch { /* observers isolated */ } }
+    return snapshot
+  }
+
+  async close(): Promise<void> {
+    if (this.closeFlight) return this.closeFlight
+    const flight = (async () => {
+      const failures: unknown[] = []
+      try { await this.snapshotWriteTail } catch (error) { failures.push(error) }
+      if (this.snapshotPersistenceError) failures.push(this.snapshotPersistenceError)
+      try { const log = await this.sessionLogPromise; await log.close() } catch (error) { failures.push(error) }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'AppService close failed')
+    })()
+    this.closeFlight = flight
+    return flight
+  }
+
+  private async dispatch(operation: Operation, request: Record<string, unknown>): Promise<unknown> {
+    const port = (this.options.operationPorts as Partial<Record<Operation, OperationPort>> | undefined)?.[operation]
+    if (port) return port(request)
+    switch (operation) {
+      case 'bootstrap': return { snapshot: this.getSnapshot() }
+      case 'getSnapshot': return this.getSnapshot()
+      case 'subscribe': return { subscriptionId: `subscription-${Date.now()}-${Math.random().toString(36).slice(2)}` }
+      case 'unsubscribe': this.unsubscribe(String(request.subscriptionId)); return { removed: true }
+      case 'pileList': return this.configurations.list()
+      case 'pileGet': return this.configurations.get(String(request.pileId))
+      case 'pileCreate': return this.configurations.create(request.config as PileInput)
+      case 'pileCopy': return this.configurations.copy(String(request.pileId), request.name as string)
+      case 'pileUpdate': return this.configurations.update(String(request.pileId), request.config as Partial<PileInput>)
+      case 'pileDelete': return this.configurations.delete(String(request.pileId))
+      case 'configurationImportJson': return this.configService.importConfiguration('json')
+      case 'configurationImportCsv': return this.configService.importConfiguration('csv')
+      case 'configurationExport': return this.configService.exportConfiguration()
+      case 'billingPresetList': return this.billingModels.list()
+      case 'billingPresetCreate': return this.billingModels.create(request.preset)
+      case 'billingPresetUpdate': return this.billingModels.update(String(request.presetId), request.preset as Record<string, unknown>)
+      case 'billingPresetDelete': return this.billingModels.delete(String(request.presetId))
+      case 'scenarioList': return this.scenarios.list()
+      case 'scenarioLoad': return this.scenarios.load(String(request.scenarioId))
+      case 'scenarioSave': {
+        const scenario = request.scenario as Record<string, unknown>
+        await this.scenarios.save({ ...(scenario && typeof scenario === 'object' ? scenario : {}), id: String(request.scenarioId ?? scenario?.id) } as never)
+        return scenario
+      }
+      case 'scenarioDelete': return this.scenarios.delete(String(request.scenarioId))
+      case 'logQuery': return (await this.logQueryPromise).query(request as never)
+      case 'retentionStatus': return (await this.logQueryPromise).retentionStatus()
+      case 'retentionUpdate': {
+        const days = Number(request.days)
+        const result = await (await this.logQueryPromise).updateRetention(days)
+        await this.toolSettings.update({ retentionDays: days })
+        return result
+      }
+      case 'testClockOffsetGet': return { offsetMs: (await this.toolSettings.get()).testClockOffsetMs }
+      case 'testClockOffsetUpdate': return { offsetMs: (await this.toolSettings.update({ testClockOffsetMs: Number(request.offsetMs) })).testClockOffsetMs }
+      default:
+        if (this.options.runtimeCommandService) return this.options.runtimeCommandService.execute(this.toRuntimeCommand(operation, request))
+        throw new Error(`Operation ${operation} is not available`)
+    }
+  }
+
+  private toRuntimeCommand(operation: Operation, request: Record<string, unknown>): unknown {
+    const pileCode = String(request.pileId)
+    const gunCode = request.gunId === undefined ? undefined : String(request.gunId)
+    const commandMap: Partial<Record<Operation, string>> = { take: 'take', return: 'return', plug: 'plug', unplug: 'unplug', localStop: 'local-stop', emergencyStop: 'emergency-stop', reset: 'reset', clearFault: 'clear-fault', pileDisconnect: 'disconnect', pileRecover: 'recover', pileRestart: 'restart', startByCard: 'start', startByVin: 'start', deviceFault: 'fault', bmsReady: 'BMS_READY', bmsAbnormal: 'BMS_ABNORMAL' }
+    const command = commandMap[operation]
+    if (!command) throw new Error(`Operation ${operation} is not available`)
+    const fault = request.fault === 'module' ? 'module-fault' : request.fault === 'lock' ? 'electronic-lock' : request.fault === 'temperature' ? 'temperature' : 'device-fault'
+    const bmsReason = request.reason === 'bms-timeout' ? 'BMS_TIMEOUT' : 'CHARGING_ABORT'
+    return { pileCode, ...(gunCode ? { gunCode } : {}), command, ...(operation === 'startByCard' ? { command: 'start', method: 'card', credential: request.card } : {}), ...(operation === 'startByVin' ? { command: 'start', method: 'vin', credential: request.vin } : {}), ...(operation === 'deviceFault' ? { reason: fault } : {}), ...(operation === 'bmsAbnormal' ? { reason: bmsReason } : {}) }
+  }
+}
+
+export async function createAppService(options: AppServiceOptions): Promise<AppService> { return AppService.open(options) }

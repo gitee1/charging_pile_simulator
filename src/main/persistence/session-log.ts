@@ -1,10 +1,10 @@
-import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises'
+import { appendFile, mkdir, open, readFile, readdir, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
 import { z } from 'zod'
 
 export type LogStream = 'events' | 'frames'
-export interface BusinessLogEvent { readonly timestamp: number; readonly kind: string; readonly [key: string]: unknown }
+export interface BusinessLogEvent { readonly timestamp: number; readonly kind: string; readonly appendSequence?: number; readonly s?: number; readonly [key: string]: unknown }
 export interface FrameLogEvent {
   readonly timestamp: number
   readonly pileId: string
@@ -20,6 +20,8 @@ export interface FrameLogEvent {
     readonly length: number
     readonly kind: 'CARD' | 'VIN'
   }[]
+  readonly appendSequence?: number
+  readonly s?: number
 }
 export interface SessionLogOptions {
   readonly dataRoot: string
@@ -42,7 +44,7 @@ export const frameLogEventSchema = z.object({
   direction: z.enum(['IN', 'OUT']), sequence: z.number().int().min(0).max(0xffff).nullable(),
   type: z.number().int().min(0).max(0xff).nullable(), parseResult: z.enum(['OK', 'FRAME_ERROR', 'MESSAGE_ERROR']),
   crc: z.enum(['VALID', 'INVALID', 'NOT_CHECKED']), hex: z.string().regex(/^(?:[0-9a-fA-F]{2})*$/),
-  sensitiveRanges: z.array(sensitiveRangeSchema).optional(),
+  sensitiveRanges: z.array(sensitiveRangeSchema).optional(), appendSequence: z.number().int().positive().optional(), s: z.number().int().positive().optional(),
 }).strict().superRefine((event, context) => {
   const bytes = event.hex.length / 2
   event.sensitiveRanges?.forEach((range, index) => {
@@ -51,7 +53,7 @@ export const frameLogEventSchema = z.object({
   })
 })
 const businessLogEventSchema = z.object({
-  timestamp: z.number().int().nonnegative(), kind: z.string().min(1),
+  timestamp: z.number().int().nonnegative(), kind: z.string().min(1), appendSequence: z.number().int().positive().optional(), s: z.number().int().positive().optional(),
 }).passthrough()
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024
@@ -59,7 +61,7 @@ const DEFAULT_MAX_FILES = 10
 const DAY_MS = 86_400_000
 
 export class SessionLog {
-  readonly retentionDays: number
+  private _retentionDays: number
   private readonly directory: string
   private readonly maxBytes: number
   private readonly maxFiles: number
@@ -69,16 +71,18 @@ export class SessionLog {
   private readonly leases = new Map<string, number>()
   private readonly tails: Record<LogStream, Promise<void>> = { events: Promise.resolve(), frames: Promise.resolve() }
   private sequence = 0
+  private appendSequence = 0
   private lastCleanupAt = Number.NEGATIVE_INFINITY
   private closed = false
   private dailyTimer?: unknown
   private dailyTask?: Promise<void>
+  private _nextCleanupAt?: number
 
   private constructor(options: SessionLogOptions) {
     this.directory = path.join(options.dataRoot, 'logs')
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
     this.maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES
-    this.retentionDays = options.retentionDays ?? 30
+    this._retentionDays = options.retentionDays ?? 30
     this.now = options.now ?? Date.now
     this.scheduler = options.scheduler ?? {
       set(callback, delayMs) {
@@ -88,7 +92,7 @@ export class SessionLog {
       },
       clear(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>) },
     }
-    if (!Number.isInteger(this.retentionDays) || this.retentionDays < 1 || this.retentionDays > 365)
+    if (!Number.isInteger(this._retentionDays) || this._retentionDays < 1 || this._retentionDays > 365)
       throw new RangeError('retentionDays must be an integer from 1 to 365')
     if (!Number.isSafeInteger(this.maxBytes) || this.maxBytes < 1) throw new RangeError('maxBytes must be positive')
     if (!Number.isInteger(this.maxFiles) || this.maxFiles < 1) throw new RangeError('maxFiles must be positive')
@@ -98,6 +102,7 @@ export class SessionLog {
     const log = new SessionLog(options)
     await mkdir(log.directory, { recursive: true })
     await log.cleanupRetention()
+    await log.recoverAppendSequence()
     log.startDailyCleanup()
     return log
   }
@@ -114,6 +119,14 @@ export class SessionLog {
   }
 
   currentFile(stream: LogStream): string | undefined { return this.current[stream] }
+  get retentionDays(): number { return this._retentionDays }
+  get nextCleanupAt(): number | undefined { return this._nextCleanupAt }
+
+  updateRetentionDays(days: number): void {
+    if (!Number.isInteger(days) || days < 1 || days > 365)
+      throw new RangeError('retentionDays must be an integer from 1 to 365')
+    this._retentionDays = days
+  }
 
   leaseFiles(fileNames: readonly string[]): () => void {
     const safeNames = fileNames.map((name) => path.basename(name))
@@ -133,6 +146,38 @@ export class SessionLog {
   async listFiles(stream?: LogStream): Promise<string[]> {
     const names = await readdir(this.directory)
     return names.filter((name) => !stream || name.startsWith(`${stream}-`)).sort()
+  }
+
+  async readFileText(fileName: string): Promise<string> {
+    const name = path.basename(fileName)
+    if (name !== fileName || !/^(events|frames)-.+\.jsonl$/.test(name)) throw new TypeError('Invalid log file name')
+    return readFile(path.join(this.directory, name), 'utf8')
+  }
+
+  async readTailLines(fileName: string, maxLines: number): Promise<readonly { line: number; text: string }[]> {
+    if (!Number.isInteger(maxLines) || maxLines < 1) throw new RangeError('maxLines must be positive')
+    const name = path.basename(fileName)
+    const handle = await open(path.join(this.directory, name), 'r')
+    try {
+      const size = (await handle.stat()).size
+      let position = size
+      let carry = ''
+      const lines: { line: number; text: string }[] = []
+      while (position > 0 && lines.length < maxLines) {
+        const start = Math.max(0, position - 4096)
+        const buffer = Buffer.alloc(position - start)
+        await handle.read(buffer, 0, buffer.length, start)
+        position = start
+        const parts = `${buffer.toString('utf8')}${carry}`.split('\n')
+        carry = parts.shift() ?? ''
+        for (let index = parts.length - 1; index >= 0 && lines.length < maxLines; index -= 1) {
+          if (parts[index] === '') continue
+          lines.push({ line: lines.length + 1, text: parts[index] })
+        }
+      }
+      if (lines.length < maxLines && carry) lines.push({ line: lines.length + 1, text: carry })
+      return lines
+    } finally { await handle.close() }
   }
 
   async readLines(stream: LogStream, fileNames?: readonly string[]): Promise<Record<string, unknown>[]> {
@@ -173,6 +218,7 @@ export class SessionLog {
     this.closed = true
     if (this.dailyTimer !== undefined) this.scheduler.clear(this.dailyTimer)
     this.dailyTimer = undefined
+    this._nextCleanupAt = undefined
     await this.dailyTask
     await Promise.all(Object.values(this.tails))
     delete this.current.events
@@ -181,8 +227,10 @@ export class SessionLog {
 
   startDailyCleanup(): void {
     if (this.closed || this.dailyTimer !== undefined || this.dailyTask !== undefined) return
+    this._nextCleanupAt = this.now() + DAY_MS
     this.dailyTimer = this.scheduler.set(() => {
       this.dailyTimer = undefined
+      this._nextCleanupAt = undefined
       const task = this.cleanupRetention().finally(() => {
         if (this.dailyTask === task) this.dailyTask = undefined
         if (!this.closed) this.startDailyCleanup()
@@ -194,7 +242,8 @@ export class SessionLog {
 
   private append(stream: LogStream, event: object): Promise<void> {
     if (this.closed) return Promise.reject(new Error('Session log is closed'))
-    const line = `${JSON.stringify(event)}\n`
+    const sequenced = { ...event, s: ++this.appendSequence }
+    const line = `${JSON.stringify(sequenced)}\n`
     const bytes = Buffer.byteLength(line)
     if (bytes > this.maxBytes) return Promise.reject(new RangeError('A JSONL record exceeds maxBytes'))
     const operation = this.tails[stream].then(async () => {
@@ -210,6 +259,21 @@ export class SessionLog {
     })
     this.tails[stream] = operation.catch(() => undefined)
     return operation
+  }
+
+  private async recoverAppendSequence(): Promise<void> {
+    for (const name of await this.listFiles()) {
+      let text: string
+      try { text = await readFile(path.join(this.directory, name), 'utf8') } catch { continue }
+      for (const line of text.split('\n')) {
+        if (!line) continue
+        try {
+          const value = JSON.parse(line) as { appendSequence?: unknown; s?: unknown }
+          const sequence = typeof value.s === 'number' ? value.s : value.appendSequence
+          if (typeof sequence === 'number' && Number.isSafeInteger(sequence)) this.appendSequence = Math.max(this.appendSequence, sequence)
+        } catch { /* malformed evidence is isolated by query */ }
+      }
+    }
   }
 
   private nextFile(stream: LogStream): string {
