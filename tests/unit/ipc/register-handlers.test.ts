@@ -70,4 +70,13 @@ describe('registerIpcHandlers', () => {
     await handlers.get(IPC_OPERATION_CHANNELS.unsubscribe)?.({}, { subscriptionId: 'sub-1' })
     expect(service.unsubscribe).toHaveBeenCalledWith('sub-1')
   })
+
+  it('disposes active subscriptions before removing handlers', async () => {
+    const handlers = new Map<string, (event: unknown, request: unknown) => Promise<unknown>>(); const sender = { send: vi.fn() }; let observer: ((snapshot: unknown) => unknown) | undefined
+    const service = makeAppServicePort({ subscribeOperation: vi.fn(async () => ({ contractVersion: 'v1', operation: 'subscribe', ok: true, value: { subscriptionId: 'sub-dispose' } })), subscribe: vi.fn((_id, cb) => { observer = cb }), unsubscribe: vi.fn() })
+    const dispose = registerIpcHandlers({ handle: (channel, fn) => handlers.set(channel, async (event, request) => fn(event, request) as Promise<unknown>), removeHandler: vi.fn() }, service)
+    await handlers.get(IPC_OPERATION_CHANNELS.subscribe)?.({ sender }, {})
+    dispose(); expect(service.unsubscribe).toHaveBeenCalledWith('sub-dispose')
+    observer?.({ revision: 4, piles: [] }); expect(sender.send).not.toHaveBeenCalled()
+  })
 })

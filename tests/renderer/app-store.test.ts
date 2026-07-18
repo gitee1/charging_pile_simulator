@@ -33,4 +33,17 @@ describe('renderer app store', () => {
     store.close()
     expect(store.current).toBeNull()
   })
+
+  it('starts and stops the singleton app store with the application lifecycle', async () => {
+    const api = { bootstrap: vi.fn(async () => ({ ok: true, value: { snapshot: { revision: 1, piles: [] } } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [] } })), subscribe: vi.fn(async () => ({ ok: true, value: { subscriptionId: 's' } })), unsubscribe: vi.fn(async () => ({ ok: true, value: {} })) }
+    window.ykc = api as never
+    const { default: App } = await import('../../src/renderer/src/App.vue')
+    const { mount } = await import('@vue/test-utils')
+    const wrapper = mount(App)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(api.bootstrap).toHaveBeenCalled()
+    wrapper.unmount()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(api.unsubscribe).toHaveBeenCalled()
+  })
 })

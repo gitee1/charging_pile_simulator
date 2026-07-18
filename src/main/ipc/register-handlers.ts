@@ -44,19 +44,21 @@ const FIXED_HANDLERS: Record<Operation, FixedHandler> = {
 
 export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePort): () => void {
   const registered: string[] = []
+  const activeSubscriptions = new Set<string>()
   for (const [operation, handler] of Object.entries(FIXED_HANDLERS) as [Operation, FixedHandler][]) {
     const channel = IPC_OPERATION_CHANNELS[operation]
     ipcMain.handle(channel, async (event, input) => {
       const result = await handler(service, input)
       if (operation === 'subscribe' && result && typeof result === 'object' && 'ok' in result && result.ok && 'value' in result && result.value && typeof result.value === 'object' && 'subscriptionId' in result.value) {
         const id = String((result.value as { subscriptionId: string }).subscriptionId)
+        activeSubscriptions.add(id)
         const sender = (event as { sender?: Sender }).sender
-        service.subscribe?.(id, (snapshot) => sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }))
+        service.subscribe?.(id, (snapshot) => { if (activeSubscriptions.has(id)) sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }) })
       }
-      if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) service.unsubscribe?.(String((input as { subscriptionId: string }).subscriptionId))
+      if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) { const id = String((input as { subscriptionId: string }).subscriptionId); activeSubscriptions.delete(id); service.unsubscribe?.(id) }
       return result
     })
     registered.push(channel)
   }
-  return () => { for (const channel of registered) ipcMain.removeHandler(channel) }
+  return () => { for (const id of activeSubscriptions) service.unsubscribe?.(id); activeSubscriptions.clear(); for (const channel of registered) ipcMain.removeHandler(channel) }
 }
