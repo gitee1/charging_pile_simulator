@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, session, ipcMain } from 'electron'
 import { join } from 'node:path'
 import { createAppService } from './services/app-service'
+import { ExportService } from './persistence/export-service'
 import { registerIpcHandlers } from './ipc/register-handlers'
 import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
 
@@ -23,6 +24,14 @@ async function createWindow(): Promise<void> {
         if (result.canceled || !result.filePath) return null
         const { writeFile } = await import('node:fs/promises')
         return { write: async (content: string) => writeFile(result.filePath, content, 'utf8') }
+      },
+    },
+    exportServiceFactory: (sessionLog) => new ExportService(sessionLog),
+    exportDestinationPort: {
+      requestDestination: async (kind) => {
+        const result = await dialog.showSaveDialog({ defaultPath: `ykc-${kind}` })
+        if (result.canceled || !result.filePath) return null
+        return { destination: result.filePath }
       },
     },
   })

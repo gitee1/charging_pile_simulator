@@ -10,6 +10,7 @@ import { mapSnapshot, type SnapshotDto } from './snapshot-mapper'
 import type { PileInput } from '../../core/domain/models'
 import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
 import type { ScenarioTemplateStore } from '../persistence/scenario-template-store'
+import { ExportService } from '../persistence/export-service'
 
 export interface AppServiceOptions {
   readonly dataRoot: string
@@ -18,7 +19,11 @@ export interface AppServiceOptions {
   readonly snapshotSource?: () => unknown
   readonly operationPorts?: AppServiceOperationPorts
   readonly requiredOperations?: readonly Operation[]
+  readonly exportServiceFactory?: (sessionLog: SessionLog) => ExportService
+  readonly exportDestinationPort?: ExportDestinationPort
 }
+
+export interface ExportDestinationPort { requestDestination(kind: 'test-bundle' | 'approved-bundle' | 'logs'): Promise<{ destination: string } | null> }
 
 export interface AppServiceOperationPorts {
   readonly configurationExport?: OperationPort
@@ -48,6 +53,7 @@ export class AppService {
   readonly configService: ConfigService
   readonly scenarios: ScenarioTemplateStore
   logQueryPromise: Promise<LogQueryService>
+  private readonly exportServicePromise: Promise<ExportService> | undefined
   private revision = 0
   private snapshotWriteTail = Promise.resolve()
   private snapshotPersistenceError?: unknown
@@ -70,6 +76,7 @@ export class AppService {
     this.scenarios = new JsonScenarioTemplateStore(options.dataRoot)
     this.configService = new ConfigService(this.configurations, this.billingModels, options.approvedFilePort, this.scenarios)
     this.sessionLogPromise = this.toolSettings.get().then((settings) => SessionLog.open({ dataRoot: options.dataRoot, retentionDays: settings.retentionDays }))
+    this.exportServicePromise = options.exportServiceFactory ? this.sessionLogPromise.then((log) => options.exportServiceFactory?.(log) as ExportService) : undefined
     this.logQueryPromise = this.sessionLogPromise.then((log) => new LogQueryService(log))
     this.ready = this.toolSettings.getSnapshotRevision().then((revision) => { this.revision = Math.max(this.revision, revision) })
   }
@@ -92,6 +99,8 @@ export class AppService {
   // Stable named methods used by the main-process IPC boundary.
   bootstrap(request: unknown = {}) { return this.execute('bootstrap', request) }
   getSnapshotOperation(request: unknown = {}) { return this.execute('getSnapshot', request) }
+  subscribeOperation(request: unknown = {}) { return this.execute('subscribe', request) }
+  unsubscribeOperation(request: unknown) { return this.execute('unsubscribe', request) }
   takeGun(request: unknown) { return this.execute('take', request) }
   returnGun(request: unknown) { return this.execute('return', request) }
   plugGun(request: unknown) { return this.execute('plug', request) }
@@ -198,7 +207,11 @@ export class AppService {
       case 'testBundleExport':
       case 'approvedBundleExport':
       case 'logExport':
-        throw new Error(`Operation ${operation} requires an export port`)
+        if (!this.exportServicePromise || !this.options.exportDestinationPort) throw new Error(`Operation ${operation} requires an export port`)
+        const destination = await this.options.exportDestinationPort.requestDestination(operation === 'testBundleExport' ? 'test-bundle' : operation === 'approvedBundleExport' ? 'approved-bundle' : 'logs')
+        if (!destination) return { canceled: true }
+        await (await this.exportServicePromise).exportBundle({ destination: destination.destination, config: this.configurations.list(), orders: [], redactSensitive: Boolean(request.redactSensitive) })
+        return { exported: true }
       case 'billingPresetList': return this.billingModels.list()
       case 'billingPresetCreate': return this.billingModels.create(request.preset)
       case 'billingPresetUpdate': return this.billingModels.update(String(request.presetId), request.preset as Record<string, unknown>)
