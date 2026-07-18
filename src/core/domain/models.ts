@@ -3,10 +3,10 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import { isScenarioSpeed } from "./scenario-speed";
-import { pileConfigSchema, pileListSchema } from "./pile-fields";
+import { PILE_FIELD_DESCRIPTORS } from "./pile-fields";
+export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey } from "./pile-fields";
 
 export { SCENARIO_SPEEDS, type ScenarioSpeed } from "./scenario-speed";
-export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, pileConfigSchema, pileInputSchema, pileListSchema, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey, type PileInput } from "./pile-fields";
 
 export class CsvFormatError extends Error {
   readonly row: number;
@@ -40,331 +40,50 @@ const MAX_CSV_ROWS = 1001;
 const MAX_CSV_CELL_BYTES = 64 * 1024;
 const MAX_CONFIGURATION_ITEMS = 1000;
 
-type FieldControl =
-  | "text"
-  | "number"
-  | "decimal"
-  | "select"
-  | "number-list";
-interface PileFieldMetadata<K extends string = string> {
-  readonly key: K;
-  readonly label: string;
-  readonly control: FieldControl;
-  readonly defaultValue?: unknown;
-  readonly range?: readonly [number, number];
-  readonly options?: readonly string[];
-  readonly fractionDigits?: number;
-  readonly defaultByPileType?: Readonly<Record<"AC" | "DC", string>>;
-}
-
-const integerRange = (minimum: number, maximum: number) =>
-  z.number().int().min(minimum).max(maximum);
-const printableAscii = z
-  .string()
-  .min(1)
-  .refine(
-    (text) =>
-      Buffer.byteLength(text, "ascii") <= 8 && /^[\x20-\x7e]+$/.test(text),
-    "必须是 1 到 8 字节可打印 ASCII",
-  );
+const integerRange = (minimum: number, maximum: number) => z.number().int().min(minimum).max(maximum);
+const printableAscii = z.string().min(1).refine((text) => Buffer.byteLength(text, "ascii") <= 8 && /^[\x20-\x7e]+$/.test(text), "必须是 1 到 8 字节可打印 ASCII");
 
 function validHost(host: string): boolean {
   if (isIP(host) !== 0) return true;
   const rooted = host.endsWith(".");
   const candidate = rooted ? host.slice(0, -1) : host;
-  if (!candidate || candidate.endsWith(".") || candidate.length > 253)
-    return false;
+  if (!candidate || candidate.endsWith(".") || candidate.length > 253) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(candidate)) return isIP(candidate) === 4;
-  return candidate
-    .split(".")
-    .every(
-      (label) =>
-        label.length >= 1 &&
-        label.length <= 63 &&
-        /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label),
-    );
+  return candidate.split(".").every((label) => label.length >= 1 && label.length <= 63 && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label));
 }
 
-interface PileFieldDefinition<
-  K extends string = string,
-  S extends z.ZodType = z.ZodType,
-> extends PileFieldMetadata<K> {
-  schema: S;
-  defaultFactory?: () => unknown;
-}
-function customField<const K extends string, S extends z.ZodType>(
-  key: K,
-  label: string,
-  control: FieldControl,
-  schema: S,
-  metadata: Pick<
-    PileFieldMetadata,
-    "range" | "fractionDigits" | "defaultByPileType"
-  > = {},
-  defaultFactory?: () => unknown,
-): PileFieldDefinition<K, S> {
-  return {
-    key,
-    label,
-    control,
-    ...metadata,
-    schema,
-    defaultFactory,
-  };
-}
-function numberField<const K extends string>(
-  key: K,
-  label: string,
-  minimum: number,
-  maximum: number,
-  defaultValue: number,
-) {
-  return customField(
-    key,
-    label,
-    "number",
-    integerRange(minimum, maximum).default(() => defaultValue),
-    { range: [minimum, maximum] },
-    () => defaultValue,
-  );
-}
-function enumField<
-  const K extends string,
-  const O extends readonly [string, ...string[]],
->(key: K, label: string, options: O, defaultValue: O[number]) {
-  const schema = z.enum(options).default(() => defaultValue);
-  return {
-    key,
-    label,
-    control: "select" as const,
-    options,
-    schema,
-    defaultFactory: () => defaultValue,
-  } satisfies PileFieldDefinition<K, typeof schema>;
-}
-
-const PILE_FIELD_DEFINITIONS = [
-  customField("pileCode", "桩号", "text", z.string().regex(/^\d{14}$/)),
-  enumField("pileType", "桩类型", ["AC", "DC"], "DC"),
-  customField(
-    "ratedPowerKw",
-    "额定功率(kW)",
-    "decimal",
-    z
-      .string()
-      .max(16)
-      .regex(/^\d{1,12}(?:\.\d{1,3})?$/)
-      .refine((value) => /[1-9]/.test(value), "额定功率必须大于 0"),
-    {
-      fractionDigits: 3,
-      defaultByPileType: { AC: "7", DC: "120" },
-    },
-  ),
-  numberField("gunCount", "枪数量", 1, 8, 2),
-  numberField("protocolVersion", "协议版本", 10, 99, 16),
-  customField(
-    "programVersion",
-    "程序版本",
-    "text",
-    printableAscii.default(() => "V1.0"),
-    { range: [1, 8] },
-    () => "V1.0",
-  ),
-  enumField("networkType", "网络类型", ["SIM", "LAN", "WAN", "OTHER"], "SIM"),
-  customField(
-    "simNumber",
-    "SIM卡号",
-    "text",
-    z
-      .string()
-      .regex(/^\d{0,20}$/)
-      .default(() => ""),
-    { range: [0, 20] },
-    () => "",
-  ),
-  enumField(
-    "carrier",
-    "运营商",
-    ["MOBILE", "TELECOM", "UNICOM", "OTHER"],
-    "OTHER",
-  ),
-  customField(
-    "host",
-    "平台主机",
-    "text",
-    z
-      .string()
-      .refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名")
-      .default(() => "127.0.0.1"),
-    {},
-    () => "127.0.0.1",
-  ),
-  numberField("port", "平台端口", 1, 65535, 9000),
-  numberField("loginTimeout", "登录应答超时", 1, 60, 10),
-  numberField("authTimeout", "鉴权应答超时", 1, 120, 30),
-  numberField("heartbeatInterval", "心跳周期", 1, 300, 10),
-  numberField("idleRealtimeInterval", "空闲实时数据周期", 1, 3600, 300),
-  numberField("chargingRealtimeInterval", "充电实时数据周期", 1, 300, 15),
-  numberField("bmsInterval", "BMS数据周期", 1, 300, 15),
-  customField(
-    "reconnectDelays",
-    "重连退避",
-    "number-list",
-    z
-      .array(integerRange(1, 300))
-      .min(1)
-      .max(10)
-      .default(() => [1, 2, 5, 10, 30]),
-    { range: [1, 300] },
-    () => [1, 2, 5, 10, 30],
-  ),
-  enumField(
-    "disconnectPolicy",
-    "充电断网策略",
-    ["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"],
-    "CONTINUE_LOCAL_CHARGING",
-  ),
-  enumField(
-    "unpluggedStartPolicy",
-    "未插枪启动策略",
-    ["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"],
-    "V16_WAIT_60_SECONDS",
-  ),
-  enumField(
-    "billRetryPolicy",
-    "账单重试策略",
-    ["THIRTY_SECOND_THREE_RETRIES", "FIVE_MINUTE_ONCE", "COMBINED_COMPATIBLE"],
-    "THIRTY_SECOND_THREE_RETRIES",
-  ),
-  customField(
-    "defaultScenarioId",
-    "默认充电场景",
-    "text",
-    z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
-      .default(() => "normal"),
-    {},
-    () => "normal",
-  ),
-] as const satisfies readonly PileFieldDefinition[];
-
-type LegacyPileFieldKey = (typeof PILE_FIELD_DEFINITIONS)[number]["key"];
-type LegacyPileFieldDescriptor = Readonly<PileFieldMetadata<LegacyPileFieldKey>>;
-
-type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
-  [F in D[number] as F["key"]]: F["schema"];
+const pileShape = {
+  pileCode: z.string().regex(/^\d{14}$/),
+  pileType: z.enum(["AC", "DC"]).default("DC"),
+  ratedPowerKw: z.string().max(16).regex(/^\d{1,12}(?:\.\d{1,3})?$/).refine((value) => /[1-9]/.test(value), "额定功率必须大于 0"),
+  gunCount: integerRange(1, 8).default(() => 2),
+  protocolVersion: integerRange(10, 99).default(() => 16),
+  programVersion: printableAscii.default(() => "V1.0"),
+  networkType: z.enum(["SIM", "LAN", "WAN", "OTHER"]).default("SIM"),
+  simNumber: z.string().regex(/^\d{0,20}$/).default(() => ""),
+  carrier: z.enum(["MOBILE", "TELECOM", "UNICOM", "OTHER"]).default("OTHER"),
+  host: z.string().refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名").default(() => "127.0.0.1"),
+  port: integerRange(1, 65535).default(() => 9000),
+  loginTimeout: integerRange(1, 60).default(() => 10),
+  authTimeout: integerRange(1, 120).default(() => 30),
+  heartbeatInterval: integerRange(1, 300).default(() => 10),
+  idleRealtimeInterval: integerRange(1, 3600).default(() => 300),
+  chargingRealtimeInterval: integerRange(1, 300).default(() => 15),
+  bmsInterval: integerRange(1, 300).default(() => 15),
+  reconnectDelays: z.array(integerRange(1, 300)).min(1).max(10).default(() => [1, 2, 5, 10, 30]),
+  disconnectPolicy: z.enum(["CONTINUE_LOCAL_CHARGING", "STOP_IMMEDIATELY"]).default("CONTINUE_LOCAL_CHARGING"),
+  unpluggedStartPolicy: z.enum(["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"]).default("V16_WAIT_60_SECONDS"),
+  billRetryPolicy: z.enum(["THIRTY_SECOND_THREE_RETRIES", "FIVE_MINUTE_ONCE", "COMBINED_COMPATIBLE"]).default("THIRTY_SECOND_THREE_RETRIES"),
+  defaultScenarioId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/).default(() => "normal"),
 };
 
-function schemasFromDefinitions<const D extends readonly PileFieldDefinition[]>(
-  definitions: D,
-): SchemasFromDefinitions<D> {
-  return Object.fromEntries(
-    definitions.map((field) => [field.key, field.schema]),
-  ) as SchemasFromDefinitions<D>;
-}
-
-const pileShape = schemasFromDefinitions(PILE_FIELD_DEFINITIONS);
-const legacyPileInputSchema = z
+const pileInputSchema = z
   .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
   .strict();
 
-type LegacyPileInput = z.input<typeof legacyPileInputSchema>;
+export type PileInput = z.input<typeof pileInputSchema>;
 
-type PileBaseDefaultKey =
-  | "pileType"
-  | "gunCount"
-  | "protocolVersion"
-  | "programVersion"
-  | "networkType"
-  | "simNumber"
-  | "carrier"
-  | "host"
-  | "port"
-  | "loginTimeout"
-  | "authTimeout"
-  | "heartbeatInterval"
-  | "idleRealtimeInterval"
-  | "chargingRealtimeInterval"
-  | "bmsInterval"
-  | "reconnectDelays"
-  | "disconnectPolicy"
-  | "unpluggedStartPolicy"
-  | "billRetryPolicy"
-  | "defaultScenarioId";
-
-type LegacyPileBaseDefaults = Readonly<
-  Required<Pick<LegacyPileInput, PileBaseDefaultKey>>
->;
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
-    for (const nested of Object.values(value)) deepFreeze(nested);
-    Object.freeze(value);
-  }
-  return value;
-}
-
-function immutableDefault(factory: () => unknown): unknown {
-  return deepFreeze(factory());
-}
-
-function defaultSnapshot(): LegacyPileBaseDefaults {
-  return Object.fromEntries(
-    PILE_FIELD_DEFINITIONS.flatMap((field) =>
-      field.defaultFactory ? [[field.key, field.defaultFactory()]] : [],
-    ),
-  ) as LegacyPileBaseDefaults;
-}
-
-const LEGACY_PILE_DEFAULTS: LegacyPileBaseDefaults = deepFreeze(defaultSnapshot());
-const LEGACY_PILE_FIELD_DESCRIPTORS = Object.freeze(
-  PILE_FIELD_DEFINITIONS.map((field) => {
-    const descriptor: LegacyPileFieldDescriptor = {
-      key: field.key,
-      label: field.label,
-      control: field.control,
-      ...("range" in field && field.range
-        ? { range: Object.freeze([...field.range]) }
-        : {}),
-      ...("options" in field && field.options
-        ? { options: Object.freeze([...field.options]) }
-        : {}),
-      ...("fractionDigits" in field && field.fractionDigits !== undefined
-        ? { fractionDigits: field.fractionDigits }
-        : {}),
-      ...("defaultByPileType" in field && field.defaultByPileType
-        ? { defaultByPileType: deepFreeze({ ...field.defaultByPileType }) }
-        : {}),
-    };
-    if (field.defaultFactory)
-      Object.defineProperty(descriptor, "defaultValue", {
-        enumerable: true,
-        get: () => immutableDefault(field.defaultFactory!),
-      });
-    return Object.freeze(descriptor);
-  }),
-) satisfies readonly LegacyPileFieldDescriptor[];
-function createLegacyDefaultPileConfig(
-  pileType: "AC" | "DC",
-): Readonly<Omit<LegacyPileInput, "pileCode">> {
-  const ratedPower = PILE_FIELD_DEFINITIONS.find(
-    (field) => field.key === "ratedPowerKw",
-  );
-  if (
-    !ratedPower ||
-    !("defaultByPileType" in ratedPower) ||
-    !ratedPower.defaultByPileType
-  )
-    throw new Error("Rated power defaults are not configured");
-  return deepFreeze({
-    ...defaultSnapshot(),
-    pileType,
-    ratedPowerKw: ratedPower.defaultByPileType[pileType],
-  });
-}
-
-const legacyPileConfigSchema = legacyPileInputSchema.transform((pile) => ({
+export const pileConfigSchema = pileInputSchema.transform((pile) => ({
   ...pile,
   reconnectDelays: [...pile.reconnectDelays],
   nonstandardTest:
@@ -374,8 +93,8 @@ const legacyPileConfigSchema = legacyPileInputSchema.transform((pile) => ({
     pile.bmsInterval !== 15,
 }));
 
-const legacyPileListSchema = z
-  .array(legacyPileConfigSchema)
+export const pileListSchema = z
+  .array(pileConfigSchema)
   .max(MAX_CONFIGURATION_ITEMS)
   .superRefine((piles, context) => {
     const seen = new Set<string>();
@@ -389,11 +108,6 @@ const legacyPileListSchema = z
       seen.add(pile.pileCode);
     });
   });
-
-void LEGACY_PILE_DEFAULTS;
-void LEGACY_PILE_FIELD_DESCRIPTORS;
-void createLegacyDefaultPileConfig;
-void legacyPileListSchema;
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 const decimalText = (fractionDigits: number, integerDigits = 12) =>
@@ -652,7 +366,7 @@ export function importConfigurationJson(value: string): Configuration {
   }
 }
 
-const CSV_HEADERS = PILE_FIELD_DEFINITIONS.map((field) => field.key);
+const CSV_HEADERS = PILE_FIELD_DESCRIPTORS.map((field) => field.key);
 const NUMERIC_FIELDS = new Set([
   "gunCount",
   "protocolVersion",

@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Save, TriangleAlert } from '@lucide/vue'
 import { ElAlert, ElButton, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 
-import { PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, pileConfigSchema, type PileFieldKey, type PileInput } from '../../../core/domain/pile-fields'
+import { PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, type PileFieldKey, type PileInput } from '../../../core/domain/pile-fields'
 import PileHeader from '../components/PileHeader.vue'
 import PileSidebar from '../components/PileSidebar.vue'
 import { getPilesStore, type PilesStore } from '../stores/piles'
@@ -16,7 +16,6 @@ const identityFields = new Set<PileFieldKey>(['pileCode', 'pileType', 'gunCount'
 const defaults = (pileType: 'AC' | 'DC') => ({ pileCode: '', ...createDefaultPileConfig(pileType) }) as Record<PileFieldKey, unknown>
 const form = reactive(defaults('DC'))
 
-const selectedCodes = computed(() => store.selectedPileCode ? [store.selectedPileCode] : [])
 const nonstandardPeriod = computed(() => form.heartbeatInterval !== 10 || form.idleRealtimeInterval !== 300 || form.chargingRealtimeInterval !== 15 || form.bmsInterval !== 15)
 const identityDisabledReason = computed(() => store.identityDisabledReason(store.selectedPile))
 
@@ -69,13 +68,16 @@ function setReconnectDelays(value: string) {
 async function submit() {
   validationErrors.value = {}
   const candidate = Object.fromEntries(PILE_FIELD_DESCRIPTORS.map(({ key }) => [key, Array.isArray(form[key]) ? [...form[key] as unknown[]] : form[key]]))
-  const parsed = pileConfigSchema.safeParse(candidate)
-  if (!parsed.success) {
-    validationErrors.value = Object.fromEntries(parsed.error.issues.map((issue) => [String(issue.path[0] ?? 'form'), issue.message]))
+  const errors: Record<string, string> = {}
+  if (!/^\d{14}$/.test(String(candidate.pileCode ?? ''))) errors.pileCode = '桩号必须是 14 位数字'
+  if (!/^\d{1,12}(?:\.\d{1,3})?$/.test(String(candidate.ratedPowerKw ?? '')) || !/[1-9]/.test(String(candidate.ratedPowerKw ?? ''))) errors.ratedPowerKw = '额定功率必须大于 0，最多 3 位小数'
+  if (!Array.isArray(candidate.reconnectDelays) || candidate.reconnectDelays.some((value) => !Number.isInteger(value) || value < 1 || value > 300)) errors.reconnectDelays = '重连退避必须为 1 到 300 的整数列表'
+  if (Object.keys(errors).length > 0) {
+    validationErrors.value = errors
     return false
   }
   const originalCode = store.selectedPile?.pileCode
-  const result = editing.value && originalCode ? await store.updatePile(originalCode, candidate as PileInput) : await store.createPile(candidate as PileInput)
+  const result = editing.value && originalCode ? await store.updatePile(originalCode, candidate as unknown as PileInput) : await store.createPile(candidate as unknown as PileInput)
   if (result !== null) ElMessage.success(editing.value ? '配置已保存，等待快照刷新' : '充电桩已创建，等待快照刷新')
   return result !== null
 }
@@ -105,21 +107,62 @@ async function exportConfiguration() {
 </script>
 
 <template>
-  <section class="pile-config-view" data-view="pile-config">
-    <PileHeader :store="store" :selected-pile-codes="selectedCodes" @create="resetForm()" @import="importConfiguration" @export="exportConfiguration" />
+  <section
+    class="pile-config-view"
+    data-view="pile-config"
+  >
+    <PileHeader
+      :store="store"
+      @create="resetForm()"
+      @import="importConfiguration"
+      @export="exportConfiguration"
+    />
     <div class="config-body">
-      <PileSidebar :store="store" @create="resetForm()" @copy="copyPile" />
+      <PileSidebar
+        :store="store"
+        @create="resetForm()"
+        @copy="copyPile"
+      />
       <main class="config-editor">
         <div class="editor-title">
           <div><h2>{{ editing ? `编辑 ${store.selectedPile?.pileCode ?? ''}` : '新建充电桩' }}</h2><p>{{ editing ? '修改后由最新运行快照更新界面' : '填写设备身份、平台连接与运行策略' }}</p></div>
-          <ElButton type="primary" :loading="store.busy" @click="submit"><Save :size="16" />保存配置</ElButton>
+          <ElButton
+            type="primary"
+            :loading="store.busy"
+            @click="submit"
+          >
+            <Save :size="16" />保存配置
+          </ElButton>
         </div>
-        <ElAlert v-if="store.error" :title="store.error" type="error" show-icon :closable="false" />
-        <ElAlert v-if="identityDisabledReason" :title="identityDisabledReason" type="warning" show-icon :closable="false" />
-        <ElAlert v-if="nonstandardPeriod" class="period-warning" type="warning" :closable="false">
-          <template #title><span class="warning-title"><TriangleAlert :size="15" />当前上报周期偏离协议标准值，仅建议用于非标准平台联调</span></template>
+        <ElAlert
+          v-if="store.error"
+          :title="store.error"
+          type="error"
+          show-icon
+          :closable="false"
+        />
+        <ElAlert
+          v-if="identityDisabledReason"
+          :title="identityDisabledReason"
+          type="warning"
+          show-icon
+          :closable="false"
+        />
+        <ElAlert
+          v-if="nonstandardPeriod"
+          class="period-warning"
+          type="warning"
+          :closable="false"
+        >
+          <template #title>
+            <span class="warning-title"><TriangleAlert :size="15" />当前上报周期偏离协议标准值，仅建议用于非标准平台联调</span>
+          </template>
         </ElAlert>
-        <ElForm class="config-form" label-position="top" @submit.prevent="submit">
+        <ElForm
+          class="config-form"
+          label-position="top"
+          @submit.prevent="submit"
+        >
           <ElFormItem
             v-for="field in PILE_FIELD_DESCRIPTORS"
             :key="field.key"
@@ -128,12 +171,40 @@ async function exportConfiguration() {
             :data-field="field.key"
             :class="`field-${field.key}`"
           >
-            <ElSelect v-if="field.control === 'select'" :model-value="form[field.key] as string" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" @update:model-value="field.key === 'pileType' ? changePileType($event as 'AC' | 'DC') : form[field.key] = $event">
-              <ElOption v-for="option in field.options" :key="option" :label="optionLabel(option)" :value="option" />
+            <ElSelect
+              v-if="field.control === 'select'"
+              :model-value="form[field.key] as string"
+              :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)"
+              @update:model-value="field.key === 'pileType' ? changePileType($event as 'AC' | 'DC') : form[field.key] = $event"
+            >
+              <ElOption
+                v-for="option in field.options"
+                :key="option"
+                :label="optionLabel(option)"
+                :value="option"
+              />
             </ElSelect>
-            <ElInputNumber v-else-if="field.control === 'number'" v-model="form[field.key] as number" :min="field.range?.[0]" :max="field.range?.[1]" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" controls-position="right" />
-            <ElInput v-else-if="field.control === 'number-list'" :model-value="reconnectText()" placeholder="例如：1, 2, 5, 10, 30" @update:model-value="setReconnectDelays" />
-            <ElInput v-else v-model="form[field.key] as string" :maxlength="field.key === 'pileCode' ? 14 : field.range?.[1]" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" :placeholder="field.key === 'pileCode' ? '14 位数字桩号' : undefined" />
+            <ElInputNumber
+              v-else-if="field.control === 'number'"
+              v-model="form[field.key] as number"
+              :min="field.range?.[0]"
+              :max="field.range?.[1]"
+              :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)"
+              controls-position="right"
+            />
+            <ElInput
+              v-else-if="field.control === 'number-list'"
+              :model-value="reconnectText()"
+              placeholder="例如：1, 2, 5, 10, 30"
+              @update:model-value="setReconnectDelays"
+            />
+            <ElInput
+              v-else
+              v-model="form[field.key] as string"
+              :maxlength="field.key === 'pileCode' ? 14 : field.range?.[1]"
+              :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)"
+              :placeholder="field.key === 'pileCode' ? '14 位数字桩号' : undefined"
+            />
           </ElFormItem>
         </ElForm>
       </main>

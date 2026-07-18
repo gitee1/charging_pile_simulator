@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Copy, Plus, Search, Trash2 } from '@lucide/vue'
-import { ElButton, ElEmpty, ElInput, ElMessageBox, ElTooltip } from 'element-plus'
+import { ElButton, ElCheckbox, ElEmpty, ElInput, ElMessageBox, ElTooltip } from 'element-plus'
 
 import type { PilesStore } from '../stores/piles'
 
@@ -31,37 +31,91 @@ async function remove(pileCode: string) {
 </script>
 
 <template>
-  <aside class="pile-sidebar" aria-label="充电桩列表">
+  <aside
+    class="pile-sidebar"
+    aria-label="充电桩列表"
+  >
     <div class="sidebar-heading">
       <div><strong>充电桩</strong><span>{{ store.piles.length }}/10</span></div>
-      <ElTooltip :content="store.createDisabledReason || '新建充电桩'" placement="top">
-        <span><ElButton circle size="small" :disabled="Boolean(store.createDisabledReason)" aria-label="新建充电桩" @click="emit('create')"><Plus :size="16" /></ElButton></span>
+      <ElTooltip
+        :content="store.createDisabledReason || '新建充电桩'"
+        placement="top"
+      >
+        <span><ElButton
+          circle
+          size="small"
+          :disabled="Boolean(store.createDisabledReason)"
+          aria-label="新建充电桩"
+          @click="emit('create')"
+        ><Plus :size="16" /></ElButton></span>
       </ElTooltip>
     </div>
-    <div class="summary" aria-label="连接状态汇总">
+    <div
+      class="summary"
+      aria-label="连接状态汇总"
+    >
       <span>已连接 {{ store.connectedCount }}/{{ store.piles.length }}</span>
       <span>已登录 {{ store.loggedInCount }}/{{ store.piles.length }}</span>
     </div>
-    <ElInput v-model="query" data-testid="pile-search" clearable placeholder="搜索桩号" aria-label="搜索充电桩">
-      <template #prefix><Search :size="15" /></template>
+    <ElInput
+      v-model="query"
+      data-testid="pile-search"
+      clearable
+      placeholder="搜索桩号"
+      aria-label="搜索充电桩"
+    >
+      <template #prefix>
+        <Search :size="15" />
+      </template>
     </ElInput>
     <div class="pile-list">
-      <button
+      <div
         v-for="pile in filteredPiles"
         :key="pile.pileCode"
-        type="button"
         class="pile-row"
         :class="{ selected: pile.pileCode === store.selectedPileCode }"
-        @click="store.selectPile(pile.pileCode)"
       >
-        <span class="pile-main"><strong>{{ typeLabel(pile.pileType) }} {{ pile.pileCode }}</strong><small>{{ pile.gunCount }} 枪 · {{ statusLabel(pile.status) }}</small></span>
-        <span class="signals"><i :class="{ on: pile.connected }" title="连接状态" /><i :class="{ on: pile.loggedIn }" title="登录状态" /></span>
+        <ElCheckbox
+          :model-value="store.selectedPileCodes.includes(pile.pileCode)"
+          :aria-label="`批量选择 ${pile.pileCode}`"
+          @update:model-value="store.togglePileSelection(pile.pileCode, Boolean($event))"
+        />
+        <button
+          type="button"
+          class="pile-main"
+          @click="store.selectPile(pile.pileCode)"
+        >
+          <strong>{{ typeLabel(pile.pileType) }} {{ pile.pileCode }}</strong><small>{{ pile.gunCount }} 枪 · {{ statusLabel(pile.status) }}</small>
+        </button>
+        <span class="signals"><i
+          :class="{ on: pile.connected }"
+          title="连接状态"
+        /><i
+          :class="{ on: pile.loggedIn }"
+          title="登录状态"
+        /></span>
         <span class="row-actions">
-          <ElTooltip content="复制"><ElButton text circle aria-label="复制充电桩" @click.stop="copy(pile.pileCode)"><Copy :size="14" /></ElButton></ElTooltip>
-          <ElTooltip :content="store.deleteDisabledReason(pile) || '删除'"><span><ElButton text circle aria-label="删除充电桩" :disabled="Boolean(store.deleteDisabledReason(pile))" @click.stop="remove(pile.pileCode)"><Trash2 :size="14" /></ElButton></span></ElTooltip>
+          <ElTooltip :content="store.copyDisabledReason || '复制'"><span><ElButton
+            text
+            circle
+            aria-label="复制充电桩"
+            :disabled="Boolean(store.copyDisabledReason)"
+            @click="copy(pile.pileCode)"
+          ><Copy :size="14" /></ElButton></span></ElTooltip>
+          <ElTooltip :content="store.deleteDisabledReason(pile) || '删除'"><span><ElButton
+            text
+            circle
+            aria-label="删除充电桩"
+            :disabled="Boolean(store.deleteDisabledReason(pile))"
+            @click.stop="remove(pile.pileCode)"
+          ><Trash2 :size="14" /></ElButton></span></ElTooltip>
         </span>
-      </button>
-      <ElEmpty v-if="filteredPiles.length === 0" :image-size="48" description="暂无匹配的充电桩" />
+      </div>
+      <ElEmpty
+        v-if="filteredPiles.length === 0"
+        :image-size="48"
+        description="暂无匹配的充电桩"
+      />
     </div>
   </aside>
 </template>

@@ -1,6 +1,7 @@
 import { computed, reactive } from 'vue'
 
 import type { PileInput } from '../../../core/domain/pile-fields'
+import type { PreloadApi } from '../../../preload/api'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
 import { getAppStore } from './app-singleton'
 
@@ -74,14 +75,18 @@ function validResult(operation: string, value: unknown): value is OperationResul
 }
 
 function operationError(code: string, message: string): string {
+  if (code === 'IMPORT_CONFIRMATION_REQUIRED') return '桩号已存在，请确认是否替换'
   if (/duplicate pile code/i.test(message)) return '桩号已存在，请确认是否替换'
   if (/capacity is 10/i.test(message)) return '最多可配置 10 台充电桩'
   if (/only be (?:edited|deleted) while stopped/i.test(message)) return '请先停止充电桩再执行此操作'
   return ERROR_MESSAGES[code] ?? message ?? '操作失败，请稍后重试'
 }
 
-export function createPilesStore(api: PileApi = window.ykc, globalSelection: GlobalSelection | undefined = getAppStore()) {
-  const state = reactive({ revision: 0, piles: [] as PileSnapshot[], selectedPileCode: null as string | null, busy: false, error: '', notice: '' })
+declare global { interface Window { ykc: PreloadApi } }
+const rendererApi = () => (window as Window & { ykc: PreloadApi }).ykc
+
+export function createPilesStore(api: PileApi = rendererApi(), globalSelection: GlobalSelection | undefined = getAppStore()) {
+  const state = reactive({ revision: 0, piles: [] as PileSnapshot[], selectedPileCode: null as string | null, selectedPileCodes: [] as string[], busy: false, error: '', notice: '' })
 
   const consumeSnapshot = (snapshot: unknown): boolean => {
     const envelope = record(snapshot) as SnapshotEnvelope
@@ -91,6 +96,7 @@ export function createPilesStore(api: PileApi = window.ykc, globalSelection: Glo
     const selected = state.selectedPileCode
     state.revision = revision
     state.piles = next
+    state.selectedPileCodes = state.selectedPileCodes.filter((code) => next.some((pile) => pile.pileCode === code))
     state.selectedPileCode = selected && next.some((pile) => pile.pileCode === selected) ? selected : next[0]?.pileCode ?? null
     const selectedPile = next.find((pile) => pile.pileCode === state.selectedPileCode)
     globalSelection?.selectPile(selectedPile?.id ?? null)
@@ -110,7 +116,8 @@ export function createPilesStore(api: PileApi = window.ykc, globalSelection: Glo
         state.error = operationError(result.error.code, result.error.message)
         return null
       }
-      if (refreshAfter && operation !== 'getSnapshot') await refresh()
+      const canceled = typeof result.value === 'object' && result.value !== null && 'canceled' in result.value && result.value.canceled === true
+      if (refreshAfter && operation !== 'getSnapshot' && !canceled) await refresh()
       return result.value
     } catch (error) {
       state.error = error instanceof Error ? error.message : '操作失败，请稍后重试'
@@ -135,6 +142,7 @@ export function createPilesStore(api: PileApi = window.ykc, globalSelection: Glo
     get revision() { return state.revision },
     get piles() { return state.piles as readonly PileSnapshot[] },
     get selectedPileCode() { return state.selectedPileCode },
+    get selectedPileCodes() { return [...state.selectedPileCodes] },
     get selectedPile() { return state.piles.find((pile) => pile.pileCode === state.selectedPileCode) ?? null },
     get busy() { return state.busy },
     get error() { return state.error },
@@ -142,18 +150,24 @@ export function createPilesStore(api: PileApi = window.ykc, globalSelection: Glo
     connectedCount: computed(() => state.piles.filter((pile) => pile.connected).length),
     loggedInCount: computed(() => state.piles.filter((pile) => pile.loggedIn).length),
     get createDisabledReason() { return state.piles.length >= 10 ? '最多可配置 10 台充电桩' : '' },
+    get copyDisabledReason() { return state.piles.length >= 10 ? '最多可配置 10 台充电桩，无法复制' : '' },
+    get batchStartDisabledReason() { const excluded = state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status !== 'STOPPED').length; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : excluded ? `已自动排除 ${excluded} 台非停止状态充电桩` : '' },
+    get batchStopDisabledReason() { const excluded = state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status === 'STOPPED').length; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : excluded ? `已自动排除 ${excluded} 台已停止充电桩` : '' },
     deleteDisabledReason(pile: PileSnapshot) { return pile.status === 'STOPPED' ? '' : '请先停止充电桩再删除' },
     identityDisabledReason(pile: PileSnapshot | null) { return pile && pile.status !== 'STOPPED' ? '运行中的充电桩不可修改桩号、类型、枪数和协议版本' : '' },
     consumeSnapshot,
     refresh,
     selectPile,
+    togglePileSelection(pileCode: string, selected: boolean) { state.selectedPileCodes = selected ? [...new Set([...state.selectedPileCodes, pileCode])] : state.selectedPileCodes.filter((code) => code !== pileCode) },
     clearFeedback() { state.error = ''; state.notice = '' },
-    createPile(config: PileInput) { return call('pileCreate', { config }) },
-    updatePile(pileCode: string, config: PileInput) { return call('pileUpdate', { pileId: pileCode, config }) },
+    createPile(config: PileInput) { return call('pileCreate', { config: config as unknown as Record<string, unknown> }) },
+    updatePile(pileCode: string, config: PileInput) { return call('pileUpdate', { pileId: pileCode, config: config as unknown as Record<string, unknown> }) },
     copyPile(pileCode: string, newPileCode: string) { return call('pileCopy', { pileId: pileCode, name: newPileCode }) },
     deletePile(pileCode: string) { return call('pileDelete', { pileId: pileCode }) },
     batchStart(pileCodes: readonly string[]) { return call('batchStart', { pileIds: [...pileCodes] }) },
     batchStop(pileCodes: readonly string[]) { return call('batchStop', { pileIds: [...pileCodes] }) },
+    batchStartSelected() { return call('batchStart', { pileIds: state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status === 'STOPPED') }) },
+    batchStopSelected() { return call('batchStop', { pileIds: state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status !== 'STOPPED') }) },
     importConfiguration(format: 'json' | 'csv') { return call(format === 'json' ? 'configurationImportJson' : 'configurationImportCsv', { kind: 'configuration', format } as never) },
     exportConfiguration(redactSensitive = true) { return call('configurationExport', { kind: 'configuration', redactSensitive }, false) },
   }

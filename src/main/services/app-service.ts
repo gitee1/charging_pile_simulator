@@ -93,6 +93,9 @@ export class AppService {
     try {
       const request = parsed.value as Record<string, unknown>
       const value = await this.dispatch(operation, request)
+      const canceledImport = (operation === 'configurationImportJson' || operation === 'configurationImportCsv') && typeof value === 'object' && value !== null && 'canceled' in value && value.canceled === true
+      if (!canceledImport && ['pileCreate', 'pileCopy', 'pileUpdate', 'pileDelete', 'configurationImportJson', 'configurationImportCsv'].includes(operation))
+        this.publishSnapshot({ piles: await this.configurations.list() })
       return successResult(operation, value)
     } catch (error) {
       const source = error instanceof Error ? error : new Error(String(error))

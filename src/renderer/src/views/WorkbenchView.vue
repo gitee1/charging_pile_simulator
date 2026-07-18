@@ -15,12 +15,34 @@ const openCreate = () => router?.push('/piles')
 </script>
 
 <template>
-  <section class="workbench" data-view="workbench">
-    <PileHeader :store="store" :selected-pile-codes="store.selectedPileCode ? [store.selectedPileCode] : []" @create="openCreate" @import="store.importConfiguration" @export="store.exportConfiguration(true)" />
+  <section
+    class="workbench"
+    data-view="workbench"
+  >
+    <PileHeader
+      :store="store"
+      @create="openCreate"
+      @import="store.importConfiguration"
+      @export="store.exportConfiguration(true)"
+    />
     <div class="workbench-body">
-      <PileSidebar :store="store" @create="openCreate" @copy="store.copyPile" />
-      <main class="gun-workspace" data-slot="gun-grid"><GunGrid /></main>
-      <div class="drawer-host" data-slot="scenario-drawer-host"><ScenarioDrawerHost /></div>
+      <PileSidebar
+        :store="store"
+        @create="openCreate"
+        @copy="store.copyPile"
+      />
+      <main
+        class="gun-workspace"
+        data-slot="gun-grid"
+      >
+        <GunGrid />
+      </main>
+      <div
+        class="drawer-host"
+        data-slot="scenario-drawer-host"
+      >
+        <ScenarioDrawerHost />
+      </div>
     </div>
   </section>
 </template>

@@ -45,4 +45,25 @@ describe('pile management sidebar', () => {
     expect(store.createDisabledReason).toBe('最多可配置 10 台充电桩')
     expect(store.deleteDisabledReason(store.piles[0])).toBe('请先停止充电桩再删除')
   })
+
+  it('keeps multi-selection separate from detail selection and batches all eligible piles', async () => {
+    const api = {
+      batchStart: vi.fn(async () => success('batchStart', {})),
+      getSnapshot: vi.fn(async () => success('getSnapshot', { revision: 1, piles: [] })),
+    }
+    const store = createPilesStore(api as never)
+    store.consumeSnapshot({ revision: 1, piles: [
+      { pileCode: '10000000000001', status: 'STOPPED' },
+      { pileCode: '20000000000002', status: 'STOPPED' },
+      { pileCode: '30000000000003', status: 'RUNNING' },
+    ] })
+    store.togglePileSelection('10000000000001', true)
+    store.togglePileSelection('20000000000002', true)
+    store.togglePileSelection('30000000000003', true)
+    store.selectPile('20000000000002')
+    expect(store.selectedPileCodes).toEqual(['10000000000001', '20000000000002', '30000000000003'])
+    expect(store.batchStartDisabledReason).toBe('已自动排除 1 台非停止状态充电桩')
+    await store.batchStartSelected()
+    expect(api.batchStart).toHaveBeenCalledWith({ pileIds: ['10000000000001', '20000000000002'] })
+  })
 })

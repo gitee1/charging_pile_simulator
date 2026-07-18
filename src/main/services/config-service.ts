@@ -8,7 +8,15 @@ export interface ApprovedConfigurationFilePort {
   requestDestination(input: { readonly format: 'json' }): Promise<{ write(content: string): Promise<void> } | null>
 }
 
+export class ImportConfirmationRequiredError extends Error {
+  readonly code = 'IMPORT_CONFIRMATION_REQUIRED'
+  readonly details: { readonly duplicatePileCodes: readonly string[] }
+  constructor(duplicatePileCodes: readonly string[]) { super('Duplicate pile codes require confirmation'); this.details = { duplicatePileCodes } }
+}
+export interface ConfigurationImportResult { readonly canceled: boolean; readonly piles: readonly PileConfig[] }
+
 export class ConfigService {
+  private pendingImport?: { readonly format: 'json' | 'csv'; readonly value: Configuration | readonly PileConfig[] }
   constructor(
     readonly configurations: ConfigurationRepository,
     readonly billingModels: BillingModelRepository,
@@ -16,17 +24,28 @@ export class ConfigService {
     private readonly scenarios?: ScenarioTemplateStore,
   ) {}
 
-  async importConfiguration(format: 'json' | 'csv'): Promise<readonly PileConfig[]> {
+  async importConfiguration(format: 'json' | 'csv'): Promise<ConfigurationImportResult> {
     if (!this.files) throw new Error('Approved configuration file port is unavailable')
-    const approved = await this.files.requestContent({ format })
-    if (!approved) return []
-    if (typeof approved.content !== 'string' || approved.content.length > 5 * 1024 * 1024) throw new RangeError('Configuration input exceeds 5 MiB')
-    if (format === 'csv') {
-      const piles = importPilesCsv(approved.content)
-      await this.configurations.replaceAll(piles)
-      return piles
+    if (this.pendingImport?.format === format) {
+      const pending = this.pendingImport
+      this.pendingImport = undefined
+      return { canceled: false, piles: await this.applyImport(pending.value) }
     }
-    const configuration = importConfigurationJson(approved.content)
+    this.pendingImport = undefined
+    const approved = await this.files.requestContent({ format })
+    if (!approved) return { canceled: true, piles: [] }
+    if (typeof approved.content !== 'string' || approved.content.length > 5 * 1024 * 1024) throw new RangeError('Configuration input exceeds 5 MiB')
+    const value = format === 'csv' ? importPilesCsv(approved.content) : importConfigurationJson(approved.content)
+    const incoming = Array.isArray(value) ? value : value.piles
+    const existingCodes = new Set((await this.configurations.list()).map(({ pileCode }) => pileCode))
+    const duplicatePileCodes = incoming.map(({ pileCode }) => pileCode).filter((pileCode) => existingCodes.has(pileCode))
+    if (duplicatePileCodes.length > 0) { this.pendingImport = { format, value }; throw new ImportConfirmationRequiredError(duplicatePileCodes) }
+    return { canceled: false, piles: await this.applyImport(value) }
+  }
+
+  private async applyImport(value: Configuration | readonly PileConfig[]): Promise<readonly PileConfig[]> {
+    if (Array.isArray(value)) { await this.configurations.replaceAll(value); return value }
+    const configuration = value as Configuration
     const previousPiles = await this.configurations.list()
     const previousScenarios = this.scenarios ? await this.scenarios.list() : []
     const previousBilling = await this.billingModels.list()

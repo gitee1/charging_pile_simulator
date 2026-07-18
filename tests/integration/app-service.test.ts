@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultPileConfig } from '../../src/core/domain/models'
 import { AppService } from '../../src/main/services/app-service'
 import { ToolSettingsRepository } from '../../src/main/persistence/tool-settings-repository'
+import { createPilesStore } from '../../src/renderer/src/stores/piles'
 
 const roots: string[] = []
 afterEach(async () => Promise.all(roots.splice(0).map((value) => rm(value, { recursive: true, force: true }))))
@@ -14,6 +15,48 @@ const pile = (pileCode: string) => ({ pileCode, ...createDefaultPileConfig('DC')
 const valueOf = (result: unknown) => (result as { value?: unknown }).value
 
 describe('AppService', () => {
+  it('publishes a higher configuration snapshot after built-in pile mutations', async () => {
+    const dataRoot = await root()
+    const app = new AppService({ dataRoot })
+    await app.ready
+    const before = app.getSnapshot().revision
+    await app.execute('pileCreate', { config: pile('00000000000009') })
+    expect(app.getSnapshot()).toMatchObject({ revision: before + 1, piles: { piles: [expect.objectContaining({ pileCode: '00000000000009' })] } })
+    await app.execute('pileDelete', { pileId: '00000000000009' })
+    expect(app.getSnapshot()).toMatchObject({ revision: before + 2, piles: { piles: [] } })
+    await app.close()
+  })
+
+  it('refreshes renderer piles through the real AppService operation and snapshot chain', async () => {
+    const dataRoot = await root()
+    const app = new AppService({ dataRoot })
+    const store = createPilesStore({ pileCreate: (request: never) => app.execute('pileCreate', request), getSnapshot: () => app.execute('getSnapshot', {}) } as never)
+    await store.createPile(pile('00000000000007'))
+    expect(store.revision).toBeGreaterThan(0)
+    expect(store.piles.map(({ pileCode }) => pileCode)).toEqual(['00000000000007'])
+    await app.close()
+  })
+
+  it('confirms a duplicate import from cached approved content without reopening the picker', async () => {
+    const dataRoot = await root()
+    const content = JSON.stringify({ schemaVersion: 1, piles: [pile('00000000000008')], scenarios: [], rateSettings: [] })
+    const requestContent = vi.fn(async () => ({ content }))
+    const app = new AppService({ dataRoot, approvedFilePort: { requestContent, requestDestination: async () => null } })
+    await app.execute('pileCreate', { config: pile('00000000000008') })
+    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: false, error: { code: 'IMPORT_CONFIRMATION_REQUIRED' } })
+    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: true })
+    expect(requestContent).toHaveBeenCalledTimes(1)
+    await app.close()
+  })
+
+  it('returns an explicit canceled import without publishing a snapshot', async () => {
+    const dataRoot = await root()
+    const app = new AppService({ dataRoot, approvedFilePort: { requestContent: async () => null, requestDestination: async () => null } })
+    const revision = app.getSnapshot().revision
+    await expect(app.execute('configurationImportCsv', { kind: 'configuration', format: 'csv' })).resolves.toMatchObject({ ok: true, value: { canceled: true } })
+    expect(app.getSnapshot().revision).toBe(revision)
+    await app.close()
+  })
   it('composes configuration operations and preserves monotonic snapshots across restart', async () => {
     const dataRoot = await root()
     const app = new AppService({ dataRoot })

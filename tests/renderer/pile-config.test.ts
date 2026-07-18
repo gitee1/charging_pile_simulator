@@ -58,4 +58,15 @@ describe('pile configuration view', () => {
     expect(api.configurationExport).toHaveBeenCalledWith({ kind: 'configuration', redactSensitive: true })
     expect(JSON.stringify([api.configurationImportJson.mock.calls, api.configurationExport.mock.calls])).not.toMatch(/[A-Za-z]:\\|(?:path|filePath)/i)
   })
+
+  it('keeps duplicate import confirmation on the same fixed operation', async () => {
+    const duplicate = { contractVersion: 'v1', operation: 'configurationImportJson', ok: false as const, error: { code: 'IMPORT_CONFIRMATION_REQUIRED', message: 'Duplicate pile codes require confirmation' } }
+    const api = { configurationImportJson: vi.fn().mockResolvedValueOnce(duplicate).mockResolvedValueOnce(success('configurationImportJson', [])), getSnapshot: vi.fn(async () => success('getSnapshot', { revision: 2, piles: [] })) }
+    const store = createPilesStore(api as never)
+    await store.importConfiguration('json')
+    expect(store.error).toContain('桩号已存在')
+    await store.importConfiguration('json')
+    expect(api.configurationImportJson).toHaveBeenNthCalledWith(1, { kind: 'configuration', format: 'json' })
+    expect(api.configurationImportJson).toHaveBeenNthCalledWith(2, { kind: 'configuration', format: 'json' })
+  })
 })

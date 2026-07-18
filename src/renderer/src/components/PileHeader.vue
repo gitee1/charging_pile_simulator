@@ -4,22 +4,61 @@ import { ElButton, ElButtonGroup, ElTooltip } from 'element-plus'
 
 import type { PilesStore } from '../stores/piles'
 
-defineProps<{ store: PilesStore; selectedPileCodes?: readonly string[] }>()
+defineProps<{ store: PilesStore }>()
 const emit = defineEmits<{ create: []; import: [format: 'json' | 'csv']; export: [] }>()
 </script>
 
 <template>
   <header class="pile-header">
-    <div class="title"><h1>充电桩操作台</h1><span>配置、连接与运行控制</span></div>
+    <div class="title">
+      <h1>充电桩操作台</h1><span>配置、连接与运行控制</span>
+    </div>
     <div class="header-actions">
-      <ElButton type="primary" :disabled="Boolean(store.createDisabledReason)" @click="emit('create')"><Plus :size="16" />新建</ElButton>
+      <ElButton
+        type="primary"
+        :disabled="Boolean(store.createDisabledReason)"
+        @click="emit('create')"
+      >
+        <Plus :size="16" />新建
+      </ElButton>
       <ElButtonGroup>
-        <ElTooltip content="导入 JSON 配置"><ElButton aria-label="导入 JSON 配置" @click="emit('import', 'json')"><FileJson :size="16" />JSON</ElButton></ElTooltip>
-        <ElTooltip content="导入 CSV 配置"><ElButton aria-label="导入 CSV 配置" @click="emit('import', 'csv')"><FileSpreadsheet :size="16" />CSV</ElButton></ElTooltip>
-        <ElTooltip content="导出脱敏配置"><ElButton aria-label="导出配置" @click="emit('export')"><Download :size="16" /></ElButton></ElTooltip>
+        <ElTooltip content="导入 JSON 配置">
+          <ElButton
+            aria-label="导入 JSON 配置"
+            @click="emit('import', 'json')"
+          >
+            <FileJson :size="16" />JSON
+          </ElButton>
+        </ElTooltip>
+        <ElTooltip content="导入 CSV 配置">
+          <ElButton
+            aria-label="导入 CSV 配置"
+            @click="emit('import', 'csv')"
+          >
+            <FileSpreadsheet :size="16" />CSV
+          </ElButton>
+        </ElTooltip>
+        <ElTooltip content="导出脱敏配置">
+          <ElButton
+            aria-label="导出配置"
+            @click="emit('export')"
+          >
+            <Download :size="16" />
+          </ElButton>
+        </ElTooltip>
       </ElButtonGroup>
-      <ElButton :disabled="!selectedPileCodes?.length" @click="store.batchStart(selectedPileCodes ?? [])"><Play :size="16" />批量启动</ElButton>
-      <ElButton :disabled="!selectedPileCodes?.length" @click="store.batchStop(selectedPileCodes ?? [])"><Square :size="16" />批量停止</ElButton>
+      <ElTooltip :content="store.batchStartDisabledReason || '启动所有已勾选的停止桩'">
+        <span><ElButton
+          :disabled="store.selectedPileCodes.length === 0"
+          @click="store.batchStartSelected()"
+        ><Play :size="16" />批量启动</ElButton></span>
+      </ElTooltip>
+      <ElTooltip :content="store.batchStopDisabledReason || '停止所有已勾选的运行桩'">
+        <span><ElButton
+          :disabled="store.selectedPileCodes.length === 0"
+          @click="store.batchStopSelected()"
+        ><Square :size="16" />批量停止</ElButton></span>
+      </ElTooltip>
     </div>
   </header>
 </template>

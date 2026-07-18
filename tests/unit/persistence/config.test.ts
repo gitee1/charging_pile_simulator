@@ -251,6 +251,9 @@ describe("pile configuration schema", () => {
   it.each([
     ["127.0.0.1", true],
     ["2001:db8::1", true],
+    [":", false],
+    [":::", false],
+    ["1::2::3", false],
     ["localhost", true],
     ["a-b.example", true],
     ["station.123", true],
