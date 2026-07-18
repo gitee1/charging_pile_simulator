@@ -1,13 +1,12 @@
 import type { GunCode } from '../../core/protocol/messages'
+import type { ScenarioFault, ScenarioTarget } from '../../core/domain/scenario-fault'
 import type { PileRuntime } from './pile-runtime'
 import type {
   FaultApplicationResult,
-  ScenarioFault,
   ScenarioRuntimePort,
   ScenarioProgressSnapshot,
   ScenarioSnapshotUpdate,
   ScenarioStopCause,
-  ScenarioTarget,
 } from './scenario-runner'
 
 export class ScenarioRuntimeRegistry implements ScenarioRuntimePort {

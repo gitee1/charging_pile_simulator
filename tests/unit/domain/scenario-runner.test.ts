@@ -577,7 +577,8 @@ describe('ScenarioRunner', () => {
       { type: 'CRC_CORRUPTION' }, { type: 'SPLIT_WRITE', parts: 2 }, { type: 'MERGE_FRAME' },
       { type: 'OMIT_HEARTBEAT' }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10 },
       { type: 'BILL_DELAY', delayMs: 10 }, { type: 'DUPLICATE_BILL' },
-      { type: 'WRONG_TRANSACTION_ID', value: 'bad' }, { type: 'WRONG_STOP_REASON', value: 255 },
+      { type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012' },
+      { type: 'WRONG_STOP_REASON', value: 0x40 },
       { type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 1, amount: 2 },
     ]
     for (const fault of faults) await runner.injectFault({ kind: 'CURRENT_GUN', target: dc }, fault)
@@ -616,6 +617,33 @@ describe('ScenarioRunner', () => {
     expect(events.at(-1)).toMatchObject({ pileId: 'ac-1', gunId: '01', result: 'APPLIED' })
   })
 
+  it('rejects invalid faults passed directly to the runtime runner', async () => {
+    const effects: ScenarioFault[] = []
+    const runner = new ScenarioRunner({
+      targets: [dc], mode: 'MANUAL', speed: 1,
+      runtimePort: {
+        applyFault: async (_target, fault) => { effects.push(fault); return 'APPLIED' },
+      },
+    })
+    await runner.start({ kind: 'CURRENT_GUN', target: dc })
+
+    await expect(runner.injectFault(
+      { kind: 'CURRENT_GUN', target: dc },
+      { type: 'BMS_TIMEOUT', durationMs: 300_001 } as never,
+    )).rejects.toThrow()
+    await expect(runner.injectFault(
+      { kind: 'CURRENT_GUN', target: dc },
+      { type: 'EMERGENCY_STOP', unexpected: true } as never,
+    )).rejects.toThrow()
+    expect(effects).toEqual([])
+
+    const input = { type: 'BMS_TIMEOUT' as const, durationMs: 1_000 }
+    await runner.injectFault({ kind: 'CURRENT_GUN', target: dc }, input)
+    input.durationMs = 2_000
+    expect(effects).toEqual([{ type: 'BMS_TIMEOUT', durationMs: 1_000 }])
+    expect(effects[0]).not.toBe(input)
+  })
+
   it('exposes executable BMS and bill fault effects', async () => {
     const runner = new ScenarioRunner({ targets: [dc], mode: 'MANUAL', speed: 1, now: () => 100 })
     runner.start({ kind: 'CURRENT_GUN', target: dc })
@@ -623,14 +651,14 @@ describe('ScenarioRunner', () => {
     await runner.injectFault(scope, { type: 'BMS_TIMEOUT', durationMs: 2_000 })
     await runner.injectFault(scope, { type: 'BILL_DELAY', delayMs: 0 })
     await runner.injectFault(scope, { type: 'DUPLICATE_BILL' })
-    await runner.injectFault(scope, { type: 'WRONG_TRANSACTION_ID', value: 'wrong-tx' })
-    await runner.injectFault(scope, { type: 'WRONG_STOP_REASON', value: 255 })
+    await runner.injectFault(scope, { type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012' })
+    await runner.injectFault(scope, { type: 'WRONG_STOP_REASON', value: 0x40 })
     await runner.injectFault(scope, { type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 9, amount: 8 })
     expect(runner.shouldOmitBms(dc, 2_099)).toBe(true)
     expect(runner.shouldOmitBms(dc, 2_100)).toBe(false)
     expect(await runner.prepareBills(dc, { transactionId: 'tx', stopReason: 0 })).toEqual([
-      { transactionId: 'wrong-tx', stopReason: 255, periodEnergyKwh: 9, periodAmount: 8 },
-      { transactionId: 'wrong-tx', stopReason: 255, periodEnergyKwh: 9, periodAmount: 8 },
+      { transactionId: '12345678901234567890123456789012', stopReason: 0x40, periodEnergyKwh: 9, periodAmount: 8 },
+      { transactionId: '12345678901234567890123456789012', stopReason: 0x40, periodEnergyKwh: 9, periodAmount: 8 },
     ])
   })
 
@@ -654,7 +682,7 @@ describe('ScenarioRunner', () => {
     await runner.start({ kind: 'CURRENT_GUN', target: ac })
     const scope = { kind: 'CURRENT_GUN' as const, target: ac }
     await runner.injectFault(scope, { type: 'DUPLICATE_BILL' })
-    await runner.injectFault(scope, { type: 'WRONG_TRANSACTION_ID', value: 'wrong-id' })
+    await runner.injectFault(scope, { type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012' })
     await runner.injectFault(scope, { type: 'WRONG_STOP_REASON', value: 0x40 })
     await runner.injectFault(scope, {
       type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 0, amount: 0,

@@ -1,16 +1,19 @@
 import { Buffer } from 'node:buffer'
 
 import { scenarioSchema, type Scenario } from '../../core/domain/models'
+import {
+  injectFaultCommandSchema,
+  scenarioFaultSchema,
+  type ScenarioFault,
+  type ScenarioScope,
+  type ScenarioTarget,
+} from '../../core/domain/scenario-fault'
 import { isScenarioSpeed } from '../../core/domain/scenario-speed'
-import type { BillRecord, GunFault } from '../../core/domain/gun-machine'
-import type { StartupFailure } from '../../core/domain/start-policy'
+import type { BillRecord } from '../../core/domain/gun-machine'
 import type { ScenarioTemplateStore as PersistedScenarioTemplateStore } from '../persistence/scenario-template-store'
 
-export type PileType = 'AC' | 'DC'
-export interface ScenarioTarget { readonly pileId: string; readonly gunId: string; readonly pileType: PileType }
-export type ScenarioScope =
-  | { readonly kind: 'CURRENT_GUN'; readonly target: ScenarioTarget }
-  | { readonly kind: 'ALL_SAME_TYPE'; readonly target: ScenarioTarget }
+export type { ScenarioFault, ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
+export type PileType = ScenarioTarget['pileType']
 export interface RunningParameters {
   readonly powerKw: number
   readonly batteryCapacityKwh: number
@@ -44,34 +47,6 @@ export interface ScenarioSnapshotUpdate {
   readonly target: ScenarioTarget
   readonly parameters: ScenarioRuntimeParameters
 }
-export type ScenarioFault =
-  | {
-      readonly type: 'START_FAILURE'
-      readonly timing: 'IMMEDIATE' | 'NEXT_STAGE'
-      readonly reason?: StartupFailure | 'number-mismatch'
-    }
-  | { readonly type: 'CHARGING_ABORT'; readonly reason: GunFault | StartupFailure }
-  | { readonly type: 'EMERGENCY_STOP' }
-  | { readonly type: 'BMS_TIMEOUT'; readonly durationMs: number }
-  | { readonly type: 'CRC_CORRUPTION' }
-  | { readonly type: 'SPLIT_WRITE'; readonly parts: number }
-  | { readonly type: 'MERGE_FRAME' }
-  | { readonly type: 'OMIT_HEARTBEAT' }
-  | { readonly type: 'PLATFORM_RESPONSE_DELAY'; readonly delayMs: number }
-  | { readonly type: 'BILL_DELAY'; readonly delayMs: number }
-  | { readonly type: 'DUPLICATE_BILL' }
-  | { readonly type: 'WRONG_TRANSACTION_ID'; readonly value: string }
-  | { readonly type: 'WRONG_STOP_REASON'; readonly value: number }
-  | {
-      readonly type: 'ILLEGAL_PERIOD_TOTALS'
-      readonly energyKwh: number
-      readonly amount: number
-      readonly buckets?: Partial<Record<'sharp' | 'peak' | 'flat' | 'valley', {
-        readonly energyTenThousandths: string
-        readonly amountTenThousandths: string
-      }>>
-    }
-
 type EndCondition = {
   readonly kind: 'SOC' | 'ENERGY' | 'AMOUNT' | 'DURATION'
   readonly target: number
@@ -151,8 +126,6 @@ const STAGES = {
   AC: ['AC_PREPARE', 'AC_CHARGING', 'AC_STOPPING', 'COMPLETE'],
   DC: ['DC_HANDSHAKE', 'DC_PARAMETERS', 'DC_CHARGING', 'DC_STOPPING', 'COMPLETE'],
 } as const
-const MAX_PLATFORM_RESPONSE_DELAY_MS = 300_000
-
 function targetKey(target: ScenarioTarget): string { return `${target.pileId}\u0000${target.gunId}` }
 function validateParameters(value: RunningParameters): RunningParameters {
   const power = decimalToScaled(value.powerKw, 3)
@@ -480,15 +453,16 @@ export class ScenarioRunner {
   async deleteTemplate(id: string): Promise<void> { await this.templateStore.delete(id) }
 
   async injectFault(scope: ScenarioScope, fault: ScenarioFault): Promise<void> {
-    validateScenarioFault(fault)
-    for (const target of this.resolveScope(scope)) {
+    const command = injectFaultCommandSchema.parse({ scope, fault })
+    for (const target of this.resolveScope(command.scope)) {
+      const ownedFault = structuredClone(command.fault)
       const state = this.states.get(targetKey(target))
       if (!state) {
         const queue = this.pendingFaults.get(targetKey(target)) ?? []
-        queue.push(structuredClone(fault))
+        queue.push(ownedFault)
         this.pendingFaults.set(targetKey(target), queue)
-        await this.logFault(target, fault, 'QUEUED')
-      } else await this.applyFault(target, fault)
+        await this.logFault(target, ownedFault, 'QUEUED')
+      } else await this.applyFault(target, ownedFault)
     }
   }
 
@@ -807,11 +781,6 @@ function scenarioEndCondition(scenario?: Scenario): EndCondition | undefined {
 function isTransportFault(fault: ScenarioFault): fault is TransportFault {
   return ['CRC_CORRUPTION', 'SPLIT_WRITE', 'MERGE_FRAME', 'OMIT_HEARTBEAT', 'PLATFORM_RESPONSE_DELAY'].includes(fault.type)
 }
-function validateScenarioFault(fault: ScenarioFault): void {
-  if (fault.type === 'PLATFORM_RESPONSE_DELAY' &&
-    (!Number.isSafeInteger(fault.delayMs) || fault.delayMs < 0 || fault.delayMs > MAX_PLATFORM_RESPONSE_DELAY_MS))
-    throw new RangeError(`Platform response delay must be from 0 to ${MAX_PLATFORM_RESPONSE_DELAY_MS}ms`)
-}
 function transportFaultMatches(fault: TransportFault, context: TransportWriteContext): boolean {
   if (fault.type === 'OMIT_HEARTBEAT') return context.type === 0x03
   if (fault.type === 'PLATFORM_RESPONSE_DELAY') return context.role === 'RESPONSE'
@@ -843,8 +812,7 @@ export class TransportFaultAdapter {
   ) => Promise<void>) {}
   get savedFault(): TransportFault | undefined { return this.saved ? structuredClone(this.saved) : undefined }
   setSavedFault(fault?: TransportFault): void {
-    if (fault) validateScenarioFault(fault)
-    this.saved = fault ? structuredClone(fault) : undefined
+    this.saved = fault ? scenarioFaultSchema.parse(fault) as TransportFault : undefined
   }
 
   async send(
@@ -856,8 +824,9 @@ export class TransportFaultAdapter {
     if (this.closed) throw new Error('Transport fault adapter is closed')
     if (signal?.aborted) throw new Error('Transport write aborted')
     if (!Buffer.isBuffer(validFrame)) throw new TypeError('Transport adapter requires encoded bytes')
-    const fault = oneShotOverride ?? this.saved
-    if (fault) validateScenarioFault(fault)
+    const fault = oneShotOverride
+      ? scenarioFaultSchema.parse(oneShotOverride) as TransportFault
+      : this.saved
     if (fault && !transportFaultMatches(fault, context)) {
       await this.write(Buffer.from(validFrame), signal, context)
       return

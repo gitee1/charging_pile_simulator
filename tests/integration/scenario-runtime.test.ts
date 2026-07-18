@@ -1044,7 +1044,9 @@ describe('Task11 production runtime integration', () => {
       } })
       await gun.dispatch({ type: 'enterCharging', now: base + 3 })
       await runner.injectFault({ kind: 'CURRENT_GUN', target }, { type: 'DUPLICATE_BILL' })
-      await runner.injectFault({ kind: 'CURRENT_GUN', target }, { type: 'WRONG_TRANSACTION_ID', value: 'runtime-wrong-id' })
+      await runner.injectFault({ kind: 'CURRENT_GUN', target }, {
+        type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012',
+      })
       await runner.injectFault({ kind: 'CURRENT_GUN', target }, {
         type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 0, amount: 0,
         buckets: { sharp: { energyTenThousandths: '99', amountTenThousandths: '88' } },

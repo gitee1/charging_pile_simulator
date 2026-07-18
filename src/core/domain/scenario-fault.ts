@@ -1,0 +1,133 @@
+import { z } from 'zod'
+
+const startupFailureValues = [
+  'unplugged',
+  'offline',
+  'device-fault',
+  'module-fault',
+  'emergency-stop',
+  'no-billing-model',
+  'already-charging',
+  'bms-not-ready',
+  'temperature',
+  'battery-reversed',
+  'electronic-lock',
+  'contactor',
+  'insulation',
+  'bms-handshake-timeout',
+  'bms-identification-timeout',
+  'bms-parameters-timeout',
+  'bms-ready-timeout',
+  'bms-status-timeout',
+  'bms-demand-timeout',
+  'bms-information-timeout',
+  'other',
+] as const
+
+const gunFaultValues = [
+  'device-fault',
+  'module-fault',
+  'temperature',
+  'electronic-lock',
+] as const
+
+const bmsAbortReasons = new Set<string>([
+  'bms-not-ready',
+  'bms-handshake-timeout',
+  'bms-identification-timeout',
+  'bms-parameters-timeout',
+  'bms-ready-timeout',
+  'bms-status-timeout',
+  'bms-demand-timeout',
+  'bms-information-timeout',
+])
+
+const protocolStopReasons = [
+  0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
+  0x4a, 0x4b, 0x4f, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+  0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x65,
+  0x6a, 0x6b, 0x71, 0x72, 0x74, 0x77, 0x83,
+] as const
+
+const boundedInteger = (maximum: number) => z.number().int().min(0).max(maximum)
+const protocolDecimal = z.number().finite().nonnegative().max(429_496.7295).refine(
+  (value) => Number.isInteger(value * 10_000),
+  'Value must have at most four decimal places',
+)
+const protocolUint32Text = z.string().regex(/^\d+$/).refine(
+  (value) => BigInt(value) <= 0xffff_ffffn,
+  'Value must fit an unsigned 32-bit integer',
+)
+
+const periodBucketSchema = z.object({
+  energyTenThousandths: protocolUint32Text,
+  amountTenThousandths: protocolUint32Text,
+}).strict()
+
+const periodBucketsSchema = z.object({
+  sharp: periodBucketSchema.optional(),
+  peak: periodBucketSchema.optional(),
+  flat: periodBucketSchema.optional(),
+  valley: periodBucketSchema.optional(),
+}).strict()
+
+export const scenarioFaultSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('START_FAILURE'),
+    timing: z.enum(['IMMEDIATE', 'NEXT_STAGE']),
+    reason: z.enum([...startupFailureValues, 'number-mismatch']).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal('CHARGING_ABORT'),
+    reason: z.enum([...new Set([...gunFaultValues, ...startupFailureValues])]),
+  }).strict(),
+  z.object({ type: z.literal('EMERGENCY_STOP') }).strict(),
+  z.object({ type: z.literal('BMS_TIMEOUT'), durationMs: boundedInteger(300_000) }).strict(),
+  z.object({ type: z.literal('CRC_CORRUPTION') }).strict(),
+  z.object({ type: z.literal('SPLIT_WRITE'), parts: z.number().int().min(2).max(64) }).strict(),
+  z.object({ type: z.literal('MERGE_FRAME') }).strict(),
+  z.object({ type: z.literal('OMIT_HEARTBEAT') }).strict(),
+  z.object({ type: z.literal('PLATFORM_RESPONSE_DELAY'), delayMs: boundedInteger(300_000) }).strict(),
+  z.object({ type: z.literal('BILL_DELAY'), delayMs: boundedInteger(86_400_000) }).strict(),
+  z.object({ type: z.literal('DUPLICATE_BILL') }).strict(),
+  z.object({ type: z.literal('WRONG_TRANSACTION_ID'), value: z.string().regex(/^\d{32}$/) }).strict(),
+  z.object({ type: z.literal('WRONG_STOP_REASON'), value: z.union(protocolStopReasons.map((value) => z.literal(value))) }).strict(),
+  z.object({
+    type: z.literal('ILLEGAL_PERIOD_TOTALS'),
+    energyKwh: protocolDecimal,
+    amount: protocolDecimal,
+    buckets: periodBucketsSchema.optional(),
+  }).strict(),
+])
+
+const scenarioTargetSchema = z.object({
+  pileId: z.string(),
+  gunId: z.string(),
+  pileType: z.enum(['AC', 'DC']),
+}).strict()
+
+export const scenarioScopeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('CURRENT_GUN'), target: scenarioTargetSchema }).strict(),
+  z.object({ kind: z.literal('ALL_SAME_TYPE'), target: scenarioTargetSchema }).strict(),
+])
+
+export const injectFaultCommandSchema = z.object({
+  scope: scenarioScopeSchema,
+  fault: scenarioFaultSchema,
+}).strict().superRefine(({ scope, fault }, context) => {
+  if (scope.target.pileType !== 'AC') return
+  const isBmsFault = fault.type === 'BMS_TIMEOUT' ||
+    (fault.type === 'CHARGING_ABORT' && bmsAbortReasons.has(fault.reason))
+  if (isBmsFault) {
+    context.addIssue({
+      code: 'custom',
+      path: ['fault'],
+      message: 'BMS faults require a DC target',
+    })
+  }
+})
+
+export type ScenarioFault = z.infer<typeof scenarioFaultSchema>
+export type ScenarioScope = z.infer<typeof scenarioScopeSchema>
+export type ScenarioTarget = ScenarioScope['target']
+export type InjectFaultCommand = z.infer<typeof injectFaultCommandSchema>
