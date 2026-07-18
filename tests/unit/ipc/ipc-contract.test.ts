@@ -1,0 +1,52 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  CONTRACT_VERSION,
+  OPERATION_SCHEMAS,
+  exportRequestSchema,
+  logQueryRequestSchema,
+  parseRequest,
+  serializeDto,
+} from '../../../src/shared/ipc-contract'
+import { IPC_CHANNELS, IPC_OPERATION_CHANNELS } from '../../../src/main/ipc/channels'
+
+describe('typed IPC contract', () => {
+  it('has one versioned channel and schema for every operation', () => {
+    expect(CONTRACT_VERSION).toBe('v1')
+    const operations = Object.keys(OPERATION_SCHEMAS).sort()
+    expect(operations.length).toBeGreaterThan(40)
+    expect(Object.keys(IPC_OPERATION_CHANNELS).sort()).toEqual(operations)
+    expect(new Set(Object.values(IPC_OPERATION_CHANNELS)).size).toBe(operations.length)
+    for (const channel of Object.values(IPC_CHANNELS)) expect(channel).toMatch(/^ykc:v1:[a-z][a-z0-9-]+$/)
+  })
+
+  it('rejects unknown keys, empty IDs, enum values and renderer paths', () => {
+    expect(parseRequest('getSnapshot', { unexpected: true })).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    expect(parseRequest('pileGet', { pileId: '' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileGet', { pileId: 'C:\\secret\\config.json' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileList', { pageSize: 0 })).toMatchObject({ ok: false })
+    expect(parseRequest('pileList', { pageSize: 501 })).toMatchObject({ ok: false })
+    expect(parseRequest('pileList', { pageSize: 10, direction: 'sideways' })).toMatchObject({ ok: false })
+  })
+
+  it('keeps import and export requests path-free', () => {
+    expect(parseRequest('configurationImportJson', { kind: 'configuration', path: 'x.json' })).toMatchObject({ ok: false })
+    expect(parseRequest('configurationImportJson', { kind: 'configuration' })).toMatchObject({ ok: true })
+    expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true }).success).toBe(true)
+    expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true, path: 'x' }).success).toBe(false)
+  })
+
+  it('serializes bigint, Date, Buffer and nested values into JSON-safe data', () => {
+    const value = serializeDto({ count: 3n, at: new Date('2026-01-02T03:04:05.000Z'), bytes: Buffer.from('ab'), nested: [{ ok: true }] })
+    expect(value).toEqual({ count: '3', at: '2026-01-02T03:04:05.000Z', bytes: '6162', nested: [{ ok: true }] })
+    expect(() => serializeDto(new Map())).toThrow()
+    expect(() => JSON.stringify(value)).not.toThrow()
+  })
+
+  it('uses bounded cursor paging and stable result envelopes', () => {
+    expect(logQueryRequestSchema.safeParse({ pageSize: 1 }).success).toBe(true)
+    expect(logQueryRequestSchema.safeParse({ pageSize: 500 }).success).toBe(true)
+    expect(logQueryRequestSchema.safeParse({ pageSize: 501 }).success).toBe(false)
+    expect(parseRequest('logQuery', { pageSize: 2 })).toMatchObject({ ok: true, value: { pageSize: 2 } })
+  })
+})
