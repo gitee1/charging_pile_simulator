@@ -89,6 +89,23 @@ export class AppService {
 
   handle = this.execute.bind(this)
 
+  // Stable named methods used by the main-process IPC boundary.
+  bootstrap(request: unknown = {}) { return this.execute('bootstrap', request) }
+  getSnapshotOperation(request: unknown = {}) { return this.execute('getSnapshot', request) }
+  takeGun(request: unknown) { return this.execute('take', request) }
+  returnGun(request: unknown) { return this.execute('return', request) }
+  plugGun(request: unknown) { return this.execute('plug', request) }
+  startByCard(request: unknown) { return this.execute('startByCard', request) }
+  startByVin(request: unknown) { return this.execute('startByVin', request) }
+  bmsReady(request: unknown) { return this.execute('bmsReady', request) }
+  bmsAbnormal(request: unknown) { return this.execute('bmsAbnormal', request) }
+  pauseScenario(request: unknown) { return this.execute('pauseScenario', request) }
+  resumeScenario(request: unknown) { return this.execute('resumeScenario', request) }
+  exportConfiguration(request: unknown) { return this.execute('configurationExport', request) }
+  exportTestBundle(request: unknown) { return this.execute('testBundleExport', request) }
+  exportApprovedBundle(request: unknown) { return this.execute('approvedBundleExport', request) }
+  exportLogs(request: unknown) { return this.execute('logExport', request) }
+
   getSnapshot(): SnapshotDto { return this.latest }
   subscribe(id: string, observer: (snapshot: SnapshotDto) => unknown): void {
     this.pendingSubscribers.set(id, observer)
