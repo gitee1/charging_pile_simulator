@@ -284,6 +284,10 @@ describe('gun isolation', () => {
     expect(retry?.automaticAttempts).toBe(0)
     await vi.waitFor(() => expect(runtime.protocolEvents.some(({ direction, detail }) =>
       direction === 'error' && detail?.includes('offline at'))).toBe(true))
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
+    expect(runtime.billTimerCount).toBe(0)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(transport.writes.filter((type) => type === 0x3b)).toHaveLength(1)
 
     transport.failing = false
     transport.armed = false

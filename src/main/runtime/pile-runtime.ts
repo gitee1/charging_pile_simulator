@@ -113,6 +113,8 @@ interface LocalSettingsSnapshot {
   readonly pending?: { readonly ratedPowerWatts: string; readonly testClockOffsetMs: number }
 }
 
+type BillTimerPolicy = 'transition-effects' | 'preserve-pending'
+
 export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
   readonly billRetries = new Map<string, BillRetryState>()
@@ -322,17 +324,17 @@ export class PileRuntime {
       const send = requested.effects.find((effect) => effect.type === 'send')
       if (!send) return false
       if (!await this.billRepository.compareAndSet(requested.state, current, signal)) continue
-      this.applyBillTransition(current, requested, generation)
+      this.applyBillTransition(current, requested, generation, 'preserve-pending')
       try {
         await this.writeActiveRaw(send.message)
         await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
           type: 'writeSucceeded', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual',
-        }), generation)
+        }), generation, 'preserve-pending')
         return true
       } catch (error) {
         await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
           type: 'writeFailed', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual', reason: String(error),
-        }), generation)
+        }), generation, 'preserve-pending')
         throw error
       }
     }
@@ -1143,19 +1145,22 @@ export class PileRuntime {
     previous: BillRetryState,
     transition: ReturnType<typeof advanceBillRetry>,
     generation: number,
+    timerPolicy: BillTimerPolicy = 'transition-effects',
   ): void {
     this.billRetries.set(previous.transactionKey, transition.state)
     const timer = this.billTimers.get(previous.transactionKey)
-    if (timer !== undefined) {
+    const schedule = transition.effects.find((effect) => effect.type === 'schedule')
+    const preservePending = timerPolicy === 'preserve-pending' && schedule === undefined &&
+      transition.state.status === 'pending' && transition.state.nextRetryAt !== undefined
+    if (!preservePending && timer !== undefined) {
       this.scheduler.clear(timer)
       if (this.billTimers.get(previous.transactionKey) === timer) {
         this.billTimers.delete(previous.transactionKey)
       }
     }
-    const schedule = transition.effects.find((effect) => effect.type === 'schedule')
     if (schedule && this.started && generation === this.lifecycleGeneration) {
       this.restoreBill(transition.state, generation)
-    } else if (transition.state.status === 'pending' && transition.state.nextRetryAt !== undefined &&
+    } else if (preservePending && timer === undefined &&
       this.started && generation === this.lifecycleGeneration) {
       this.restoreBill(transition.state, generation)
     }
@@ -1165,6 +1170,7 @@ export class PileRuntime {
     transactionKey: string,
     transition: (state: BillRetryState) => ReturnType<typeof advanceBillRetry>,
     generation = this.lifecycleGeneration,
+    timerPolicy: BillTimerPolicy = 'transition-effects',
   ): Promise<void> {
     const signal = this.lifecycleController.signal
     if (!this.started || generation !== this.lifecycleGeneration) return
@@ -1174,7 +1180,7 @@ export class PileRuntime {
       const next = transition(current)
       if (await this.billRepository.compareAndSet(next.state, current, signal)) {
         if (!this.started || generation !== this.lifecycleGeneration) return
-        this.applyBillTransition(current, next, generation)
+        this.applyBillTransition(current, next, generation, timerPolicy)
         return
       }
     }
