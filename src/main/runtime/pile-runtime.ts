@@ -321,28 +321,35 @@ export class PileRuntime {
     const generation = this.lifecycleGeneration
     const signal = this.lifecycleController.signal
     if (!this.started) return false
-    for (let conflict = 0; conflict < 8; conflict += 1) {
-      const current = this.billRepository.read(transactionKey)
-      if (!current || !['pending', 'rejected', 'exhausted'].includes(current.status)) return false
-      const requested = advanceBillRetry(current, { type: 'manualResend', now: Math.max(this.now(), current.bill.createdAt) })
-      const send = requested.effects.find((effect) => effect.type === 'send')
-      if (!send) return false
-      if (!await this.billRepository.compareAndSet(requested.state, current, signal)) continue
-      this.applyBillTransition(current, requested, generation, 'preserve-pending')
-      try {
-        await this.writeActiveRaw(send.message)
-        await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
-          type: 'writeSucceeded', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual',
-        }), generation, 'preserve-pending')
-        return true
-      } catch (error) {
-        await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
-          type: 'writeFailed', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual', reason: String(error),
-        }), generation, 'preserve-pending')
-        throw error
+    const flight = (async (): Promise<boolean> => {
+      for (let conflict = 0; conflict < 8; conflict += 1) {
+        this.assertStartCurrent(generation, signal)
+        const current = this.billRepository.read(transactionKey)
+        if (!current || !['pending', 'rejected', 'exhausted'].includes(current.status)) return false
+        const requested = advanceBillRetry(current, { type: 'manualResend', now: Math.max(this.now(), current.bill.createdAt) })
+        const send = requested.effects.find((effect) => effect.type === 'send')
+        if (!send) return false
+        if (!await this.billRepository.compareAndSet(requested.state, current, signal)) continue
+        this.assertStartCurrent(generation, signal)
+        this.applyBillTransition(current, requested, generation, 'preserve-pending')
+        try {
+          await this.writeActiveRaw(send.message, signal)
+          this.assertStartCurrent(generation, signal)
+          await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
+            type: 'writeSucceeded', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual',
+          }), generation, 'preserve-pending')
+          return true
+        } catch (error) {
+          if (!this.started || generation !== this.lifecycleGeneration || signal.aborted) throw error
+          await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
+            type: 'writeFailed', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual', reason: String(error),
+          }), generation, 'preserve-pending')
+          throw error
+        }
       }
-    }
-    throw new Error(`Bill CAS conflict limit reached for ${transactionKey}`)
+      throw new Error(`Bill CAS conflict limit reached for ${transactionKey}`)
+    })()
+    return this.trackRuntimeOperation(flight)
   }
 
   start(): Promise<void> {

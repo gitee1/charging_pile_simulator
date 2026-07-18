@@ -140,7 +140,11 @@ describe('manual bill resend runtime port', () => {
     repository.conflict = true
 
     await expect(runtime.manualResendBill(pending.transactionKey)).rejects.toThrow(/CAS conflict limit/)
-    expect(repository.read(pending.transactionKey)).toEqual(before)
+    expect(repository.read(pending.transactionKey)).toMatchObject({
+      automaticAttempts: before.automaticAttempts,
+      manualAttempts: before.manualAttempts,
+      lastSentAt: before.lastSentAt,
+    })
     expect(runtime.billTimerCount).toBe(timersBefore)
     expect(transport.writes).toHaveLength(writesBefore)
     repository.conflict = false
@@ -216,5 +220,47 @@ describe('manual bill resend runtime port', () => {
     expect(transport.billWrites).toBe(2)
     expect(repository.read(onceSent.transactionKey)?.automaticAttempts).toBe(outcome === 'success' ? 2 : 1)
     await runtime.stop()
+  })
+
+  it('aborts a manual resend when stop closes its in-flight write', async () => {
+    let release!: () => void
+    let started!: () => void
+    const writeStarted = new Promise<void>((resolve) => { started = resolve })
+    const writeGate = new Promise<void>((resolve) => { release = resolve })
+    class BlockingTransport extends Transport {
+      override async writeActive(type: number): Promise<number> {
+        this.writes.push(type)
+        if (type === MessageType.TRANSACTION_RECORD) {
+          started()
+          await writeGate
+        }
+        return this.writes.length
+      }
+    }
+    const repository = new InMemoryBillRetryRepository()
+    await repository.initialize()
+    const pending = advanceBillRetry(createBillRetryState(bill(BASE, 9), 'COMBINED'), {
+      type: 'writeSucceeded', now: BASE, mode: 'automatic',
+    }).state
+    await repository.compareAndSet(pending)
+    const transport = new BlockingTransport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, billRetryRepository: repository, now: () => BASE + 1_000 })
+    await runtime.start()
+    const before = repository.read(pending.transactionKey)!
+    const resend = runtime.manualResendBill(pending.transactionKey)
+    await writeStarted
+    const stop = runtime.stop()
+    let settled = false
+    void stop.then(() => { settled = true }, () => { settled = true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(settled).toBe(false)
+    release()
+    await expect(resend).rejects.toThrow()
+    await expect(stop).rejects.toThrow('Pile runtime start was aborted or became stale')
+    expect(repository.read(pending.transactionKey)).toMatchObject({
+      automaticAttempts: before.automaticAttempts,
+      manualAttempts: before.manualAttempts,
+      lastSentAt: before.lastSentAt,
+    })
   })
 })

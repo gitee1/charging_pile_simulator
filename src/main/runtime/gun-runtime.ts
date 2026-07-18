@@ -617,6 +617,7 @@ export class GunRuntime {
     })
     this.billingAt = attempt.createdAt
     this.simulatedElapsedMilliseconds = 0n
+    this.updatePowerSnapshot()
     this.advanceBilling(now)
   }
 
@@ -641,9 +642,7 @@ export class GunRuntime {
     const at = Math.max(now, this.billingAt)
     if (at === this.billingAt) return
     const speed = this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1
-    this.requestedPowerWatts = this.scenarioParameters()?.powerWatts ?? this.options.chargingPowerWatts ?? 10_000n
-    const cap = (this.state.startAttempt?.ratedPowerWatts ?? this.effectiveLocalSettings.ratedPowerWatts) * BigInt(this.platformPowerPercent) / 100n
-    this.effectivePowerWatts = this.requestedPowerWatts < cap ? this.requestedPowerWatts : cap
+    this.updatePowerSnapshot()
     this.billingEngine.advance({
       systemTimeMs: at,
       powerWatts: this.effectivePowerWatts,
@@ -696,11 +695,19 @@ export class GunRuntime {
   }
 
   private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {
-    if (!scenario || scenario.powerWatts <= 0n) return 0
+    const powerWatts = this.effectivePowerWatts > 0n ? this.effectivePowerWatts : scenario?.powerWatts ?? 0n
+    if (!scenario || powerWatts <= 0n) return 0
     const target = Math.max(soc, scenario.targetSoc)
     const capacityDeciWh = this.lockedSessionScenario?.batteryCapacityDeciWh ?? scenario.batteryCapacityDeciWh
     const remainingDeciWh = capacityDeciWh * BigInt(Math.max(0, target - soc)) / 100n
-    return Number((remainingDeciWh * 6n + scenario.powerWatts - 1n) / scenario.powerWatts)
+    return Number((remainingDeciWh * 6n + powerWatts - 1n) / powerWatts)
+  }
+
+  private updatePowerSnapshot(): void {
+    const scenarioPower = this.scenarioParameters()?.powerWatts
+    this.requestedPowerWatts = scenarioPower ?? this.options.chargingPowerWatts ?? 10_000n
+    const cap = (this.state.startAttempt?.ratedPowerWatts ?? this.effectiveLocalSettings.ratedPowerWatts) * BigInt(this.platformPowerPercent) / 100n
+    this.effectivePowerWatts = this.requestedPowerWatts < cap ? this.requestedPowerWatts : cap
   }
 
   private settlementWaiter(transactionKey: string) {
