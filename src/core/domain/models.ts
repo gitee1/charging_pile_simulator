@@ -3,8 +3,10 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import { isScenarioSpeed } from "./scenario-speed";
+import { pileConfigSchema, pileListSchema } from "./pile-fields";
 
 export { SCENARIO_SPEEDS, type ScenarioSpeed } from "./scenario-speed";
+export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, pileConfigSchema, pileInputSchema, pileListSchema, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey, type PileInput } from "./pile-fields";
 
 export class CsvFormatError extends Error {
   readonly row: number;
@@ -247,8 +249,8 @@ const PILE_FIELD_DEFINITIONS = [
   ),
 ] as const satisfies readonly PileFieldDefinition[];
 
-export type PileFieldKey = (typeof PILE_FIELD_DEFINITIONS)[number]["key"];
-export type PileFieldDescriptor = Readonly<PileFieldMetadata<PileFieldKey>>;
+type LegacyPileFieldKey = (typeof PILE_FIELD_DEFINITIONS)[number]["key"];
+type LegacyPileFieldDescriptor = Readonly<PileFieldMetadata<LegacyPileFieldKey>>;
 
 type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
   [F in D[number] as F["key"]]: F["schema"];
@@ -263,11 +265,11 @@ function schemasFromDefinitions<const D extends readonly PileFieldDefinition[]>(
 }
 
 const pileShape = schemasFromDefinitions(PILE_FIELD_DEFINITIONS);
-const pileInputSchema = z
+const legacyPileInputSchema = z
   .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
   .strict();
 
-export type PileInput = z.input<typeof pileInputSchema>;
+type LegacyPileInput = z.input<typeof legacyPileInputSchema>;
 
 type PileBaseDefaultKey =
   | "pileType"
@@ -291,8 +293,8 @@ type PileBaseDefaultKey =
   | "billRetryPolicy"
   | "defaultScenarioId";
 
-export type PileBaseDefaults = Readonly<
-  Required<Pick<PileInput, PileBaseDefaultKey>>
+type LegacyPileBaseDefaults = Readonly<
+  Required<Pick<LegacyPileInput, PileBaseDefaultKey>>
 >;
 
 function deepFreeze<T>(value: T): T {
@@ -307,18 +309,18 @@ function immutableDefault(factory: () => unknown): unknown {
   return deepFreeze(factory());
 }
 
-function defaultSnapshot(): PileBaseDefaults {
+function defaultSnapshot(): LegacyPileBaseDefaults {
   return Object.fromEntries(
     PILE_FIELD_DEFINITIONS.flatMap((field) =>
       field.defaultFactory ? [[field.key, field.defaultFactory()]] : [],
     ),
-  ) as PileBaseDefaults;
+  ) as LegacyPileBaseDefaults;
 }
 
-export const PILE_DEFAULTS: PileBaseDefaults = deepFreeze(defaultSnapshot());
-export const PILE_FIELD_DESCRIPTORS = Object.freeze(
+const LEGACY_PILE_DEFAULTS: LegacyPileBaseDefaults = deepFreeze(defaultSnapshot());
+const LEGACY_PILE_FIELD_DESCRIPTORS = Object.freeze(
   PILE_FIELD_DEFINITIONS.map((field) => {
-    const descriptor: PileFieldDescriptor = {
+    const descriptor: LegacyPileFieldDescriptor = {
       key: field.key,
       label: field.label,
       control: field.control,
@@ -342,10 +344,10 @@ export const PILE_FIELD_DESCRIPTORS = Object.freeze(
       });
     return Object.freeze(descriptor);
   }),
-) satisfies readonly PileFieldDescriptor[];
-export function createDefaultPileConfig(
+) satisfies readonly LegacyPileFieldDescriptor[];
+function createLegacyDefaultPileConfig(
   pileType: "AC" | "DC",
-): Readonly<Omit<PileInput, "pileCode">> {
+): Readonly<Omit<LegacyPileInput, "pileCode">> {
   const ratedPower = PILE_FIELD_DEFINITIONS.find(
     (field) => field.key === "ratedPowerKw",
   );
@@ -362,7 +364,7 @@ export function createDefaultPileConfig(
   });
 }
 
-export const pileConfigSchema = pileInputSchema.transform((pile) => ({
+const legacyPileConfigSchema = legacyPileInputSchema.transform((pile) => ({
   ...pile,
   reconnectDelays: [...pile.reconnectDelays],
   nonstandardTest:
@@ -372,8 +374,8 @@ export const pileConfigSchema = pileInputSchema.transform((pile) => ({
     pile.bmsInterval !== 15,
 }));
 
-export const pileListSchema = z
-  .array(pileConfigSchema)
+const legacyPileListSchema = z
+  .array(legacyPileConfigSchema)
   .max(MAX_CONFIGURATION_ITEMS)
   .superRefine((piles, context) => {
     const seen = new Set<string>();
@@ -387,6 +389,11 @@ export const pileListSchema = z
       seen.add(pile.pileCode);
     });
   });
+
+void LEGACY_PILE_DEFAULTS;
+void LEGACY_PILE_FIELD_DESCRIPTORS;
+void createLegacyDefaultPileConfig;
+void legacyPileListSchema;
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 const decimalText = (fractionDigits: number, integerDigits = 12) =>

@@ -1,0 +1,168 @@
+import { computed, reactive } from 'vue'
+
+import type { PileInput } from '../../../core/domain/pile-fields'
+import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
+import { getAppStore } from './app-singleton'
+
+export interface PileSnapshot {
+  readonly id: string
+  readonly pileCode: string
+  readonly pileType: 'AC' | 'DC'
+  readonly status: string
+  readonly connected: boolean
+  readonly loggedIn: boolean
+  readonly gunCount: number
+  readonly guns: readonly { readonly gunCode: string; readonly status?: string }[]
+  readonly config: Readonly<Record<string, unknown>>
+}
+
+type PileApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
+type GlobalSelection = { selectPile(id: string | null): void }
+type SnapshotEnvelope = { revision?: unknown; piles?: unknown; value?: unknown }
+
+const ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  INVALID_REQUEST: '请求参数不正确，请检查后重试',
+  NOT_FOUND: '未找到指定充电桩',
+  CONFLICT: '桩号已存在，请确认是否替换',
+  DUPLICATE: '桩号已存在，请确认是否替换',
+  CAPACITY_EXCEEDED: '最多可配置 10 台充电桩',
+  INTERNAL_ERROR: '操作失败，请稍后重试',
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function extractPiles(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value
+  const outer = record(value)
+  if (Array.isArray(outer.piles)) return outer.piles
+  const nested = record(outer.piles)
+  return Array.isArray(nested.piles) ? nested.piles : []
+}
+
+function normalizePile(value: unknown): PileSnapshot {
+  const source = record(value)
+  const config = { ...record(source.config), ...source }
+  delete config.config
+  const pileCode = String(source.pileCode ?? source.id ?? '')
+  const rawGuns = Array.isArray(source.guns) ? source.guns : []
+  const gunCount = Number(source.gunCount ?? rawGuns.length ?? 0)
+  const status = String(source.status ?? source.runtimeStatus ?? 'STOPPED').toUpperCase()
+  const connection = String(source.connectionStatus ?? '').toUpperCase()
+  const login = String(source.loginStatus ?? '').toUpperCase()
+  return Object.freeze({
+    id: String(source.id ?? pileCode),
+    pileCode,
+    pileType: source.pileType === 'AC' ? 'AC' : 'DC',
+    status,
+    connected: source.connected === true || connection === 'CONNECTED',
+    loggedIn: source.loggedIn === true || source.authenticated === true || login === 'LOGGED_IN' || login === 'SUCCESS',
+    gunCount: Number.isInteger(gunCount) && gunCount >= 0 ? gunCount : 0,
+    guns: Object.freeze(rawGuns.map((gun, index) => {
+      const item = record(gun)
+      return Object.freeze({ gunCode: String(item.gunCode ?? item.id ?? index + 1).padStart(2, '0'), ...(item.status ? { status: String(item.status) } : {}) })
+    })),
+    config: Object.freeze({ ...config }),
+  })
+}
+
+function validResult(operation: string, value: unknown): value is OperationResult<unknown> {
+  if (!value || typeof value !== 'object') return false
+  const result = value as Partial<OperationResult<unknown>>
+  return typeof result.ok === 'boolean' && result.contractVersion === 'v1' && result.operation === operation
+}
+
+function operationError(code: string, message: string): string {
+  if (/duplicate pile code/i.test(message)) return '桩号已存在，请确认是否替换'
+  if (/capacity is 10/i.test(message)) return '最多可配置 10 台充电桩'
+  if (/only be (?:edited|deleted) while stopped/i.test(message)) return '请先停止充电桩再执行此操作'
+  return ERROR_MESSAGES[code] ?? message ?? '操作失败，请稍后重试'
+}
+
+export function createPilesStore(api: PileApi = window.ykc, globalSelection: GlobalSelection | undefined = getAppStore()) {
+  const state = reactive({ revision: 0, piles: [] as PileSnapshot[], selectedPileCode: null as string | null, busy: false, error: '', notice: '' })
+
+  const consumeSnapshot = (snapshot: unknown): boolean => {
+    const envelope = record(snapshot) as SnapshotEnvelope
+    const revision = Number(envelope.revision)
+    if (!Number.isSafeInteger(revision) || revision <= state.revision) return false
+    const next = extractPiles(snapshot).map(normalizePile)
+    const selected = state.selectedPileCode
+    state.revision = revision
+    state.piles = next
+    state.selectedPileCode = selected && next.some((pile) => pile.pileCode === selected) ? selected : next[0]?.pileCode ?? null
+    const selectedPile = next.find((pile) => pile.pileCode === state.selectedPileCode)
+    globalSelection?.selectPile(selectedPile?.id ?? null)
+    return true
+  }
+
+  const call = async <O extends Operation>(operation: O, request: RequestOf<O>, refreshAfter = true): Promise<unknown | null> => {
+    state.busy = true
+    state.error = ''
+    state.notice = ''
+    try {
+      const method = api[operation] as ((input: RequestOf<O>) => Promise<unknown>) | undefined
+      if (!method) throw new Error('当前环境不支持该操作')
+      const result = await method(request)
+      if (!validResult(operation, result)) throw new Error('服务返回格式不正确')
+      if (!result.ok) {
+        state.error = operationError(result.error.code, result.error.message)
+        return null
+      }
+      if (refreshAfter && operation !== 'getSnapshot') await refresh()
+      return result.value
+    } catch (error) {
+      state.error = error instanceof Error ? error.message : '操作失败，请稍后重试'
+      return null
+    } finally {
+      state.busy = false
+    }
+  }
+
+  const refresh = async (): Promise<boolean> => {
+    const value = await call('getSnapshot', {}, false)
+    return value !== null && consumeSnapshot(value)
+  }
+
+  const selectPile = (pileCode: string | null) => {
+    const pile = state.piles.find((candidate) => candidate.pileCode === pileCode)
+    state.selectedPileCode = pile?.pileCode ?? null
+    globalSelection?.selectPile(pile?.id ?? null)
+  }
+
+  return {
+    get revision() { return state.revision },
+    get piles() { return state.piles as readonly PileSnapshot[] },
+    get selectedPileCode() { return state.selectedPileCode },
+    get selectedPile() { return state.piles.find((pile) => pile.pileCode === state.selectedPileCode) ?? null },
+    get busy() { return state.busy },
+    get error() { return state.error },
+    get notice() { return state.notice },
+    connectedCount: computed(() => state.piles.filter((pile) => pile.connected).length),
+    loggedInCount: computed(() => state.piles.filter((pile) => pile.loggedIn).length),
+    get createDisabledReason() { return state.piles.length >= 10 ? '最多可配置 10 台充电桩' : '' },
+    deleteDisabledReason(pile: PileSnapshot) { return pile.status === 'STOPPED' ? '' : '请先停止充电桩再删除' },
+    identityDisabledReason(pile: PileSnapshot | null) { return pile && pile.status !== 'STOPPED' ? '运行中的充电桩不可修改桩号、类型、枪数和协议版本' : '' },
+    consumeSnapshot,
+    refresh,
+    selectPile,
+    clearFeedback() { state.error = ''; state.notice = '' },
+    createPile(config: PileInput) { return call('pileCreate', { config }) },
+    updatePile(pileCode: string, config: PileInput) { return call('pileUpdate', { pileId: pileCode, config }) },
+    copyPile(pileCode: string, newPileCode: string) { return call('pileCopy', { pileId: pileCode, name: newPileCode }) },
+    deletePile(pileCode: string) { return call('pileDelete', { pileId: pileCode }) },
+    batchStart(pileCodes: readonly string[]) { return call('batchStart', { pileIds: [...pileCodes] }) },
+    batchStop(pileCodes: readonly string[]) { return call('batchStop', { pileIds: [...pileCodes] }) },
+    importConfiguration(format: 'json' | 'csv') { return call(format === 'json' ? 'configurationImportJson' : 'configurationImportCsv', { kind: 'configuration', format } as never) },
+    exportConfiguration(redactSensitive = true) { return call('configurationExport', { kind: 'configuration', redactSensitive }, false) },
+  }
+}
+
+export type PilesStore = ReturnType<typeof createPilesStore>
+
+let singleton: PilesStore | undefined
+export function getPilesStore(): PilesStore {
+  singleton ??= createPilesStore()
+  return singleton
+}

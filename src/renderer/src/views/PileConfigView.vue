@@ -1,1 +1,146 @@
-<template><section><h1>桩配置</h1></section></template>
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { Save, TriangleAlert } from '@lucide/vue'
+import { ElAlert, ElButton, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
+
+import { PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, pileConfigSchema, type PileFieldKey, type PileInput } from '../../../core/domain/pile-fields'
+import PileHeader from '../components/PileHeader.vue'
+import PileSidebar from '../components/PileSidebar.vue'
+import { getPilesStore, type PilesStore } from '../stores/piles'
+
+const props = withDefaults(defineProps<{ store?: PilesStore }>(), { store: undefined })
+const store = props.store ?? getPilesStore()
+const editing = ref(false)
+const validationErrors = ref<Record<string, string>>({})
+const identityFields = new Set<PileFieldKey>(['pileCode', 'pileType', 'gunCount', 'protocolVersion'])
+const defaults = (pileType: 'AC' | 'DC') => ({ pileCode: '', ...createDefaultPileConfig(pileType) }) as Record<PileFieldKey, unknown>
+const form = reactive(defaults('DC'))
+
+const selectedCodes = computed(() => store.selectedPileCode ? [store.selectedPileCode] : [])
+const nonstandardPeriod = computed(() => form.heartbeatInterval !== 10 || form.idleRealtimeInterval !== 300 || form.chargingRealtimeInterval !== 15 || form.bmsInterval !== 15)
+const identityDisabledReason = computed(() => store.identityDisabledReason(store.selectedPile))
+
+const OPTION_LABELS: Readonly<Record<string, string>> = {
+  AC: '交流桩', DC: '直流桩', SIM: 'SIM 卡', LAN: '局域网', WAN: '广域网', OTHER: '其他',
+  MOBILE: '中国移动', TELECOM: '中国电信', UNICOM: '中国联通',
+  CONTINUE_LOCAL_CHARGING: '断网后继续本地充电', STOP_IMMEDIATELY: '断网后立即停止',
+  V16_WAIT_60_SECONDS: '按 V1.6 等待 60 秒', STRICT_IMMEDIATE_FAILURE: '立即判定失败',
+  THIRTY_SECOND_THREE_RETRIES: '每 30 秒重试，共 3 次', FIVE_MINUTE_ONCE: '5 分钟后重试 1 次', COMBINED_COMPATIBLE: '兼容组合策略',
+}
+const optionLabel = (value: string) => OPTION_LABELS[value] ?? value
+
+function resetForm(type: 'AC' | 'DC' = 'DC') {
+  Object.assign(form, defaults(type))
+  editing.value = false
+  validationErrors.value = {}
+  store.selectPile(null)
+}
+
+function loadSelected() {
+  const pile = store.selectedPile
+  if (!pile) return
+  for (const descriptor of PILE_FIELD_DESCRIPTORS) {
+    const value = pile.config[descriptor.key]
+    if (value !== undefined) form[descriptor.key] = Array.isArray(value) ? [...value] : value
+  }
+  form.pileCode = pile.pileCode
+  form.pileType = pile.pileType
+  form.gunCount = pile.gunCount || form.gunCount
+  editing.value = true
+  validationErrors.value = {}
+}
+
+watch(() => store.selectedPileCode, loadSelected)
+onMounted(() => { void store.refresh() })
+
+function changePileType(type: 'AC' | 'DC') {
+  form.pileType = type
+  form.ratedPowerKw = createDefaultPileConfig(type).ratedPowerKw
+}
+
+function reconnectText(): string {
+  return Array.isArray(form.reconnectDelays) ? form.reconnectDelays.join(', ') : String(form.reconnectDelays ?? '')
+}
+
+function setReconnectDelays(value: string) {
+  form.reconnectDelays = value.split(/[,，\s]+/).filter(Boolean).map(Number)
+}
+
+async function submit() {
+  validationErrors.value = {}
+  const candidate = Object.fromEntries(PILE_FIELD_DESCRIPTORS.map(({ key }) => [key, Array.isArray(form[key]) ? [...form[key] as unknown[]] : form[key]]))
+  const parsed = pileConfigSchema.safeParse(candidate)
+  if (!parsed.success) {
+    validationErrors.value = Object.fromEntries(parsed.error.issues.map((issue) => [String(issue.path[0] ?? 'form'), issue.message]))
+    return false
+  }
+  const originalCode = store.selectedPile?.pileCode
+  const result = editing.value && originalCode ? await store.updatePile(originalCode, candidate as PileInput) : await store.createPile(candidate as PileInput)
+  if (result !== null) ElMessage.success(editing.value ? '配置已保存，等待快照刷新' : '充电桩已创建，等待快照刷新')
+  return result !== null
+}
+
+async function copyPile(pileCode: string, newPileCode: string) {
+  await store.copyPile(pileCode, newPileCode)
+}
+
+async function importConfiguration(format: 'json' | 'csv') {
+  const result = await store.importConfiguration(format)
+  if (result && typeof result === 'object' && 'canceled' in result && result.canceled) {
+    ElMessage.info('已取消导入')
+    return
+  }
+  if (store.error.includes('桩号已存在')) {
+    try {
+      await ElMessageBox.confirm('导入内容包含重复桩号，确认后将由配置服务处理替换。是否继续？', '重复桩号确认', { type: 'warning', confirmButtonText: '继续导入', cancelButtonText: '取消' })
+      await store.importConfiguration(format)
+    } catch { /* canceled */ }
+  }
+}
+
+async function exportConfiguration() {
+  const result = await store.exportConfiguration(true)
+  if (result && typeof result === 'object' && 'canceled' in result && result.canceled) ElMessage.info('已取消导出')
+}
+</script>
+
+<template>
+  <section class="pile-config-view" data-view="pile-config">
+    <PileHeader :store="store" :selected-pile-codes="selectedCodes" @create="resetForm()" @import="importConfiguration" @export="exportConfiguration" />
+    <div class="config-body">
+      <PileSidebar :store="store" @create="resetForm()" @copy="copyPile" />
+      <main class="config-editor">
+        <div class="editor-title">
+          <div><h2>{{ editing ? `编辑 ${store.selectedPile?.pileCode ?? ''}` : '新建充电桩' }}</h2><p>{{ editing ? '修改后由最新运行快照更新界面' : '填写设备身份、平台连接与运行策略' }}</p></div>
+          <ElButton type="primary" :loading="store.busy" @click="submit"><Save :size="16" />保存配置</ElButton>
+        </div>
+        <ElAlert v-if="store.error" :title="store.error" type="error" show-icon :closable="false" />
+        <ElAlert v-if="identityDisabledReason" :title="identityDisabledReason" type="warning" show-icon :closable="false" />
+        <ElAlert v-if="nonstandardPeriod" class="period-warning" type="warning" :closable="false">
+          <template #title><span class="warning-title"><TriangleAlert :size="15" />当前上报周期偏离协议标准值，仅建议用于非标准平台联调</span></template>
+        </ElAlert>
+        <ElForm class="config-form" label-position="top" @submit.prevent="submit">
+          <ElFormItem
+            v-for="field in PILE_FIELD_DESCRIPTORS"
+            :key="field.key"
+            :label="field.label"
+            :error="validationErrors[field.key]"
+            :data-field="field.key"
+            :class="`field-${field.key}`"
+          >
+            <ElSelect v-if="field.control === 'select'" :model-value="form[field.key] as string" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" @update:model-value="field.key === 'pileType' ? changePileType($event as 'AC' | 'DC') : form[field.key] = $event">
+              <ElOption v-for="option in field.options" :key="option" :label="optionLabel(option)" :value="option" />
+            </ElSelect>
+            <ElInputNumber v-else-if="field.control === 'number'" v-model="form[field.key] as number" :min="field.range?.[0]" :max="field.range?.[1]" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" controls-position="right" />
+            <ElInput v-else-if="field.control === 'number-list'" :model-value="reconnectText()" placeholder="例如：1, 2, 5, 10, 30" @update:model-value="setReconnectDelays" />
+            <ElInput v-else v-model="form[field.key] as string" :maxlength="field.key === 'pileCode' ? 14 : field.range?.[1]" :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)" :placeholder="field.key === 'pileCode' ? '14 位数字桩号' : undefined" />
+          </ElFormItem>
+        </ElForm>
+      </main>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.pile-config-view{display:flex;height:100%;min-height:0;flex-direction:column}.config-body{display:grid;min-height:0;flex:1;grid-template-columns:250px minmax(560px,1fr)}.config-editor{min-width:0;overflow:auto;padding:16px 20px;background:#f7f9fc}.editor-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.editor-title h2{margin:0;font-size:16px;letter-spacing:0}.editor-title p{margin:4px 0 0;color:var(--color-muted);font-size:12px}.editor-title :deep(.el-button svg){margin-right:6px}.period-warning{margin-top:10px}.warning-title{display:flex;align-items:center;gap:6px}.config-form{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:0 14px;margin-top:14px;padding:16px 18px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-surface)}.config-form :deep(.el-form-item){margin-bottom:14px}.config-form :deep(.el-select),.config-form :deep(.el-input-number){width:100%}.field-host,.field-reconnectDelays{grid-column:span 2}@media(max-width:1150px){.config-form{grid-template-columns:repeat(2,minmax(160px,1fr))}}
+</style>
