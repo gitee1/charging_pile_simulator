@@ -30,7 +30,7 @@ describe('RuntimeCommandService', () => {
     ['take', 'takeGun'], ['return', 'returnGun'], ['plug', 'plugIn'], ['unplug', 'unplug'],
   ])('maps physical %s through the pile runtime', async (commandName, method) => {
     const { service, pile } = harness()
-    const result = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: commandName }))
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: commandName }))
     expect(result).toMatchObject({ accepted: true, status: 'accepted' })
     expect(pile[method as keyof typeof pile]).toHaveBeenCalledWith('01')
   })
@@ -39,7 +39,7 @@ describe('RuntimeCommandService', () => {
     ['card', 'CARD-1'], ['vin', 'VIN-1'],
   ])('maps %s start through beginAuthorization', async (method, credential) => {
     const { service, pile } = harness()
-    await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'start', method, credential }))
+    await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'start', method, credential }))
     expect(pile.beginAuthorization).toHaveBeenCalledWith('01', method, credential)
   })
 
@@ -47,38 +47,38 @@ describe('RuntimeCommandService', () => {
     ['local-stop', 'localStop'], ['emergency-stop', 'emergencyStop'], ['reset', 'resetEmergencyStop'],
   ])('maps %s safely', async (commandName, method) => {
     const { service, pile } = harness()
-    await service.execute(command({ pileCode: 'P1', gunCode: '01', command: commandName }))
+    await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: commandName }))
     expect(pile[method as keyof typeof pile]).toHaveBeenCalledWith('01')
   })
 
   it.each(['device-fault', 'module-fault', 'temperature', 'electronic-lock'])('maps fault %s and clear', async (reason) => {
     const { service, pile } = harness()
-    await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'fault', reason }))
-    await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'clear-fault' }))
+    await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'fault', reason }))
+    await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'clear-fault' }))
     expect(pile.setFault).toHaveBeenCalledWith('01', reason)
     expect(pile.clearFault).toHaveBeenCalledWith('01')
   })
 
   it.each(['disconnect', 'recover', 'restart'])('maps pile lifecycle %s', async (commandName) => {
     const { service, pile } = harness()
-    await service.execute(command({ pileCode: 'P1', command: commandName }))
+    await service.execute(command({ pileCode: '12345678901234', command: commandName }))
     expect(commandName === 'disconnect' ? pile.stop : commandName === 'recover' ? pile.start : pile.start).toHaveBeenCalled()
     if (commandName === 'restart') expect(pile.stop.mock.invocationCallOrder[0]).toBeLessThan(pile.start.mock.invocationCallOrder[0])
   })
 
   it('allows BMS_READY only for DC manual and advances the scenario', async () => {
     const { service, runner } = harness()
-    const result = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_READY' }))
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_READY' }))
     expect(result).toMatchObject({ accepted: true })
-    expect(runner.nextStage).toHaveBeenCalledWith({ pileId: 'P1', gunId: '01', pileType: 'DC' })
+    expect(runner.nextStage).toHaveBeenCalledWith({ pileId: '12345678901234', gunId: '01', pileType: 'DC' })
   })
 
   it('rejects BMS_READY for AC and BMS_ABNORMAL accepts only timeout or abort', async () => {
     const { service } = harness({ scenarioLookup: { getRunner: vi.fn().mockReturnValue({ nextStage: runnerless, injectFault: vi.fn() }), getMetadata: vi.fn().mockReturnValue({ mode: 'MANUAL', pileType: 'AC' }) } })
-    const ac = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_READY' }))
+    const ac = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_READY' }))
     expect(ac).toMatchObject({ accepted: false, reason: expect.any(String) })
     for (const reason of ['BMS_TIMEOUT', 'CHARGING_ABORT']) {
-      const bad = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_ABNORMAL', reason }))
+      const bad = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_ABNORMAL', reason }))
       expect(bad.accepted).toBe(false)
     }
     function runnerless(): void {}
@@ -86,10 +86,10 @@ describe('RuntimeCommandService', () => {
 
   it('uses existing fault entries for DC BMS abnormal and returns stable Chinese rejection', async () => {
     const { service, runner } = harness()
-    const result = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_ABNORMAL', reason: 'BMS_TIMEOUT' }))
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_ABNORMAL', reason: 'BMS_TIMEOUT' }))
     expect(result).toMatchObject({ accepted: true })
     expect(runner.injectFault).toHaveBeenCalledWith(
-      { kind: 'CURRENT_GUN', target: { pileId: 'P1', gunId: '01', pileType: 'DC' } },
+      { kind: 'CURRENT_GUN', target: { pileId: '12345678901234', gunId: '01', pileType: 'DC' } },
       { type: 'BMS_TIMEOUT', durationMs: 1000 },
     )
     const missing = new RuntimeCommandService({ runtimeLookup: { getPile: vi.fn().mockReturnValue(undefined) }, scenarioLookup: { getRunner: vi.fn(), getMetadata: vi.fn() } })
@@ -99,24 +99,28 @@ describe('RuntimeCommandService', () => {
 
   it('maps BMS charging abort to the existing CHARGING_ABORT entry', async () => {
     const { service, runner } = harness()
-    await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_ABNORMAL', reason: 'CHARGING_ABORT' }))
+    await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_ABNORMAL', reason: 'CHARGING_ABORT' }))
     expect(runner.injectFault).toHaveBeenCalledWith(
-      { kind: 'CURRENT_GUN', target: { pileId: 'P1', gunId: '01', pileType: 'DC' } },
+      { kind: 'CURRENT_GUN', target: { pileId: '12345678901234', gunId: '01', pileType: 'DC' } },
       { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' },
     )
   })
 
   it('rejects BMS_READY outside manual mode', async () => {
     const { service, runner } = harness({ scenarioLookup: { getRunner: vi.fn().mockReturnValue({ nextStage: vi.fn(), injectFault: vi.fn() }), getMetadata: vi.fn().mockReturnValue({ mode: 'AUTO', pileType: 'DC' }) } })
-    const result = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_READY' }))
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'BMS_READY' }))
     expect(result.accepted).toBe(false)
     expect(runner.nextStage).not.toHaveBeenCalled()
   })
 
   it('strictly rejects unknown command fields and invalid identifiers', () => {
-    expect(() => GunActionCommandSchema.parse({ pileCode: 'P1', gunCode: '01', command: 'take', extra: true })).toThrow()
+    expect(() => GunActionCommandSchema.parse({ pileCode: '12345678901234', gunCode: '01', command: 'take', extra: true })).toThrow()
     expect(() => GunActionCommandSchema.parse({ pileCode: '', gunCode: '01', command: 'take' })).toThrow()
-    expect(GunActionCommandSchema.safeParse({ pileCode: 'P1', gunCode: '01', command: 'bogus' }).success).toBe(false)
-    expect(GunActionCommandSchema.safeParse({ pileCode: 'P1', gunCode: '01', command: 'fault', reason: 'bogus' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: '12345678901234', gunCode: '01', command: 'bogus' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: '12345678901234', gunCode: '01', command: 'fault', reason: 'bogus' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: 'abc', gunCode: '01', command: 'take' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: '1234567890123', gunCode: '01', command: 'take' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: '12345678901234', gunCode: 'x', command: 'take' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: ' 12345678901234 ', gunCode: '01', command: 'take' }).success).toBe(false)
   })
 })
