@@ -56,7 +56,10 @@ app.on('before-quit', (event) => {
   const dispose = disposeHandlers
   disposeHandlers = undefined
   dispose?.()
-  void appService?.close().finally(() => { appService = undefined; app.quit() })
+  void appService?.close().then(
+    () => { appService = undefined; app.quit() },
+    (error) => { console.error('Failed to close AppService during shutdown', error); appService = undefined; app.quit() },
+  )
 })
 
 export { createWindow }
