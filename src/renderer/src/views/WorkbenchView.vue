@@ -1,0 +1,3 @@
+<script setup lang="ts">import GunGrid from '../components/GunGrid.vue'; import ScenarioDrawerHost from '../components/ScenarioDrawerHost.vue'</script>
+<template><section data-view="workbench"><header><h1>工作台</h1><span>实时桩状态</span></header><div class="workbench-slots"><div data-slot="gun-grid"><GunGrid /></div><div data-slot="scenario-drawer-host"><ScenarioDrawerHost /></div></div></section></template>
+<style scoped>header{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--color-border);padding-bottom:14px}h1{font-size:22px;margin:0}header span{color:var(--color-muted);font-size:13px}.workbench-slots{display:grid;gap:16px;margin-top:18px}</style>

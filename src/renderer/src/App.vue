@@ -1,9 +1,2 @@
-<script setup lang="ts">
-import { APP_NAME } from '../../core/app-meta'
-</script>
-
-<template>
-  <main>
-    <h1>{{ APP_NAME }}</h1>
-  </main>
-</template>
+<script setup lang="ts">import AppShell from './layout/AppShell.vue'</script>
+<template><AppShell /></template>
