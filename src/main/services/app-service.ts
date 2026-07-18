@@ -21,6 +21,10 @@ export interface AppServiceOptions {
 }
 
 export interface AppServiceOperationPorts {
+  readonly configurationExport?: OperationPort
+  readonly testBundleExport?: OperationPort
+  readonly approvedBundleExport?: OperationPort
+  readonly logExport?: OperationPort
   readonly batchStart?: OperationPort
   readonly batchStop?: OperationPort
   readonly scenarioApply?: OperationPort
@@ -134,6 +138,10 @@ export class AppService {
       case 'configurationImportJson': return this.configService.importConfiguration('json')
       case 'configurationImportCsv': return this.configService.importConfiguration('csv')
       case 'configurationExport': return this.configService.exportConfiguration()
+      case 'testBundleExport':
+      case 'approvedBundleExport':
+      case 'logExport':
+        throw new Error(`Operation ${operation} requires an export port`)
       case 'billingPresetList': return this.billingModels.list()
       case 'billingPresetCreate': return this.billingModels.create(request.preset)
       case 'billingPresetUpdate': return this.billingModels.update(String(request.presetId), request.preset as Record<string, unknown>)

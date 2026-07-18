@@ -6,6 +6,7 @@ import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
 
 let mainWindow: BrowserWindow | undefined
 let disposeHandlers: (() => void) | undefined
+let appService: Awaited<ReturnType<typeof createAppService>> | undefined
 
 async function createWindow(): Promise<void> {
   const service = await createAppService({
@@ -25,6 +26,7 @@ async function createWindow(): Promise<void> {
       },
     },
   })
+  appService = service
   const preload = join(__dirname, '../preload/index.js')
   mainWindow = new BrowserWindow({ ...WINDOW_OPTIONS, webPreferences: { ...WINDOW_OPTIONS.webPreferences, preload } })
   configureWindowSecurity(mainWindow.webContents, session.defaultSession)
@@ -37,6 +39,9 @@ async function createWindow(): Promise<void> {
 
 void app.whenReady().then(createWindow)
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', () => { disposeHandlers?.(); disposeHandlers = undefined })
+app.on('before-quit', () => {
+  disposeHandlers?.(); disposeHandlers = undefined
+  void appService?.close().finally(() => { appService = undefined })
+})
 
 export { createWindow }
