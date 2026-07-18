@@ -281,7 +281,7 @@ export class PileRuntime {
       ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
       testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
     }
-    if ([...this.guns.values()].some((gun) => gun.gunState.startAttempt !== undefined)) {
+    if ([...this.guns.values()].some((gun) => gun.hasActiveAttemptOrSettlementEffects)) {
       this.pendingLocalSettings = next
     } else {
       this.applyLocalSettings(next)
@@ -307,7 +307,7 @@ export class PileRuntime {
 
   private onStartAttemptChanged(): void {
     if (!this.pendingLocalSettings) return
-    if ([...this.guns.values()].some((gun) => gun.gunState.startAttempt !== undefined)) return
+    if ([...this.guns.values()].some((gun) => gun.hasActiveAttemptOrSettlementEffects)) return
     this.applyLocalSettings(this.pendingLocalSettings)
   }
 

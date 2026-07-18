@@ -7,6 +7,8 @@ import {
   timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
 } from '../../src/core/protocol/messages'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
+import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
+import type { BillRetryState } from '../../src/core/domain/bill-retry'
 
 const pileCode = createPileCode('10000000000001')
 const gunCode = createGunCode('01')
@@ -175,6 +177,54 @@ describe('platform setting runtime', () => {
     expect(serializedHistory).toHaveProperty('prior')
     expect(serializedHistory).toHaveProperty('next')
     expect(serializedHistory.prior).toEqual(serializedHistory.next)
+    await runtime.stop()
+  })
+
+  it.each(['success', 'failure'] as const)('keeps pile-local updates pending until blocked settlement effects finish with %s', async (outcome) => {
+    let releaseSettlement!: () => void
+    let markSettlementStarted!: () => void
+    const settlementStarted = new Promise<void>((resolve) => { markSettlementStarted = resolve })
+    const settlementGate = new Promise<void>((resolve) => { releaseSettlement = resolve })
+    class BlockingRepository extends InMemoryBillRetryRepository {
+      block = false
+      override async stageSettlement(state: BillRetryState, signal?: AbortSignal): Promise<void> {
+        if (this.block) {
+          markSettlementStarted()
+          await settlementGate
+          if (outcome === 'failure') throw new Error('settlement persistence failed')
+        }
+        await super.stageSettlement(state, signal)
+      }
+    }
+    const repository = new BlockingRepository()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), now: () => BASE, ratedPowerWatts: 100_000n,
+      billRetryRepository: repository,
+    })
+    await runtime.start()
+    runtime.updateLocalSettings({ testClockOffsetMs: 2_000 })
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: BASE })
+    await gun.dispatch({ type: 'remoteStart', now: BASE, request: { transactionId: Buffer.alloc(16, 9), pileCode, gunCode, logicalCard: '0000000000000009' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    await gun.dispatch({ type: 'enterCharging', now: BASE })
+    repository.block = true
+
+    const settling = gun.dispatch({ type: 'localStop', now: BASE + 1_000 })
+    await settlementStarted
+    expect(gun.gunState.startAttempt).toBeUndefined()
+    const duringEffects = runtime.updateLocalSettings({ ratedPowerWatts: 80_000n, testClockOffsetMs: 3_000 })
+    expect(duringEffects).toEqual({
+      effective: { ratedPowerWatts: '100000', testClockOffsetMs: 2_000 },
+      pending: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 },
+    })
+
+    releaseSettlement()
+    if (outcome === 'failure') await expect(settling).rejects.toThrow('settlement persistence failed')
+    else await expect(settling).resolves.toBe(true)
+    expect(runtime.platformSettingsSnapshot().localSettings).toEqual({
+      effective: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 }, pending: undefined,
+    })
     await runtime.stop()
   })
 })

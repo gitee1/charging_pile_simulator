@@ -94,6 +94,7 @@ export class GunRuntime {
   private effectiveLocalSettings: { ratedPowerWatts: bigint; testClockOffsetMs: number }
   private requestedPowerWatts = 0n
   private effectivePowerWatts = 0n
+  private settlementEffectsInFlight = 0
   private readonly settlementWaiters = new Map<string, {
     readonly promise: Promise<void>
     readonly resolve: () => void
@@ -137,6 +138,10 @@ export class GunRuntime {
   }
 
   get settlementWaiterCount(): number { return this.settlementWaiters.size }
+
+  get hasActiveAttemptOrSettlementEffects(): boolean {
+    return this.state.startAttempt !== undefined || this.settlementEffectsInFlight > 0
+  }
 
   startPeriodic(): void {
     if (this.running) return
@@ -221,6 +226,8 @@ export class GunRuntime {
     const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
     const startAttemptChanged = hadStartAttempt !== (this.state.startAttempt !== undefined)
+    const settlementEffectsStarted = hadStartAttempt && this.state.startAttempt === undefined
+    if (settlementEffectsStarted) this.settlementEffectsInFlight += 1
     if (!transactionKey && this.state.startAttempt) {
       this.lockedSessionScenario = this.liveScenario ? structuredClone(this.liveScenario) : undefined
     }
@@ -246,6 +253,7 @@ export class GunRuntime {
       if (this.state.phase === 'idle') {
         this.lockedSessionScenario = undefined
       }
+      if (settlementEffectsStarted) this.settlementEffectsInFlight -= 1
       if (startAttemptChanged) this.options.onStartAttemptChanged?.()
     }
     return transition.accepted

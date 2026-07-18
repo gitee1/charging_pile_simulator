@@ -115,7 +115,7 @@ export class PlatformSettingsState {
     })) as PlatformSettingsSnapshot
   }
 
-  private balanceValue(gunCode: GunCode, card: Buffer): unknown { return this.balances.get(`${gunCode}:${card.toString('hex')}`) }
+  private balanceValue(gunCode: GunCode, card: Buffer): unknown { return this.balances.get(`${gunCode}:${card.toString('hex')}`) ?? null }
   private effectiveValue(frameType: PlatformSettingsHistoryItem['frameType']): unknown {
     if (frameType === 0x42) return [...this.balances.values()].map((value) => ({ ...value }))
     if (frameType === 0x52) return { workAllowed: this.workAllowed, powerPercent: this.powerPercent }

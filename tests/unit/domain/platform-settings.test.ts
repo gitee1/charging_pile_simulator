@@ -47,4 +47,25 @@ describe('platform settings state', () => {
     expect(after.billingModel).toEqual(before.billingModel)
     expect(after.history.slice(-5).every((item) => item.result === 'failure')).toBe(true)
   })
+
+  it('uses a serializable immutable null prior for an unseen card on success and validation failure', () => {
+    const success = new PlatformSettingsState({ pileCode, gunCodes: [gunCode], billingModel: model })
+    success.applyBalance({ pileCode, gunCode, physicalCard: Buffer.alloc(8, 1), balance: 10n }, 1, Buffer.from('42', 'hex'))
+    const successSnapshot = success.snapshot()
+    const successHistory = successSnapshot.history.at(-1)!
+    expect(successHistory.prior).toBeNull()
+    expect(successHistory.next).toMatchObject({ balance: '10' })
+    expect(() => { (successHistory.next as { balance: string }).balance = '20' }).toThrow()
+    const successRoundTrip = JSON.parse(JSON.stringify(successSnapshot)) as typeof successSnapshot
+    expect(successRoundTrip.history.at(-1)).toHaveProperty('prior', null)
+    expect(successRoundTrip.history.at(-1)).toHaveProperty('next')
+
+    const failure = new PlatformSettingsState({ pileCode, gunCodes: [gunCode], billingModel: model })
+    failure.applyBalance({ pileCode, gunCode, physicalCard: Buffer.alloc(8, 2), balance: -1n }, 2, Buffer.from('42', 'hex'))
+    const failureSnapshot = failure.snapshot()
+    expect(failureSnapshot.balances).toEqual([])
+    expect(failureSnapshot.history.at(-1)).toMatchObject({ prior: null, next: null, result: 'failure' })
+    const failureRoundTrip = JSON.parse(JSON.stringify(failureSnapshot)) as typeof failureSnapshot
+    expect(failureRoundTrip.history.at(-1)).toMatchObject({ prior: null, next: null })
+  })
 })
