@@ -1,4 +1,4 @@
-import { scenarioSpeedSchema } from "../domain/models";
+import { isScenarioSpeed } from "../domain/scenario-speed";
 import type { PeriodValue, RawRate } from "../protocol/messages";
 import { protocolDate, type FrozenStartAttempt } from "./clock";
 import {
@@ -244,7 +244,7 @@ export class BillingEngine {
       invalidBillingField("systemTimeMs", input.systemTimeMs);
     }
     validateNonnegativeBigint(input.powerWatts, "powerWatts");
-    if (!scenarioSpeedSchema.safeParse(input.speed).success) {
+    if (!isScenarioSpeed(input.speed)) {
       invalidBillingField("speed", input.speed);
     }
     if (input.paused !== undefined && typeof input.paused !== "boolean") {

@@ -9,7 +9,7 @@ import {
   type ScenarioFault,
 } from '../../../src/main/runtime/scenario-runner'
 import { loadBundledDefaultScenarios } from '../../../src/main/persistence/default-scenarios'
-import { SCENARIO_SPEEDS } from '../../../src/core/domain/models'
+import { SCENARIO_SPEEDS, isScenarioSpeed } from '../../../src/core/domain/scenario-speed'
 
 const ac = { pileId: 'ac-1', gunId: '01', pileType: 'AC' as const }
 const acPeer = { pileId: 'ac-1', gunId: '02', pileType: 'AC' as const }
@@ -202,6 +202,11 @@ describe('ScenarioRunner', () => {
 
   it.each([0, 2, 10.5, 59, 3601])('rejects unsupported speed %s', (speed) => {
     expect(() => new ScenarioRunner({ targets: [ac], mode: 'AUTO', speed })).toThrow(/speed/i)
+  })
+
+  it.each([Number.NaN, Infinity, 1.5, '10'])('shares the lightweight speed guard for %s', (speed) => {
+    expect(isScenarioSpeed(speed)).toBe(false)
+    expect(() => Reflect.construct(ScenarioRunner, [{ targets: [ac], mode: 'AUTO', speed }])).toThrow(/speed/i)
   })
 
   it('pauses, resumes, stops on configured targets, and permits no-auto-stop', () => {

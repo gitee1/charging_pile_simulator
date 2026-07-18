@@ -2,6 +2,10 @@ import { isIP } from "node:net";
 
 import { z } from "zod";
 
+import { isScenarioSpeed } from "./scenario-speed";
+
+export { SCENARIO_SPEEDS, type ScenarioSpeed } from "./scenario-speed";
+
 export class CsvFormatError extends Error {
   readonly row: number;
   readonly column: number;
@@ -246,6 +250,51 @@ const PILE_FIELD_DEFINITIONS = [
 export type PileFieldKey = (typeof PILE_FIELD_DEFINITIONS)[number]["key"];
 export type PileFieldDescriptor = Readonly<PileFieldMetadata<PileFieldKey>>;
 
+type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
+  [F in D[number] as F["key"]]: F["schema"];
+};
+
+function schemasFromDefinitions<const D extends readonly PileFieldDefinition[]>(
+  definitions: D,
+): SchemasFromDefinitions<D> {
+  return Object.fromEntries(
+    definitions.map((field) => [field.key, field.schema]),
+  ) as SchemasFromDefinitions<D>;
+}
+
+const pileShape = schemasFromDefinitions(PILE_FIELD_DEFINITIONS);
+const pileInputSchema = z
+  .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
+  .strict();
+
+export type PileInput = z.input<typeof pileInputSchema>;
+
+type PileBaseDefaultKey =
+  | "pileType"
+  | "gunCount"
+  | "protocolVersion"
+  | "programVersion"
+  | "networkType"
+  | "simNumber"
+  | "carrier"
+  | "host"
+  | "port"
+  | "loginTimeout"
+  | "authTimeout"
+  | "heartbeatInterval"
+  | "idleRealtimeInterval"
+  | "chargingRealtimeInterval"
+  | "bmsInterval"
+  | "reconnectDelays"
+  | "disconnectPolicy"
+  | "unpluggedStartPolicy"
+  | "billRetryPolicy"
+  | "defaultScenarioId";
+
+export type PileBaseDefaults = Readonly<
+  Required<Pick<PileInput, PileBaseDefaultKey>>
+>;
+
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     for (const nested of Object.values(value)) deepFreeze(nested);
@@ -258,16 +307,15 @@ function immutableDefault(factory: () => unknown): unknown {
   return deepFreeze(factory());
 }
 
-function defaultSnapshot(): Record<string, unknown> {
+function defaultSnapshot(): PileBaseDefaults {
   return Object.fromEntries(
     PILE_FIELD_DEFINITIONS.flatMap((field) =>
       field.defaultFactory ? [[field.key, field.defaultFactory()]] : [],
     ),
-  );
+  ) as PileBaseDefaults;
 }
 
-export const PILE_DEFAULTS: Readonly<Record<string, unknown>> =
-  deepFreeze(defaultSnapshot());
+export const PILE_DEFAULTS: PileBaseDefaults = deepFreeze(defaultSnapshot());
 export const PILE_FIELD_DESCRIPTORS = Object.freeze(
   PILE_FIELD_DEFINITIONS.map((field) => {
     const descriptor: PileFieldDescriptor = {
@@ -295,12 +343,9 @@ export const PILE_FIELD_DESCRIPTORS = Object.freeze(
     return Object.freeze(descriptor);
   }),
 ) satisfies readonly PileFieldDescriptor[];
-export const DEFAULT_PILE_CONFIG: Readonly<Record<string, unknown>> =
-  deepFreeze(defaultSnapshot());
-
 export function createDefaultPileConfig(
   pileType: "AC" | "DC",
-): Readonly<Record<string, unknown>> {
+): Readonly<Omit<PileInput, "pileCode">> {
   const ratedPower = PILE_FIELD_DEFINITIONS.find(
     (field) => field.key === "ratedPowerKw",
   );
@@ -316,25 +361,6 @@ export function createDefaultPileConfig(
     ratedPowerKw: ratedPower.defaultByPileType[pileType],
   });
 }
-
-type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
-  [F in D[number] as F["key"]]: F["schema"];
-};
-
-function schemasFromDefinitions<const D extends readonly PileFieldDefinition[]>(
-  definitions: D,
-): SchemasFromDefinitions<D> {
-  return Object.fromEntries(
-    definitions.map((field) => [field.key, field.schema]),
-  ) as SchemasFromDefinitions<D>;
-}
-
-const pileShape = schemasFromDefinitions(PILE_FIELD_DEFINITIONS);
-const pileInputSchema = z
-  .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
-  .strict();
-
-export type PileInput = z.input<typeof pileInputSchema>;
 
 export const pileConfigSchema = pileInputSchema.transform((pile) => ({
   ...pile,
@@ -484,10 +510,8 @@ const bmsScenarioSchema = z
     demand: bmsDemandSchema,
   })
   .strict();
-export const SCENARIO_SPEEDS = [1, 10, 60, 3600] as const;
-export type ScenarioSpeed = (typeof SCENARIO_SPEEDS)[number];
 export const scenarioSpeedSchema = z.number().refine(
-  (value) => SCENARIO_SPEEDS.includes(value as ScenarioSpeed),
+  isScenarioSpeed,
   "仅支持 1、10、60、3600 倍速",
 );
 

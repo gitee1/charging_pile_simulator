@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 
-import { scenarioSchema, scenarioSpeedSchema, type Scenario } from '../../core/domain/models'
+import { scenarioSchema, type Scenario } from '../../core/domain/models'
+import { isScenarioSpeed } from '../../core/domain/scenario-speed'
 import type { BillRecord, GunFault } from '../../core/domain/gun-machine'
 import type { StartupFailure } from '../../core/domain/start-policy'
 import type { ScenarioTemplateStore as PersistedScenarioTemplateStore } from '../persistence/scenario-template-store'
@@ -185,7 +186,7 @@ export class ScenarioRunner {
   private readonly targetGenerations = new Map<string, number>()
 
   constructor(private readonly options: ScenarioRunnerOptions) {
-    if (!scenarioSpeedSchema.safeParse(options.speed).success) throw new RangeError('Unsupported scenario speed')
+    if (!isScenarioSpeed(options.speed)) throw new RangeError('Unsupported scenario speed')
     this.speed = options.speed
     this.mode = options.mode
     this.endCondition = options.endCondition
@@ -403,7 +404,7 @@ export class ScenarioRunner {
 
   applyScenario(input: Scenario, scope: ScenarioScope): void {
     const scenario = scenarioSchema.parse(input)
-    if (!scenarioSpeedSchema.safeParse(scenario.speed).success) throw new RangeError('Unsupported scenario speed')
+    if (!isScenarioSpeed(scenario.speed)) throw new RangeError('Unsupported scenario speed')
     const targets = this.resolveScope(scope)
     const updates = targets.map((target) => ({ target, parameters: runtimeParametersFromScenario(scenario) }))
     for (const target of targets) {

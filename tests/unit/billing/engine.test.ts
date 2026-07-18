@@ -15,7 +15,10 @@ import {
   parseTenths,
   type BillingModel,
 } from "../../../src/core/billing/engine";
-import { SCENARIO_SPEEDS } from "../../../src/core/domain/models";
+import {
+  SCENARIO_SPEEDS,
+  isScenarioSpeed,
+} from "../../../src/core/domain/scenario-speed";
 
 const CATEGORIES = ["sharp", "peak", "flat", "valley"] as const;
 
@@ -389,6 +392,15 @@ describe("billing fixed vectors", () => {
 });
 
 describe("interval, clock, and state invariants", () => {
+  it.each([
+    Number.NaN,
+    Infinity,
+    1.5,
+    "10",
+  ])("rejects non-contract scenario speed %s", (speed) => {
+    expect(isScenarioSpeed(speed)).toBe(false);
+  });
+
   it.each(SCENARIO_SPEEDS)("accepts shared scenario speed %i", (speed) => {
     const start = localTime(12, 0);
     const engine = engineAt(start);

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
   bmsDemandCodec,
@@ -14,7 +14,6 @@ import {
 
 import {
   CsvFormatError,
-  DEFAULT_PILE_CONFIG,
   PILE_DEFAULTS,
   PILE_FIELD_DESCRIPTORS,
   SCENARIO_SPEEDS,
@@ -154,7 +153,12 @@ describe("pile configuration schema", () => {
       fractionDigits: 3,
       defaultByPileType: { AC: "7", DC: "120" },
     });
-    expect(createDefaultPileConfig("AC")).toMatchObject({
+    const firstAc = createDefaultPileConfig("AC");
+    const secondAc = createDefaultPileConfig("AC");
+    expectTypeOf(firstAc).toEqualTypeOf<
+      Readonly<Omit<PileInput, "pileCode">>
+    >();
+    expect(firstAc).toMatchObject({
       pileType: "AC",
       ratedPowerKw: "7",
     });
@@ -162,10 +166,17 @@ describe("pile configuration schema", () => {
       pileType: "DC",
       ratedPowerKw: "120",
     });
+    expect(firstAc.reconnectDelays).not.toBe(secondAc.reconnectDelays);
+    expect(Object.isFrozen(firstAc)).toBe(true);
+    expect(Object.isFrozen(firstAc.reconnectDelays)).toBe(true);
+    expect(() => firstAc.reconnectDelays?.push(99)).toThrow(TypeError);
+    expect(Reflect.set(firstAc, "pileType", "DC")).toBe(false);
+    expect(secondAc.reconnectDelays).toEqual([1, 2, 5, 10, 30]);
   });
 
   it("does not silently add rated power to legacy imported data", () => {
-    const { ratedPowerKw: _ratedPowerKw, ...legacyPile } = validPile();
+    const legacyPile = { ...validPile() };
+    Reflect.deleteProperty(legacyPile, "ratedPowerKw");
     expect(pileConfigSchema.safeParse(legacyPile).success).toBe(false);
     expect(() =>
       importConfigurationJson(
@@ -377,14 +388,8 @@ describe("pile configuration schema", () => {
     expect(() =>
       Reflect.apply(Array.prototype.push, descriptorDefault, [99]),
     ).toThrow(TypeError);
-    const exportedDefault = (DEFAULT_PILE_CONFIG as Record<string, unknown>)
-      .reconnectDelays as readonly number[];
-    expect(() =>
-      Reflect.apply(Array.prototype.push, exportedDefault, [99]),
-    ).toThrow(TypeError);
-    expect(
-      (DEFAULT_PILE_CONFIG as Record<string, unknown>).reconnectDelays,
-    ).toEqual([1, 2, 5, 10, 30]);
+    expect(Object.isFrozen(PILE_DEFAULTS)).toBe(true);
+    expect(Object.isFrozen(PILE_DEFAULTS.reconnectDelays)).toBe(true);
     const first = pileConfigSchema.parse({
       ...validPile(),
       reconnectDelays: undefined,
@@ -421,7 +426,7 @@ describe("scenario and rate settings", () => {
         scenarioSchema.safeParse({ ...validScenario(), speed }).success,
       ).toBe(true);
     }
-    for (const speed of [2, 59, 3601]) {
+    for (const speed of [2, 59, 3601, Number.NaN, Infinity, 1.5, "10"]) {
       expect(scenarioSpeedSchema.safeParse(speed).success).toBe(false);
       expect(
         scenarioSchema.safeParse({ ...validScenario(), speed }).success,

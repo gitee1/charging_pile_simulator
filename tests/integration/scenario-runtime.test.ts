@@ -10,6 +10,7 @@ import {
   createGunCode, createPileCode, MessageType, realtimeDataCodec,
   remoteStartRequestCodec, remoteStartResponseCodec,
 } from '../../src/core/protocol/messages'
+import type { Scenario } from '../../src/core/domain/models'
 import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
 import { createTask11Services } from '../../src/main/services/task11-service'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
@@ -943,7 +944,7 @@ describe('Task11 production runtime integration', () => {
           bmsReportIntervalSeconds: 2,
           handshake: { ...first.bms.handshake, manufacturer: 'NEW1', vin: 'NEWSESSION0000001' },
         },
-      }
+      } satisfies Scenario
       runner.applyScenario(next, { kind: 'CURRENT_GUN', target })
       expect(gun.gunState.initialSocPercent).toBe(31)
       expect(realtimeDataCodec.decode(codecBody(gun.realtimeMessage()))).toMatchObject({ socPercent: 31, outputVoltageTenths: 6_100 })
