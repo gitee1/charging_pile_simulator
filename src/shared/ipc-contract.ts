@@ -81,12 +81,12 @@ export const OPERATION_SCHEMAS = {
 export type Operation = keyof typeof OPERATION_SCHEMAS
 export type RequestOf<O extends Operation> = z.infer<(typeof OPERATION_SCHEMAS)[O]>
 export type JsonSafe = string | number | boolean | null | JsonSafe[] | { [key: string]: JsonSafe }
-export type JsonSafeOf<T> = T extends bigint ? string : T extends Date ? string : T extends Buffer ? string : T extends readonly (infer U)[] ? JsonSafeOf<U>[] : T extends object ? { [K in keyof T]: JsonSafeOf<T[K]> } : T extends undefined ? never : T
+export type JsonSafeOf<T> = [T] extends [never] ? never : unknown extends T ? JsonSafe : T extends bigint ? string : T extends Date ? string : T extends Buffer ? string : T extends readonly (infer U)[] ? JsonSafeOf<U>[] : T extends object ? { [K in keyof T]: JsonSafeOf<T[K]> } : T extends undefined ? never : T
 export type OperationResponseMap = { [O in Operation]: JsonSafeOf<RequestOf<O>> }
 export type OperationResult<T> = { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: true; value: T } | { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: false; error: { code: string; message: string; details?: JsonSafe } }
 
-export function successResult<T>(operation: string, value: T): OperationResult<JsonSafe> {
-  return { contractVersion: CONTRACT_VERSION, operation, ok: true, value: serializeDto(value) }
+export function successResult<T>(operation: string, value: T): OperationResult<JsonSafeOf<T>> {
+  return { contractVersion: CONTRACT_VERSION, operation, ok: true, value: serializeDto(value) as JsonSafeOf<T> }
 }
 
 export function errorResult(operation: string, code: string, message: string, details?: unknown): OperationResult<never> {

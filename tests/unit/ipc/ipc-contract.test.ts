@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 
 import {
   CONTRACT_VERSION,
@@ -9,6 +9,10 @@ import {
   parseRequest,
   serializeDto,
   errorResult,
+  successResult,
+  type JsonSafe,
+  type JsonSafeOf,
+  type OperationResult,
 } from '../../../src/shared/ipc-contract'
 import { IPC_CHANNELS, IPC_OPERATION_CHANNELS } from '../../../src/main/ipc/channels'
 
@@ -110,5 +114,9 @@ describe('typed IPC contract', () => {
       const pile: string = parsed.value.pileId
       expect(pile).toBe('12345678901234')
     }
+    expectTypeOf<JsonSafeOf<unknown>>().toEqualTypeOf<JsonSafe>()
+    expectTypeOf<JsonSafeOf<{ amount: bigint; at: Date; bytes: Buffer }>>().toEqualTypeOf<{ amount: string; at: string; bytes: string }>()
+    const result = successResult('typed', { amount: 1n, at: new Date(), bytes: Buffer.from('x') })
+    expectTypeOf(result).toEqualTypeOf<OperationResult<{ amount: string; at: string; bytes: string }>>()
   })
 })
