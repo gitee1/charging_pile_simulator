@@ -68,6 +68,15 @@ describe('scenarioFaultSchema', () => {
     })
   })
 
+  it('accepts exact four-decimal totals that are not binary floating-point integers', () => {
+    const fault = {
+      type: 'ILLEGAL_PERIOD_TOTALS' as const,
+      energyKwh: 0.0003,
+      amount: 0.0003,
+    }
+    expect(scenarioFaultSchema.parse(fault)).toEqual(fault)
+  })
+
   it.each([
     { type: 'BMS_TIMEOUT', durationMs: -1 },
     { type: 'BMS_TIMEOUT', durationMs: 300_001 },

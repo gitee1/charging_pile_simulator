@@ -49,13 +49,23 @@ const protocolStopReasons = [
   0x6a, 0x6b, 0x71, 0x72, 0x74, 0x77, 0x83,
 ] as const
 
+const UINT32_MAX = 0xffff_ffffn
+
+function isProtocolDecimal(value: number): boolean {
+  const match = /^(\d+)(?:\.(\d{1,4}))?$/.exec(String(value))
+  if (!match) return false
+  const integer = BigInt(match[1]) * 10_000n
+  const fraction = BigInt((match[2] ?? '').padEnd(4, '0') || '0')
+  return integer + fraction <= UINT32_MAX
+}
+
 const boundedInteger = (maximum: number) => z.number().int().min(0).max(maximum)
 const protocolDecimal = z.number().finite().nonnegative().max(429_496.7295).refine(
-  (value) => Number.isInteger(value * 10_000),
+  isProtocolDecimal,
   'Value must have at most four decimal places',
 )
 const protocolUint32Text = z.string().regex(/^\d+$/).refine(
-  (value) => BigInt(value) <= 0xffff_ffffn,
+  (value) => BigInt(value) <= UINT32_MAX,
   'Value must fit an unsigned 32-bit integer',
 )
 
