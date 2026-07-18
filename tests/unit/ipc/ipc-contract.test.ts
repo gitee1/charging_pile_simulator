@@ -4,6 +4,7 @@ import {
   CONTRACT_VERSION,
   OPERATION_SCHEMAS,
   exportRequestSchema,
+  approvedBundleExportRequestSchema,
   logQueryRequestSchema,
   parseRequest,
   serializeDto,
@@ -20,10 +21,21 @@ describe('typed IPC contract', () => {
     for (const channel of Object.values(IPC_CHANNELS)) expect(channel).toMatch(/^ykc:v1:[a-z][a-z0-9-]+$/)
   })
 
+  it('keeps each operation schema independent and validates every row', () => {
+    expect(OPERATION_SCHEMAS.approvedBundleExport).toBe(approvedBundleExportRequestSchema)
+    for (const [operation, schema] of Object.entries(OPERATION_SCHEMAS)) {
+      expect(schema.safeParse({ unknown: true }).success).toBe(false)
+      expect(operation).toBeTruthy()
+    }
+  })
+
   it('rejects unknown keys, empty IDs, enum values and renderer paths', () => {
     expect(parseRequest('getSnapshot', { unexpected: true })).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
     expect(parseRequest('pileGet', { pileId: '' })).toMatchObject({ ok: false })
     expect(parseRequest('pileGet', { pileId: 'C:\\secret\\config.json' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileGet', { pileId: ' ' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileGet', { pileId: 'C:foo' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileGet', { pileId: '..' })).toMatchObject({ ok: false })
     expect(parseRequest('pileList', { pageSize: 0 })).toMatchObject({ ok: false })
     expect(parseRequest('pileList', { pageSize: 501 })).toMatchObject({ ok: false })
     expect(parseRequest('pileList', { pageSize: 10, direction: 'sideways' })).toMatchObject({ ok: false })
@@ -34,12 +46,18 @@ describe('typed IPC contract', () => {
     expect(parseRequest('configurationImportJson', { kind: 'configuration' })).toMatchObject({ ok: true })
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true }).success).toBe(true)
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true, path: 'x' }).success).toBe(false)
+    expect(approvedBundleExportRequestSchema.safeParse({ kind: 'approved-bundle', redactSensitive: true }).success).toBe(true)
   })
 
   it('serializes bigint, Date, Buffer and nested values into JSON-safe data', () => {
     const value = serializeDto({ count: 3n, at: new Date('2026-01-02T03:04:05.000Z'), bytes: Buffer.from('ab'), nested: [{ ok: true }] })
     expect(value).toEqual({ count: '3', at: '2026-01-02T03:04:05.000Z', bytes: '6162', nested: [{ ok: true }] })
     expect(() => serializeDto(new Map())).toThrow()
+    expect(() => serializeDto({ value: undefined })).toThrow()
+    expect(() => serializeDto({ value: Number.NaN })).toThrow()
+    expect(() => serializeDto({ value: Number.POSITIVE_INFINITY })).toThrow()
+    expect(() => serializeDto({ path: 'C:\\temp\\x' })).toThrow()
+    expect(() => serializeDto(new (class Socket {})())).toThrow()
     expect(() => JSON.stringify(value)).not.toThrow()
   })
 
