@@ -16,10 +16,10 @@ function harness(overrides: Record<string, unknown> = {}) {
     setFault: vi.fn().mockResolvedValue(true), clearFault: vi.fn().mockResolvedValue(true),
     start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined),
   }
-  const runner = { mode: 'MANUAL', pileType: 'DC', nextStage: vi.fn(), injectFault: vi.fn().mockResolvedValue(undefined) }
+  const runner = { nextStage: vi.fn(), injectFault: vi.fn().mockResolvedValue(undefined) }
   const service = new RuntimeCommandService({
     runtimeLookup: { getPile: vi.fn().mockReturnValue(pile) },
-    scenarioLookup: { getRunner: vi.fn().mockReturnValue(runner) },
+    scenarioLookup: { getRunner: vi.fn().mockReturnValue(runner), getMetadata: vi.fn().mockReturnValue({ mode: 'MANUAL', pileType: 'DC' }) },
     ...overrides,
   })
   return { service, pile, runner }
@@ -63,6 +63,7 @@ describe('RuntimeCommandService', () => {
     const { service, pile } = harness()
     await service.execute(command({ pileCode: 'P1', command: commandName }))
     expect(commandName === 'disconnect' ? pile.stop : commandName === 'recover' ? pile.start : pile.start).toHaveBeenCalled()
+    if (commandName === 'restart') expect(pile.stop.mock.invocationCallOrder[0]).toBeLessThan(pile.start.mock.invocationCallOrder[0])
   })
 
   it('allows BMS_READY only for DC manual and advances the scenario', async () => {
@@ -73,11 +74,13 @@ describe('RuntimeCommandService', () => {
   })
 
   it('rejects BMS_READY for AC and BMS_ABNORMAL accepts only timeout or abort', async () => {
-    const { service } = harness({ scenarioLookup: { getRunner: vi.fn().mockReturnValue({ mode: 'MANUAL', pileType: 'AC', nextStage: runnerless, injectFault: vi.fn() }) } })
+    const { service } = harness({ scenarioLookup: { getRunner: vi.fn().mockReturnValue({ nextStage: runnerless, injectFault: vi.fn() }), getMetadata: vi.fn().mockReturnValue({ mode: 'MANUAL', pileType: 'AC' }) } })
     const ac = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_READY' }))
     expect(ac).toMatchObject({ accepted: false, reason: expect.any(String) })
-    const bad = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_ABNORMAL', reason: 'BMS_TIMEOUT' }))
-    expect(bad.accepted).toBe(false)
+    for (const reason of ['BMS_TIMEOUT', 'CHARGING_ABORT']) {
+      const bad = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_ABNORMAL', reason }))
+      expect(bad.accepted).toBe(false)
+    }
     function runnerless(): void {}
   })
 
@@ -87,9 +90,9 @@ describe('RuntimeCommandService', () => {
     expect(result).toMatchObject({ accepted: true })
     expect(runner.injectFault).toHaveBeenCalledWith(
       { kind: 'CURRENT_GUN', target: { pileId: 'P1', gunId: '01', pileType: 'DC' } },
-      { type: 'BMS_TIMEOUT', durationMs: 0 },
+      { type: 'BMS_TIMEOUT', durationMs: 1000 },
     )
-    const missing = new RuntimeCommandService({ runtimeLookup: { getPile: vi.fn().mockReturnValue(undefined) }, scenarioLookup: { getRunner: vi.fn() } })
+    const missing = new RuntimeCommandService({ runtimeLookup: { getPile: vi.fn().mockReturnValue(undefined) }, scenarioLookup: { getRunner: vi.fn(), getMetadata: vi.fn() } })
     const rejected = await missing.execute(command({ pileCode: 'missing', gunCode: '01', command: 'take' }))
     expect(rejected).toMatchObject({ accepted: false, status: 'rejected', reason: expect.stringMatching(/[\u4e00-\u9fff]/) })
   })
@@ -103,8 +106,17 @@ describe('RuntimeCommandService', () => {
     )
   })
 
+  it('rejects BMS_READY outside manual mode', async () => {
+    const { service, runner } = harness({ scenarioLookup: { getRunner: vi.fn().mockReturnValue({ nextStage: vi.fn(), injectFault: vi.fn() }), getMetadata: vi.fn().mockReturnValue({ mode: 'AUTO', pileType: 'DC' }) } })
+    const result = await service.execute(command({ pileCode: 'P1', gunCode: '01', command: 'BMS_READY' }))
+    expect(result.accepted).toBe(false)
+    expect(runner.nextStage).not.toHaveBeenCalled()
+  })
+
   it('strictly rejects unknown command fields and invalid identifiers', () => {
     expect(() => GunActionCommandSchema.parse({ pileCode: 'P1', gunCode: '01', command: 'take', extra: true })).toThrow()
     expect(() => GunActionCommandSchema.parse({ pileCode: '', gunCode: '01', command: 'take' })).toThrow()
+    expect(GunActionCommandSchema.safeParse({ pileCode: 'P1', gunCode: '01', command: 'bogus' }).success).toBe(false)
+    expect(GunActionCommandSchema.safeParse({ pileCode: 'P1', gunCode: '01', command: 'fault', reason: 'bogus' }).success).toBe(false)
   })
 })

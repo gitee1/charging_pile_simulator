@@ -13,18 +13,20 @@ type Pile = {
   clearFault(gun: string): Promise<boolean>; start(): Promise<void>; stop(): Promise<void>
 }
 type Runner = {
-  readonly mode?: string
-  readonly pileType?: 'AC' | 'DC'
   nextStage(target: { pileId: string; gunId: string; pileType: 'AC' | 'DC' }): void
   injectFault(scope: unknown, fault: unknown): Promise<void>
 }
 
 export interface RuntimeCommandPorts {
   runtimeLookup: { getPile(pileCode: string): Pile | undefined }
-  scenarioLookup: { getRunner(pileCode: string, gunCode: string): Runner | undefined }
+  scenarioLookup: {
+    getRunner(pileCode: string, gunCode: string): Runner | undefined
+    getMetadata(pileCode: string, gunCode: string): { mode: 'MANUAL' | 'AUTO'; pileType: 'AC' | 'DC' } | undefined
+  }
 }
 
 const disabled = (reason: string): Result => ({ accepted: false, status: 'rejected', reason })
+const BMS_TIMEOUT_DURATION_MS = 1_000
 const applied = (accepted: boolean): Result => accepted
   ? { accepted: true, status: 'accepted' }
   : disabled('当前状态不允许执行该操作')
@@ -54,16 +56,18 @@ export class RuntimeCommandService {
       if (command.command === 'clear-fault') return applied(await pile.clearFault(gun))
       const runner = this.ports.scenarioLookup.getRunner(command.pileCode, gun)
       if (!runner) return disabled('场景运行器不存在')
-      const target = { pileId: command.pileCode, gunId: gun, pileType: runner.pileType ?? 'DC' as const }
+      const metadata = this.ports.scenarioLookup.getMetadata(command.pileCode, gun)
+      if (!metadata) return disabled('场景目标信息不存在')
+      const target = { pileId: command.pileCode, gunId: gun, pileType: metadata.pileType }
       if (command.command === 'BMS_READY') {
         if (target.pileType !== 'DC') return disabled('BMS 就绪仅支持直流桩')
-        if (runner.mode !== 'MANUAL') return disabled('BMS 就绪仅支持手动场景')
+        if (metadata.mode !== 'MANUAL') return disabled('BMS 就绪仅支持手动场景')
         runner.nextStage(target); return applied(true)
       }
       if (target.pileType !== 'DC') return disabled('BMS 异常仅支持直流桩')
       const abnormal = command as Extract<GunActionCommand, { command: 'BMS_ABNORMAL' }>
       await runner.injectFault({ kind: 'CURRENT_GUN', target }, abnormal.reason === 'BMS_TIMEOUT'
-        ? { type: 'BMS_TIMEOUT', durationMs: 0 }
+        ? { type: 'BMS_TIMEOUT', durationMs: BMS_TIMEOUT_DURATION_MS }
         : { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' })
       return applied(true)
     } catch { return disabled('当前状态不允许执行该操作') }
