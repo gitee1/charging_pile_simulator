@@ -219,7 +219,7 @@ export class AppService {
         if (!this.exportServicePromise || !this.options.exportDestinationPort) throw new Error(`Operation ${operation} requires an export port`)
         const destination = await this.options.exportDestinationPort.requestDestination(operation === 'testBundleExport' ? 'test-bundle' : operation === 'approvedBundleExport' ? 'approved-bundle' : 'logs')
         if (!destination) return { canceled: true }
-        await (await this.exportServicePromise).exportBundle({ destination: destination.destination, config: this.configurations.list(), orders: [], redactSensitive: Boolean(request.redactSensitive) })
+        await (await this.exportServicePromise).exportBundle({ destination: destination.destination, config: await this.configurations.list(), orders: [], redactSensitive: Boolean(request.redactSensitive) })
         return { exported: true }
       }
       case 'billingPresetList': return this.billingModels.list()

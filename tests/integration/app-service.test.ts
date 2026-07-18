@@ -106,6 +106,18 @@ describe('AppService', () => {
     await app.close()
   })
 
+  it('resolves persisted configuration before handing it to bundle exports', async () => {
+    const dataRoot = await root()
+    const exportBundle = vi.fn(async () => undefined)
+    const destination = path.join(dataRoot, 'bundle')
+    const app = new AppService({ dataRoot, exportServiceFactory: () => ({ exportBundle } as never), exportDestinationPort: { requestDestination: async () => ({ destination }) } })
+    await app.ready
+    await app.execute('pileCreate', { config: pile('12345678901234') })
+    expect((await app.execute('testBundleExport', { kind: 'test-bundle', redactSensitive: true })).ok).toBe(true)
+    expect(exportBundle).toHaveBeenCalledWith(expect.objectContaining({ config: expect.arrayContaining([expect.objectContaining({ pileCode: '12345678901234' })]) }))
+    await app.close()
+  })
+
   it('persists tool settings and rejects invalid retention values', async () => {
     const dataRoot = await root()
     const app = new AppService({ dataRoot })
