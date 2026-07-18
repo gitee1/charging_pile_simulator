@@ -197,6 +197,7 @@ export class GunRuntime {
     validateCombinedClockOffset(now, nextPlatformOffset, this.effectiveLocalSettings.testClockOffsetMs)
     if (input.powerPercent !== undefined && this.state.phase === 'charging') this.currentBillingSnapshot(now)
     if (input.powerPercent !== undefined) this.platformPowerPercent = input.powerPercent
+    if (input.powerPercent !== undefined) this.updatePowerSnapshot()
     if (input.platformClockOffsetMs !== undefined) this.platformClockOffsetMs = input.platformClockOffsetMs
     this.state = {
       ...this.state,
@@ -632,7 +633,10 @@ export class GunRuntime {
       })
       return undefined
     }
-    if (supplied !== undefined) return supplied
+    if (supplied !== undefined) {
+      this.updatePowerSnapshot()
+      return supplied
+    }
     this.advanceBilling(now)
     return this.billingEngine?.snapshot()
   }
@@ -692,6 +696,7 @@ export class GunRuntime {
   private applyLocalSettings(next: { ratedPowerWatts: bigint; testClockOffsetMs: number }): void {
     this.effectiveLocalSettings = { ...next }
     this.state = { ...this.state, ratedPowerWatts: next.ratedPowerWatts, clockOffsetMs: this.platformClockOffsetMs + next.testClockOffsetMs }
+    this.updatePowerSnapshot()
   }
 
   private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {

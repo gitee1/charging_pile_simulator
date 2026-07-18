@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { BillRecord } from '../../src/core/domain/gun-machine'
+import type { BillingSnapshot } from '../../src/core/billing/engine'
 import {
   billingModelVerifyResponseCodec,
   billingModelResponseCodec,
@@ -24,6 +25,35 @@ afterEach(() => {
 })
 
 describe('real-time scheduling', () => {
+  it('refreshes capped power for external billing snapshots before protocol estimates', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const parameters = { powerWatts: 120_000n, speed: 1, initialSoc: 20, targetSoc: 80, batteryCapacityDeciWh: 1_000_000n }
+    let now = Date.parse('2026-07-18T10:00:00Z')
+    const external: BillingSnapshot = {
+      startTime: new Date(now), endTime: new Date(now), meterStart4: 0n, meterEnd4: 0n,
+      totalEnergy4: 0n, totalLossEnergy4: 0n, totalAmount4: 0n, socPercent: 20,
+      buckets: { sharp: { price5: 1n, energy4: 0n, lossEnergy4: 0n, amount4: 0n }, peak: { price5: 1n, energy4: 0n, lossEnergy4: 0n, amount4: 0n }, flat: { price5: 1n, energy4: 0n, lossEnergy4: 0n, amount4: 0n }, valley: { price5: 1n, energy4: 0n, lossEnergy4: 0n, amount4: 0n } },
+    }
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'DC', ratedPowerWatts: 120_000n,
+      billingModel: { modelCode: '0001' as never, sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never, peakElectricityRate: 1n as never, peakServiceRate: 1n as never, flatElectricityRate: 1n as never, flatServiceRate: 1n as never, valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never, lossPercent: 0 as never, periods: Array(48).fill(0) as never },
+      scenarioParameters: () => parameters as never, snapshot: () => external, send: async () => undefined,
+      now: () => now,
+    })
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: { transactionId: Buffer.alloc(16, 0x6a), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n } })
+    await runtime.dispatch({ type: 'enterCharging', now })
+    expect(runtime.snapshot()).toMatchObject({ requestedPowerWatts: '120000', effectivePowerWatts: '120000' })
+    await runtime.updatePlatformSettings({ powerPercent: 50 }, now)
+    expect(runtime.snapshot()).toMatchObject({ requestedPowerWatts: '120000', effectivePowerWatts: '60000' })
+    expect(runtime.realtimeMessage().body.remainingMinutes).toBe(60)
+    expect(runtime.dcDemandMessage().body.remainingMinutes).toBe(60)
+    now += 1_000
+    expect(runtime.realtimeMessage().body.remainingMinutes).toBe(60)
+    expect(runtime.dcDemandMessage().body.remainingMinutes).toBe(60)
+  })
+
   it('settles with the generated final snapshot when the runtime clock trails the last command', async () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')
