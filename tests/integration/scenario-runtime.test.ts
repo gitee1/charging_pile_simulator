@@ -56,6 +56,38 @@ class Transport extends EventEmitter {
 describe('Task11 production runtime integration', () => {
   afterEach(() => vi.useRealTimers())
 
+  it('caps requested scenario power from the next billing interval without mutating scenario defaults', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transport = new Transport()
+    const parameters = { powerWatts: 120_000n, speed: 1, initialSoc: 20, targetSoc: 80, batteryCapacityDeciWh: 1_000_000n }
+    let now = new Date(2026, 6, 18, 10, 0, 0).getTime()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'DC', gunCodes: [gunCode], billingModel: model, transport,
+      ratedPowerWatts: 120_000n,
+      scenarioController: {
+        runtimeParameters: () => parameters,
+        takeTransportFault: () => undefined,
+        shouldOmitBms: () => false,
+        prepareBillRecords: async (_target: unknown, bill: unknown) => [bill],
+      } as never,
+      now: () => now,
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    const startedAt = new Date(2026, 6, 18, 10, 0, 0).getTime()
+    await gun.dispatch({ type: 'plugIn', now: startedAt })
+    await gun.dispatch({ type: 'remoteStart', now: startedAt, request: { transactionId: Buffer.alloc(16, 7), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    await gun.dispatch({ type: 'enterCharging', now: startedAt })
+    transport.emit('frame', { sequence: 52, encryption: 0, type: MessageType.WORK_SETTING, body: Buffer.concat([Buffer.from(pileCode, 'hex'), Buffer.from([1, 50])]) })
+    await vi.waitFor(() => expect(runtime.platformSettingsSnapshot().powerPercent).toBe(50))
+    now += 1_000
+    gun.realtimeMessage()
+    expect(gun.snapshot()).toMatchObject({ requestedPowerWatts: '120000', effectivePowerWatts: '60000' })
+    expect(parameters.powerWatts).toBe(120_000n)
+    await runtime.stop()
+  })
+
   it('routes injected gun, BMS, transport and frame-log effects through PileRuntime', async () => {
     vi.useFakeTimers()
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-runtime-'))

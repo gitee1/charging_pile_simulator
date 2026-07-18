@@ -49,6 +49,7 @@ export interface GunRuntimeOptions {
   readonly snapshot?: () => BillingSnapshot | undefined
   readonly now?: () => number
   readonly chargingPowerWatts?: bigint
+  readonly ratedPowerWatts?: bigint
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
   readonly scheduler?: RuntimeScheduler
@@ -87,6 +88,12 @@ export class GunRuntime {
   private state: GunState
   private liveScenario?: ScenarioRuntimeParameters
   private lockedSessionScenario?: ScenarioRuntimeParameters
+  private platformPowerPercent = 100
+  private platformClockOffsetMs = 0
+  private effectiveLocalSettings: { ratedPowerWatts: bigint; testClockOffsetMs: number }
+  private pendingLocalSettings?: { ratedPowerWatts: bigint; testClockOffsetMs: number }
+  private requestedPowerWatts = 0n
+  private effectivePowerWatts = 0n
   private readonly settlementWaiters = new Map<string, {
     readonly promise: Promise<void>
     readonly resolve: () => void
@@ -101,6 +108,7 @@ export class GunRuntime {
       clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     }
     this.settlementTimeoutMs = options.settlementTimeoutMs ?? 30_000
+    this.effectiveLocalSettings = { ratedPowerWatts: options.ratedPowerWatts ?? options.chargingPowerWatts ?? 10_000n, testClockOffsetMs: 0 }
     if (!Number.isSafeInteger(this.settlementTimeoutMs) || this.settlementTimeoutMs < 1)
       throw new RangeError('Settlement timeout must be a positive safe integer')
     const scenario = safeScenarioParameters(options.scenarioParameters)
@@ -115,6 +123,7 @@ export class GunRuntime {
       authTimeoutMs: 30_000,
       billingModel: options.billingModel,
       clockOffsetMs: 0,
+      ratedPowerWatts: this.effectiveLocalSettings.ratedPowerWatts,
       meterStart4: 0n,
       initialSocPercent: scenario?.initialSoc ?? 20,
       dcProfile: options.pileType === 'DC'
@@ -177,6 +186,33 @@ export class GunRuntime {
     this.state = { ...this.state, billingModel: model }
   }
 
+  updatePlatformSettings(input: { workAllowed?: boolean; powerPercent?: number; platformClockOffsetMs?: number; billingModel?: BillingModel }, now: number): void {
+    if (input.powerPercent !== undefined && this.state.phase === 'charging') this.currentBillingSnapshot(now)
+    if (input.powerPercent !== undefined) this.platformPowerPercent = input.powerPercent
+    if (input.platformClockOffsetMs !== undefined) this.platformClockOffsetMs = input.platformClockOffsetMs
+    this.state = {
+      ...this.state,
+      workAllowed: input.workAllowed ?? this.state.workAllowed,
+      billingModel: input.billingModel ?? this.state.billingModel,
+      clockOffsetMs: this.platformClockOffsetMs + this.effectiveLocalSettings.testClockOffsetMs,
+    }
+  }
+
+  updateLocalSettings(input: { ratedPowerWatts?: bigint; testClockOffsetMs?: number }): void {
+    const base = this.pendingLocalSettings ?? this.effectiveLocalSettings
+    const next = {
+      ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
+      testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
+    }
+    if (this.state.startAttempt) { this.pendingLocalSettings = next; return }
+    this.applyLocalSettings(next)
+  }
+
+  localSettingsSnapshot(): { effective: { ratedPowerWatts: string; testClockOffsetMs: number }; pending?: { ratedPowerWatts: string; testClockOffsetMs: number } } {
+    const serialize = (value: { ratedPowerWatts: bigint; testClockOffsetMs: number }) => Object.freeze({ ratedPowerWatts: String(value.ratedPowerWatts), testClockOffsetMs: value.testClockOffsetMs })
+    return Object.freeze({ effective: serialize(this.effectiveLocalSettings), pending: this.pendingLocalSettings ? serialize(this.pendingLocalSettings) : undefined })
+  }
+
   updateConnected(connected: boolean): void {
     this.state = { ...this.state, connected }
   }
@@ -212,7 +248,10 @@ export class GunRuntime {
         this.billingEngine = undefined
         this.billingAt = undefined
       }
-      if (this.state.phase === 'idle') this.lockedSessionScenario = undefined
+      if (this.state.phase === 'idle') {
+        this.lockedSessionScenario = undefined
+        if (this.pendingLocalSettings) this.applyLocalSettings(this.pendingLocalSettings)
+      }
     }
     return transition.accepted
   }
@@ -288,12 +327,16 @@ export class GunRuntime {
     readonly transactionId?: string
     readonly fault?: GunFault
     readonly phase: GunState['phase']
+    readonly requestedPowerWatts: string
+    readonly effectivePowerWatts: string
   } {
     return {
       charging: this.state.phase === 'charging',
       transactionId: this.state.startAttempt?.transactionId.toString('hex'),
       fault: this.state.fault,
       phase: this.state.phase,
+      requestedPowerWatts: String(this.requestedPowerWatts),
+      effectivePowerWatts: String(this.effectivePowerWatts),
     }
   }
 
@@ -575,9 +618,12 @@ export class GunRuntime {
     const at = Math.max(now, this.billingAt)
     if (at === this.billingAt) return
     const speed = this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1
+    this.requestedPowerWatts = this.scenarioParameters()?.powerWatts ?? this.options.chargingPowerWatts ?? 10_000n
+    const cap = (this.state.startAttempt?.ratedPowerWatts ?? this.effectiveLocalSettings.ratedPowerWatts) * BigInt(this.platformPowerPercent) / 100n
+    this.effectivePowerWatts = this.requestedPowerWatts < cap ? this.requestedPowerWatts : cap
     this.billingEngine.advance({
       systemTimeMs: at,
-      powerWatts: this.scenarioParameters()?.powerWatts ?? this.options.chargingPowerWatts ?? 10_000n,
+      powerWatts: this.effectivePowerWatts,
       speed,
     })
     this.simulatedElapsedMilliseconds += BigInt(at - this.billingAt) * BigInt(speed)
@@ -619,6 +665,12 @@ export class GunRuntime {
   private scenarioParameters(): ScenarioRuntimeParameters | undefined {
     if (this.liveScenario) return structuredClone(this.liveScenario)
     try { return this.options.scenarioParameters?.() } catch { return undefined }
+  }
+
+  private applyLocalSettings(next: { ratedPowerWatts: bigint; testClockOffsetMs: number }): void {
+    this.effectiveLocalSettings = { ...next }
+    this.pendingLocalSettings = undefined
+    this.state = { ...this.state, ratedPowerWatts: next.ratedPowerWatts, clockOffsetMs: this.platformClockOffsetMs + next.testClockOffsetMs }
   }
 
   private remainingMinutes(soc: number, scenario?: ScenarioRuntimeParameters): number {

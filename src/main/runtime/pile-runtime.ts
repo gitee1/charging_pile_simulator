@@ -17,13 +17,17 @@ import {
   billingModelResponseCodec,
   billingModelVerifyRequestCodec,
   billingModelVerifyResponseCodec,
+  billingModelSettingCodec,
   codecMap,
   MessageType,
   platformStartResponseCodec,
+  platformBalanceUpdateCodec,
   realtimeRequestCodec,
   remoteStartRequestCodec,
   remoteStopRequestCodec,
   transactionConfirmationCodec,
+  timeSettingCodec,
+  workSettingCodec,
   type GunCode,
   type PileCode,
 } from '../../core/protocol/messages'
@@ -34,6 +38,7 @@ import {
   type BillRetryRepository,
 } from '../persistence/bill-retry-repository'
 import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
+import { PlatformSettingsState, type PlatformSettingsSnapshot } from './platform-settings-state'
 import type {
   ScenarioFault, ScenarioProgressSnapshot, ScenarioRunner, ScenarioRuntimeParameters,
   ScenarioStopCause, ScenarioTarget, TransportFault, TransportWriteContext,
@@ -66,6 +71,7 @@ export interface PileRuntimeOptions {
   readonly snapshotIntervalMs?: number
   readonly now?: () => number
   readonly chargingPowerWatts?: bigint
+  readonly ratedPowerWatts?: bigint
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
   readonly scheduler?: RuntimeScheduler
@@ -129,6 +135,7 @@ export class PileRuntime {
   private _billingModelValid = false
   private readonly shutdownTimeoutMs: number
   private lifecycleController = new AbortController()
+  private readonly platformSettings: PlatformSettingsState
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
     this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
@@ -193,6 +200,9 @@ export class PileRuntime {
     if (!Number.isSafeInteger(this.shutdownTimeoutMs) || this.shutdownTimeoutMs < 1)
       throw new RangeError('Shutdown timeout must be a positive safe integer')
     this.billRepository = options.billRetryRepository ?? new InMemoryBillRetryRepository()
+    this.platformSettings = new PlatformSettingsState({
+      pileCode: options.pileCode, gunCodes: options.gunCodes, billingModel: options.billingModel,
+    })
     this.transport = options.transport ?? new TcpClient({
       host: options.host ?? '127.0.0.1',
       port: options.port ?? 0,
@@ -211,6 +221,7 @@ export class PileRuntime {
         billingModel: options.billingModel,
         now: options.now,
         chargingPowerWatts: options.chargingPowerWatts,
+        ratedPowerWatts: options.ratedPowerWatts,
         billingSpeed: options.billingSpeed,
         batteryCapacityWh: options.batteryCapacityWh,
         scheduler: this.scheduler,
@@ -237,6 +248,50 @@ export class PileRuntime {
 
   get billTimerCount(): number {
     return this.billTimers.size
+  }
+
+  platformSettingsSnapshot(): PlatformSettingsSnapshot & { readonly localSettings: ReturnType<GunRuntime['localSettingsSnapshot']> } {
+    const localSettings = this.guns.values().next().value?.localSettingsSnapshot() ?? {
+      effective: { ratedPowerWatts: String(this.options.ratedPowerWatts ?? this.options.chargingPowerWatts ?? 10_000n), testClockOffsetMs: 0 },
+    }
+    return Object.freeze({ ...this.platformSettings.snapshot(), localSettings: structuredClone(localSettings) })
+  }
+
+  updateLocalSettings(input: { readonly ratedPowerWatts?: bigint; readonly testClockOffsetMs?: number }): ReturnType<GunRuntime['localSettingsSnapshot']> {
+    if (input.ratedPowerWatts !== undefined && (input.ratedPowerWatts <= 0n || input.ratedPowerWatts > BigInt(Number.MAX_SAFE_INTEGER)))
+      throw new RangeError('ratedPowerWatts must be a positive scaled integer')
+    if (input.testClockOffsetMs !== undefined && !Number.isSafeInteger(input.testClockOffsetMs))
+      throw new RangeError('testClockOffsetMs must be a safe integer')
+    for (const gun of this.guns.values()) gun.updateLocalSettings(input)
+    return this.guns.values().next().value!.localSettingsSnapshot()
+  }
+
+  async manualResendBill(transactionKey: string): Promise<boolean> {
+    const generation = this.lifecycleGeneration
+    const signal = this.lifecycleController.signal
+    if (!this.started) return false
+    for (let conflict = 0; conflict < 8; conflict += 1) {
+      const current = this.billRepository.read(transactionKey)
+      if (!current || !['pending', 'rejected', 'exhausted'].includes(current.status)) return false
+      const requested = advanceBillRetry(current, { type: 'manualResend', now: Math.max(this.now(), current.bill.createdAt) })
+      const send = requested.effects.find((effect) => effect.type === 'send')
+      if (!send) return false
+      if (!await this.billRepository.compareAndSet(requested.state, current, signal)) continue
+      this.applyBillTransition(current, requested, generation)
+      try {
+        await this.writeActiveRaw(send.message)
+        await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
+          type: 'writeSucceeded', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual',
+        }), generation)
+        return true
+      } catch (error) {
+        await this.advanceAndPersist(transactionKey, (latest) => advanceBillRetry(latest, {
+          type: 'writeFailed', now: Math.max(this.now(), latest.bill.createdAt), mode: 'manual', reason: String(error),
+        }), generation)
+        throw error
+      }
+    }
+    throw new Error(`Bill CAS conflict limit reached for ${transactionKey}`)
   }
 
   start(): Promise<void> {
@@ -624,6 +679,13 @@ export class PileRuntime {
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'in', type: frame.type, sequence: frame.sequence })
     }
+    if ([
+      MessageType.PLATFORM_BALANCE_UPDATE, MessageType.WORK_SETTING,
+      MessageType.TIME_SETTING, MessageType.BILLING_MODEL_SETTING,
+    ].includes(frame.type as never)) {
+      await this.onPlatformSettingFrame(frame)
+      return
+    }
     if (
       frame.type === MessageType.BILLING_MODEL_VERIFY_RESPONSE ||
       frame.type === MessageType.BILLING_MODEL_RESPONSE
@@ -717,6 +779,63 @@ export class PileRuntime {
       }
     } catch (error) {
       this.logError(error, frame)
+    }
+  }
+
+  private async onPlatformSettingFrame(frame: DecodedFrame): Promise<void> {
+    const receivedAt = this.now()
+    try {
+      if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
+        const request = platformBalanceUpdateCodec.decode(frame.body)
+        const applied = this.platformSettings.applyBalance(request, receivedAt, frame.body)
+        await this.writeResponse(frame.sequence, { type: MessageType.PILE_BALANCE_RESPONSE, body: {
+          pileCode: this.options.pileCode, physicalCard: request.physicalCard, result: applied ? 0 : 1,
+        } })
+        return
+      }
+      if (frame.type === MessageType.WORK_SETTING) {
+        const request = workSettingCodec.decode(frame.body)
+        const applied = this.platformSettings.applyWork(request, receivedAt, frame.body)
+        if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({
+          workAllowed: request.permission === 1, powerPercent: request.powerPercent,
+        }, receivedAt)
+        await this.writeResponse(frame.sequence, { type: MessageType.WORK_RESPONSE, body: {
+          pileCode: this.options.pileCode, result: applied ? 0 : 1,
+        } })
+        return
+      }
+      if (frame.type === MessageType.TIME_SETTING) {
+        const request = timeSettingCodec.decode(frame.body)
+        const offset = request.time.getTime() - receivedAt
+        const applied = this.platformSettings.applyTime(request, receivedAt, frame.body, offset)
+        if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({ platformClockOffsetMs: offset }, receivedAt)
+        await this.writeResponse(frame.sequence, { type: MessageType.TIME_RESPONSE, body: {
+          pileCode: this.options.pileCode, time: request.time,
+        } })
+        return
+      }
+      const request = billingModelSettingCodec.decode(frame.body)
+      const applied = this.platformSettings.applyBillingModel(request, receivedAt, frame.body)
+      if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({
+        billingModel: this.platformSettings.effectiveBillingModel,
+      }, receivedAt)
+      await this.writeResponse(frame.sequence, { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: {
+        pileCode: this.options.pileCode, result: applied ? 0 : 1,
+      } })
+    } catch (error) {
+      this.platformSettings.recordFailure(frame.type as 0x42 | 0x52 | 0x56 | 0x58, receivedAt, frame.body, error)
+      if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
+        await this.writeResponse(frame.sequence, { type: MessageType.PILE_BALANCE_RESPONSE, body: {
+          pileCode: this.options.pileCode,
+          physicalCard: frame.body.length >= 16 ? Buffer.from(frame.body.subarray(8, 16)) : Buffer.alloc(8), result: 1,
+        } })
+      } else if (frame.type === MessageType.WORK_SETTING) {
+        await this.writeResponse(frame.sequence, { type: MessageType.WORK_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } })
+      } else if (frame.type === MessageType.TIME_SETTING) {
+        await this.writeResponse(frame.sequence, { type: MessageType.TIME_RESPONSE, body: { pileCode: this.options.pileCode, time: new Date(receivedAt) } })
+      } else {
+        await this.writeResponse(frame.sequence, { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } })
+      }
     }
   }
 
@@ -860,10 +979,11 @@ export class PileRuntime {
     for (const message of messages) await this.send(gunCode, message)
   }
 
-  private async writeResponse(sequence: number, message: PeriodicMessage): Promise<void> {
+  private async writeResponse(sequence: number, message: { readonly type: number; readonly body: object }): Promise<void> {
     const generation = this.lifecycleGeneration
-    const codec = codecMap[message.type] as { encode(value: unknown): Buffer }
-    const gunCode = 'gunCode' in message.body ? message.body.gunCode : this.options.gunCodes[0]
+    const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
+    if (!codec) throw new Error(`Unsupported response type 0x${message.type.toString(16)}`)
+    const gunCode = ('gunCode' in message.body ? message.body.gunCode : this.options.gunCodes[0]) as GunCode
     const target = this.scenarioTarget(gunCode)
     const context: TransportWriteContext = {
       pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'RESPONSE', sequence,
@@ -989,6 +1109,9 @@ export class PileRuntime {
     }
     const schedule = transition.effects.find((effect) => effect.type === 'schedule')
     if (schedule && this.started && generation === this.lifecycleGeneration) {
+      this.restoreBill(transition.state, generation)
+    } else if (transition.state.status === 'pending' && transition.state.nextRetryAt !== undefined &&
+      this.started && generation === this.lifecycleGeneration) {
       this.restoreBill(transition.state, generation)
     }
   }

@@ -1,0 +1,113 @@
+import { EventEmitter } from 'node:events'
+
+import { describe, expect, it, vi } from 'vitest'
+import {
+  billingModelSettingCodec, billingModelSettingResponseCodec, createGunCode, createModelCode,
+  createPileCode, MessageType, pileBalanceResponseCodec, platformBalanceUpdateCodec,
+  timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
+} from '../../src/core/protocol/messages'
+import { PileRuntime } from '../../src/main/runtime/pile-runtime'
+
+const pileCode = createPileCode('10000000000001')
+const gunCode = createGunCode('01')
+const BASE = new Date(2026, 6, 18, 10, 0, 0).getTime()
+const model = { modelCode: createModelCode('0001'), sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never, peakElectricityRate: 1n as never, peakServiceRate: 1n as never, flatElectricityRate: 1n as never, flatServiceRate: 1n as never, valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never, lossPercent: 0 as never, periods: Array(48).fill(0) as never }
+
+class Transport extends EventEmitter {
+  responses: Array<{ sequence: number; type: number; body: Buffer }> = []
+  async start(): Promise<void> { this.emit('online') }
+  async stop(): Promise<void> {}
+  async writeActive(): Promise<number> { return 1 }
+  async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> { this.responses.push({ sequence, type, body: Buffer.from(body) }) }
+}
+
+describe('platform setting runtime', () => {
+  it('decodes all setting frames, checks identity and replies with the request sequence', async () => {
+    const transport = new Transport()
+    const now = vi.fn(() => BASE)
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now, ratedPowerWatts: 120_000n })
+    await runtime.start()
+    const frames = [
+      [42, MessageType.PLATFORM_BALANCE_UPDATE, platformBalanceUpdateCodec.encode({ pileCode, gunCode, physicalCard: Buffer.alloc(8, 1), balance: 10n })],
+      [52, MessageType.WORK_SETTING, workSettingCodec.encode({ pileCode, permission: 1, powerPercent: 50 })],
+      [56, MessageType.TIME_SETTING, timeSettingCodec.encode({ pileCode, time: new Date(BASE + 5_000) })],
+      [58, MessageType.BILLING_MODEL_SETTING, billingModelSettingCodec.encode({ ...model, pileCode })],
+    ] as const
+    for (const [sequence, type, body] of frames) transport.emit('frame', { sequence, encryption: 0, type, body })
+    await vi.waitFor(() => expect(transport.responses).toHaveLength(4))
+    expect(transport.responses.map(({ sequence, type }) => [sequence, type])).toEqual([[42, 0x41], [52, 0x51], [56, 0x55], [58, 0x57]])
+    expect(pileBalanceResponseCodec.decode(transport.responses[0]!.body).result).toBe(0)
+    expect(workResponseCodec.decode(transport.responses[1]!.body).result).toBe(0)
+    expect(timeResponseCodec.decode(transport.responses[2]!.body).time.getTime()).toBe(BASE + 5_000)
+    expect(billingModelSettingResponseCodec.decode(transport.responses[3]!.body).result).toBe(0)
+    expect(runtime.platformSettingsSnapshot()).toMatchObject({ powerPercent: 50, platformClockOffsetMs: 5_000 })
+    expect(() => JSON.stringify(runtime.platformSettingsSnapshot())).not.toThrow()
+    await runtime.stop()
+  })
+
+  it('rejects mismatched identities without changing effective settings', async () => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, ratedPowerWatts: 120_000n })
+    await runtime.start()
+    transport.emit('frame', { sequence: 1, encryption: 0, type: MessageType.WORK_SETTING, body: workSettingCodec.encode({ pileCode: createPileCode('10000000000002'), permission: 0, powerPercent: 30 }) })
+    await vi.waitFor(() => expect(transport.responses).toHaveLength(1))
+    expect(workResponseCodec.decode(transport.responses[0]!.body).result).toBe(1)
+    expect(runtime.platformSettingsSnapshot()).toMatchObject({ workAllowed: true, powerPercent: 100 })
+    await runtime.stop()
+  })
+
+  it.each(['AC', 'DC'] as const)('accepts 30 and 100 percent for %s and keeps local settings pending per active order', async (pileType) => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType, gunCodes: [gunCode], billingModel: model, transport, ratedPowerWatts: 120_000n, now: () => BASE })
+    await runtime.start()
+    for (const powerPercent of [30, 100]) {
+      transport.emit('frame', { sequence: powerPercent, encryption: 0, type: MessageType.WORK_SETTING, body: workSettingCodec.encode({ pileCode, permission: 1, powerPercent }) })
+      await vi.waitFor(() => expect(runtime.platformSettingsSnapshot().powerPercent).toBe(powerPercent))
+    }
+    for (const powerPercent of [29, 101]) {
+      const responseCount = transport.responses.length
+      transport.emit('frame', { sequence: powerPercent, encryption: 0, type: MessageType.WORK_SETTING, body: Buffer.concat([Buffer.from(pileCode, 'hex'), Buffer.from([1, powerPercent])]) })
+      await vi.waitFor(() => expect(transport.responses).toHaveLength(responseCount + 1))
+      expect(workResponseCodec.decode(transport.responses.at(-1)!.body).result).toBe(1)
+      expect(runtime.platformSettingsSnapshot().powerPercent).toBe(100)
+    }
+    expect(runtime.updateLocalSettings({ ratedPowerWatts: 100_000n, testClockOffsetMs: 2_000 })).toMatchObject({ effective: { ratedPowerWatts: '100000', testClockOffsetMs: 2_000 } })
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: BASE })
+    await gun.dispatch({ type: 'remoteStart', now: BASE, request: { transactionId: Buffer.alloc(16, 1), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    runtime.updateLocalSettings({ ratedPowerWatts: 80_000n })
+    const local = runtime.updateLocalSettings({ testClockOffsetMs: 3_000 })
+    expect(local).toMatchObject({ pending: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 } })
+    expect(() => { (local.effective as { testClockOffsetMs: number }).testClockOffsetMs = 9 }).toThrow()
+    expect(gun.gunState.startAttempt).toMatchObject({ clockOffsetMs: 2_000 })
+    await runtime.stop()
+  })
+
+  it('locks model and combined clock on the active order and applies platform changes to the next order', async () => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    runtime.updateLocalSettings({ testClockOffsetMs: 2_000 })
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: BASE })
+    await gun.dispatch({ type: 'remoteStart', now: BASE, request: { transactionId: Buffer.alloc(16, 1), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+
+    const model2 = { ...model, modelCode: createModelCode('0002') }
+    transport.emit('frame', { sequence: 56, encryption: 0, type: MessageType.TIME_SETTING, body: timeSettingCodec.encode({ pileCode, time: new Date(BASE + 5_000) }) })
+    transport.emit('frame', { sequence: 58, encryption: 0, type: MessageType.BILLING_MODEL_SETTING, body: billingModelSettingCodec.encode({ ...model2, pileCode }) })
+    await vi.waitFor(() => expect(transport.responses.filter(({ sequence }) => [56, 58].includes(sequence))).toHaveLength(2))
+    expect(gun.gunState.startAttempt).toMatchObject({ model: { modelCode: '0001' }, clockOffsetMs: 2_000 })
+
+    await gun.dispatch({ type: 'startupFailed', now: BASE + 1, failure: 'device-fault' })
+    await gun.dispatch({ type: 'remoteStart', now: BASE + 2, request: { transactionId: Buffer.alloc(16, 2), pileCode, gunCode, logicalCard: '0000000000000002' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    expect(gun.gunState.startAttempt).toMatchObject({ model: { modelCode: '0002' }, clockOffsetMs: 7_000 })
+
+    await gun.dispatch({ type: 'startupFailed', now: BASE + 3, failure: 'device-fault' })
+    transport.emit('frame', { sequence: 52, encryption: 0, type: MessageType.WORK_SETTING, body: workSettingCodec.encode({ pileCode, permission: 0, powerPercent: 100 }) })
+    await vi.waitFor(() => expect(runtime.platformSettingsSnapshot().workAllowed).toBe(false))
+    await gun.dispatch({ type: 'remoteStart', now: BASE + 4, request: { transactionId: Buffer.alloc(16, 3), pileCode, gunCode, logicalCard: '0000000000000003' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    expect(gun.gunState.startAttempt).toBeUndefined()
+    expect(gun.gunState.phase).toBe('idle')
+    await runtime.stop()
+  })
+})

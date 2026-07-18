@@ -162,6 +162,7 @@ export interface StartAttempt {
   readonly balance: bigint
   readonly model: Readonly<BillingModel>
   readonly clockOffsetMs: number
+  readonly ratedPowerWatts: bigint
   readonly snapshot: BillingSnapshot
 }
 
@@ -189,6 +190,7 @@ export interface GunState {
   readonly authTimeoutMs: number
   readonly billingModel?: Readonly<BillingModel>
   readonly clockOffsetMs: number
+  readonly ratedPowerWatts: bigint
   readonly meterStart4: bigint
   readonly initialSocPercent: number
   readonly dcProfile?: DcProtocolProfile
@@ -220,6 +222,7 @@ export interface InitialGunOptions {
   authTimeoutMs: number
   billingModel?: BillingModel
   clockOffsetMs: number
+  ratedPowerWatts?: bigint
   meterStart4: bigint
   initialSocPercent: number
   dcProfile?: DcProtocolProfile
@@ -664,6 +667,7 @@ function startAttempt(
     balance: input.balance,
     model: snapshotModel(model),
     clockOffsetMs: state.clockOffsetMs,
+    ratedPowerWatts: state.ratedPowerWatts,
     snapshot: zeroSnapshot(state, input.now),
   }
 }
@@ -1257,6 +1261,7 @@ export function createInitialGunState(options: InitialGunOptions): GunState {
   }
   return {
     ...options,
+    ratedPowerWatts: options.ratedPowerWatts ?? 10_000n,
     billingModel: options.billingModel
       ? snapshotModel(options.billingModel)
       : undefined,
