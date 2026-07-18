@@ -29,4 +29,12 @@ describe('renderer shell', () => {
     expect(router.resolve('/workbench').meta.label).toBe('工作台')
     expect(document.documentElement).toBeTruthy()
   })
+
+  it('renders route components through the real router', async () => {
+    const wrapper = mount(App, { global: { plugins: [router] } })
+    await router.push('/piles'); await router.isReady()
+    expect(wrapper.text()).toContain('桩配置')
+    await router.push('/workbench'); await router.isReady()
+    expect(wrapper.find('[data-view="workbench"]').exists()).toBe(true)
+  })
 })

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import WorkbenchView from '../views/WorkbenchView.vue'
+import { inject } from 'vue'
+import { RouterLink, RouterView, routerKey } from 'vue-router'
+import InspectorPanel from '../components/InspectorPanel.vue'
+import ProtocolDock from '../components/ProtocolDock.vue'
+const hasRouter = inject(routerKey, null) !== null
 const nav = [{ to: '/workbench', label: '工作台' }, { to: '/piles', label: '桩配置' }, { to: '/scenarios', label: '场景编排' }, { to: '/billing', label: '计费模型' }, { to: '/platform', label: '平台设置' }, { to: '/orders', label: '订单中心' }, { to: '/protocol', label: '协议日志' }]
 </script>
 <template>
   <div class="shell">
-    <aside data-slot="left-navigation" class="left"><h1 class="brand">云快充桩模拟器</h1><nav><a v-for="item in nav" :key="item.to" :href="'#' + item.to">{{ item.label }}</a></nav><div class="pile-area">桩列表</div></aside>
-    <main data-slot="center-router-view" class="center"><WorkbenchView /></main>
-    <aside data-slot="right-inspector" class="right"><h2>检查器</h2><p>选择设备查看详情</p></aside>
-    <footer data-slot="protocol-dock" class="dock"><strong>协议日志</strong><span>等待实时消息</span></footer>
+    <aside data-slot="left-navigation" class="left"><h1 class="brand">云快充桩模拟器</h1><nav><template v-if="hasRouter"><RouterLink v-for="item in nav" :key="item.to" :to="item.to">{{ item.label }}</RouterLink></template><template v-else><a v-for="item in nav" :key="item.to" :href="'#' + item.to">{{ item.label }}</a></template></nav><div class="pile-area">桩列表</div></aside>
+    <main data-slot="center-router-view" class="center"><RouterView v-if="hasRouter" /><div v-else data-view="workbench">工作台</div></main>
+    <aside data-slot="right-inspector" class="right"><InspectorPanel /></aside>
+    <footer data-slot="protocol-dock" class="dock"><ProtocolDock /></footer>
   </div>
 </template>
 <style scoped>

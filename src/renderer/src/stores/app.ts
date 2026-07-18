@@ -1,9 +1,11 @@
 import { computed, reactive } from 'vue'
 
 export interface Snapshot { readonly revision: number; readonly piles: readonly { readonly id: string }[] }
-export interface AppSubscription { subscribe(): Promise<{ subscriptionId: string }>; unsubscribe(id: string): Promise<unknown> }
+type Result<T> = { ok: true; value: T } | { ok: false; error: { message: string } }
+type EmptyRequest = Record<string, never>
+type RendererApi = { bootstrap(request: EmptyRequest): Promise<Result<unknown>>; getSnapshot(request: EmptyRequest): Promise<Result<unknown>>; subscribe(request: EmptyRequest, callback?: (snapshot: unknown) => void): Promise<Result<{ subscriptionId: string }>>; unsubscribe(request: { subscriptionId: string }): Promise<unknown> }
 
-export function createAppStore(api: AppSubscription) {
+export function createAppStore(api: RendererApi = window.ykc as unknown as RendererApi) {
   const state = reactive<{ snapshot: Snapshot; selectedPileId: string | null; subscriptionId: string | null }>({ snapshot: { revision: 0, piles: [] }, selectedPileId: null, subscriptionId: null })
   const mergeSnapshot = (snapshot: Snapshot) => {
     if (snapshot.revision <= state.snapshot.revision) return false
@@ -18,8 +20,15 @@ export function createAppStore(api: AppSubscription) {
     get piles() { return state.snapshot.piles.map((pile) => ({ ...pile })) },
     mergeSnapshot,
     selectPile(id: string | null) { state.selectedPileId = id },
-    async start() { if (!state.subscriptionId) state.subscriptionId = (await api.subscribe()).subscriptionId; return state.subscriptionId },
-    async stop() { if (state.subscriptionId) { const id = state.subscriptionId; state.subscriptionId = null; await api.unsubscribe(id) } },
+    async start() {
+      if (state.subscriptionId) return state.subscriptionId
+      const bootstrap = await api.bootstrap({}); if (bootstrap.ok) mergeSnapshot(bootstrap.value as Snapshot)
+      const initial = await api.getSnapshot({}); if (initial.ok) mergeSnapshot(initial.value as Snapshot)
+      const result = await api.subscribe({}, (snapshot) => mergeSnapshot(snapshot as Snapshot))
+      if (result.ok) state.subscriptionId = result.value.subscriptionId
+      return state.subscriptionId
+    },
+    async stop() { if (state.subscriptionId) { const id = state.subscriptionId; state.subscriptionId = null; await api.unsubscribe({ subscriptionId: id }) } },
     isSubscribed: computed(() => state.subscriptionId !== null),
   }
 }
