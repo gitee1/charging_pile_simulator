@@ -5,8 +5,6 @@ import {
   OPERATION_SCHEMAS,
   exportRequestSchema,
   approvedBundleExportRequestSchema,
-  configurationExportRequestSchema,
-  configExportRequestSchema,
   logQueryRequestSchema,
   parseRequest,
   serializeDto,
@@ -52,7 +50,6 @@ describe('typed IPC contract', () => {
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true }).success).toBe(true)
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true, path: 'x' }).success).toBe(false)
     expect(approvedBundleExportRequestSchema.safeParse({ kind: 'approved-bundle', redactSensitive: true }).success).toBe(true)
-    expect(configExportRequestSchema).not.toBe(configurationExportRequestSchema)
   })
 
   it('rejects non-protocol pile and gun identifiers in every relevant operation', () => {
@@ -75,7 +72,26 @@ describe('typed IPC contract', () => {
     expect(() => serializeDto({ value: Number.POSITIVE_INFINITY })).toThrow()
     expect(() => serializeDto({ path: 'C:\\temp\\x' })).toThrow()
     expect(() => serializeDto(new (class Socket {})())).toThrow()
+    const self: Record<string, unknown> = {}; self.self = self
+    const left: Record<string, unknown> = {}; const right: Record<string, unknown> = {}; left.right = right; right.left = left
+    expect(() => serializeDto(self)).toThrow()
+    expect(() => serializeDto(left)).toThrow()
+    expect(() => serializeDto(new Date('invalid'))).toThrow()
+    const sparse: string[] = []; sparse.length = 2
+    expect(() => serializeDto(sparse)).toThrow()
+    let deep: Record<string, unknown> = {}; const root = deep
+    for (let i = 0; i < 200; i++) { deep.next = {}; deep = deep.next as Record<string, unknown> }
+    expect(() => serializeDto(root)).toThrow()
     expect(() => JSON.stringify(value)).not.toThrow()
+  })
+
+  it('turns non-JSON-safe records into stable invalid request envelopes', () => {
+    expect(parseRequest('pileCreate', { config: { x: Number.NaN } }).ok).toBe(false)
+    expect(parseRequest('pileUpdate', { pileId: '12345678901234', config: { x: undefined } }).ok).toBe(false)
+    expect(parseRequest('scenarioSave', { scenario: { x: new (class Scenario {})() } }).ok).toBe(false)
+    expect(parseRequest('billingPresetCreate', { preset: { x: Number.POSITIVE_INFINITY } }).ok).toBe(false)
+    const cycle: Record<string, unknown> = {}; cycle.self = cycle
+    expect(parseRequest('injectFault', { pileId: '12345678901234', gunId: '01', fault: 'x', parameters: cycle }).ok).toBe(false)
   })
 
   it('uses bounded cursor paging and stable result envelopes', () => {

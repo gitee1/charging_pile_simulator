@@ -67,7 +67,6 @@ export const testClockOffsetUpdateRequestSchema = z.object({ offsetMs: z.number(
 export const testBundleExportRequestSchema = exportRequestSchema.extend({ kind: z.literal('test-bundle') })
 export const approvedBundleExportRequestSchema = exportRequestSchema.extend({ kind: z.literal('approved-bundle') })
 export const logExportRequestSchema = exportRequestSchema.extend({ kind: z.literal('logs') })
-export const configExportRequestSchema = z.object({ kind: z.literal('configuration'), redactSensitive: z.boolean() }).strict()
 
 export const OPERATION_SCHEMAS = {
   bootstrap: bootstrapRequestSchema, getSnapshot: getSnapshotRequestSchema, subscribe: subscribeRequestSchema, unsubscribe: unsubscribeRequestSchema,
@@ -76,37 +75,38 @@ export const OPERATION_SCHEMAS = {
   take: takeRequestSchema, return: returnRequestSchema, plug: plugRequestSchema, unplug: unplugRequestSchema, startByCard: startByCardRequestSchema, startByVin: startByVinRequestSchema, localStop: localStopRequestSchema, emergencyStop: emergencyStopRequestSchema, reset: resetRequestSchema, deviceFault: deviceFaultRequestSchema, clearFault: clearFaultRequestSchema, bmsReady: bmsReadyRequestSchema, bmsAbnormal: bmsAbnormalRequestSchema,
   scenarioList: scenarioListRequestSchema, scenarioSave: scenarioSaveRequestSchema, scenarioLoad: scenarioLoadRequestSchema, scenarioDelete: scenarioDeleteRequestSchema, scenarioApply: scenarioApplyRequestSchema, pauseScenario: pauseScenarioRequestSchema, resumeScenario: resumeScenarioRequestSchema, nextStage: nextStageRequestSchema, injectFault: injectFaultRequestSchema,
   billingPresetList: billingPresetListRequestSchema, billingPresetCreate: billingPresetCreateRequestSchema, billingPresetUpdate: billingPresetUpdateRequestSchema, billingPresetDelete: billingPresetDeleteRequestSchema, billingPresetImport: billingPresetImportRequestSchema, effectiveBillingQuery: effectiveBillingQueryRequestSchema, platformQuery: platformQueryRequestSchema, orderQuery: orderQueryRequestSchema, manualResend: manualResendRequestSchema,
-  logQuery: logQueryRequestSchema, retentionUpdate: retentionUpdateRequestSchema, retentionStatus: retentionStatusRequestSchema, testClockOffsetGet: testClockOffsetGetRequestSchema, testClockOffsetUpdate: testClockOffsetUpdateRequestSchema, testBundleExport: testBundleExportRequestSchema, approvedBundleExport: approvedBundleExportRequestSchema, logExport: logExportRequestSchema, configExport: configExportRequestSchema,
+  logQuery: logQueryRequestSchema, retentionUpdate: retentionUpdateRequestSchema, retentionStatus: retentionStatusRequestSchema, testClockOffsetGet: testClockOffsetGetRequestSchema, testClockOffsetUpdate: testClockOffsetUpdateRequestSchema, testBundleExport: testBundleExportRequestSchema, approvedBundleExport: approvedBundleExportRequestSchema, logExport: logExportRequestSchema,
 } as const
 
 export type Operation = keyof typeof OPERATION_SCHEMAS
 export type RequestOf<O extends Operation> = z.infer<(typeof OPERATION_SCHEMAS)[O]>
 export type JsonSafe = string | number | boolean | null | JsonSafe[] | { [key: string]: JsonSafe }
+export type JsonSafeOf<T> = T extends unknown ? JsonSafe : never
 export type OperationResult<T> = { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: true; value: T } | { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: false; error: { code: string; message: string; details?: JsonSafe } }
 
-export function successResult<T>(operation: string, value: T): OperationResult<T> {
-  return { contractVersion: CONTRACT_VERSION, operation, ok: true, value: serializeDto(value) as T }
+export function successResult<T>(operation: string, value: T): OperationResult<JsonSafe> {
+  return { contractVersion: CONTRACT_VERSION, operation, ok: true, value: serializeDto(value) }
 }
 
 export function errorResult(operation: string, code: string, message: string, details?: unknown): OperationResult<never> {
   return { contractVersion: CONTRACT_VERSION, operation, ok: false, error: { code, message, ...(details === undefined ? {} : { details: serializeDto(details) as JsonSafe }) } }
 }
 
-export function parseRequest<O extends Operation>(operation: O, input: unknown): OperationResult<RequestOf<O>> {
+export function parseRequest<O extends Operation>(operation: O, input: unknown): OperationResult<JsonSafe> {
   const schema = OPERATION_SCHEMAS[operation]
-  if (!schema) return errorResult(String(operation), 'INVALID_OPERATION', 'Unknown IPC operation') as OperationResult<RequestOf<O>>
+  if (!schema) return errorResult(String(operation), 'INVALID_OPERATION', 'Unknown IPC operation')
   const parsed = schema.safeParse(input)
-  return parsed.success ? successResult<RequestOf<O>>(operation, parsed.data as RequestOf<O>) : errorResult(operation, 'INVALID_REQUEST', parsed.error.message) as OperationResult<RequestOf<O>>
+  try { return parsed.success ? successResult<RequestOf<O>>(operation, parsed.data as RequestOf<O>) : errorResult(operation, 'INVALID_REQUEST', parsed.error.message) } catch (error) { return errorResult(operation, 'INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid request') }
 }
 
-export function serializeDto(value: unknown): unknown {
+export function serializeDto(value: unknown, seen = new WeakSet<object>(), depth = 0, budget = { count: 0 }): JsonSafe {
+  if (depth > 64 || ++budget.count > 10000) throw new TypeError('DTO exceeds serialization limits')
   if (typeof value === 'bigint') return value.toString(10)
-  if (value instanceof Date) return value.toISOString()
+  if (value instanceof Date) { if (Number.isNaN(value.getTime())) throw new TypeError('DTO contains invalid Date'); return value.toISOString() }
   if (Buffer.isBuffer(value)) return value.toString('hex')
-  if (Array.isArray(value)) return value.map(serializeDto)
+  if (Array.isArray(value)) { if (seen.has(value)) throw new TypeError('DTO contains cycle'); seen.add(value); const result: JsonSafe[] = []; for (let index = 0; index < value.length; index++) { if (!(index in value)) throw new TypeError('DTO contains sparse array'); result.push(serializeDto(value[index], seen, depth + 1, budget)) } seen.delete(value); return result }
   if (value && typeof value === 'object') {
-    if (Object.getPrototypeOf(value) !== Object.prototype) throw new TypeError('DTO must be a plain object')
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, serializeDto(v)]))
+    if (seen.has(value)) throw new TypeError('DTO contains cycle'); if (Object.getPrototypeOf(value) !== Object.prototype) throw new TypeError('DTO must be a plain object'); seen.add(value); const result = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, serializeDto(v, seen, depth + 1, budget)])); seen.delete(value); return result
   }
   if (value === undefined) throw new TypeError('DTO contains undefined')
   if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('DTO contains non-finite number')
