@@ -44,6 +44,9 @@ export interface AppServiceOperationPorts {
   readonly billingPresetImport?: OperationPort
 }
 export type OperationPort = (request: Record<string, unknown>) => unknown | Promise<unknown>
+export class AppServiceError extends Error {
+  constructor(message: string, readonly code: string, readonly details?: unknown) { super(message) }
+}
 
 export class AppService {
   readonly configurations: ConfigurationRepository
@@ -91,7 +94,13 @@ export class AppService {
       const request = parsed.value as Record<string, unknown>
       const value = await this.dispatch(operation, request)
       return successResult(operation, value)
-    } catch (error) { return errorResult(operation, 'OPERATION_FAILED', error instanceof Error ? error.message : String(error)) }
+    } catch (error) {
+      const source = error instanceof Error ? error : new Error(String(error))
+      const typed = error instanceof AppServiceError ? error : undefined
+      const code = typed?.code ?? (typeof error === 'object' && error && 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : 'INTERNAL_ERROR')
+      const details = typed?.details ?? (typeof error === 'object' && error && 'details' in error ? (error as { details?: unknown }).details : undefined)
+      return errorResult(operation, code, source.message, details === undefined ? { diagnostic: source.message } : { diagnostic: source.message, ...(details && typeof details === 'object' ? details : {}) })
+    }
   }
 
   handle = this.execute.bind(this)
@@ -206,12 +215,13 @@ export class AppService {
       case 'configurationExport': return this.configService.exportConfiguration()
       case 'testBundleExport':
       case 'approvedBundleExport':
-      case 'logExport':
+      case 'logExport': {
         if (!this.exportServicePromise || !this.options.exportDestinationPort) throw new Error(`Operation ${operation} requires an export port`)
         const destination = await this.options.exportDestinationPort.requestDestination(operation === 'testBundleExport' ? 'test-bundle' : operation === 'approvedBundleExport' ? 'approved-bundle' : 'logs')
         if (!destination) return { canceled: true }
         await (await this.exportServicePromise).exportBundle({ destination: destination.destination, config: this.configurations.list(), orders: [], redactSensitive: Boolean(request.redactSensitive) })
         return { exported: true }
+      }
       case 'billingPresetList': return this.billingModels.list()
       case 'billingPresetCreate': return this.billingModels.create(request.preset)
       case 'billingPresetUpdate': return this.billingModels.update(String(request.presetId), request.preset as Record<string, unknown>)

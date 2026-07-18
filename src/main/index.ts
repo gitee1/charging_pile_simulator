@@ -8,6 +8,7 @@ import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
 let mainWindow: BrowserWindow | undefined
 let disposeHandlers: (() => void) | undefined
 let appService: Awaited<ReturnType<typeof createAppService>> | undefined
+let quitting = false
 
 async function createWindow(): Promise<void> {
   const service = await createAppService({
@@ -29,9 +30,9 @@ async function createWindow(): Promise<void> {
     exportServiceFactory: (sessionLog) => new ExportService(sessionLog),
     exportDestinationPort: {
       requestDestination: async (kind) => {
-        const result = await dialog.showSaveDialog({ defaultPath: `ykc-${kind}` })
-        if (result.canceled || !result.filePath) return null
-        return { destination: result.filePath }
+        const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'], title: `选择 ${kind} 导出目录` })
+        if (result.canceled || !result.filePaths[0]) return null
+        return { destination: result.filePaths[0] }
       },
     },
   })
@@ -48,9 +49,14 @@ async function createWindow(): Promise<void> {
 
 void app.whenReady().then(createWindow)
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', () => {
-  disposeHandlers?.(); disposeHandlers = undefined
-  void appService?.close().finally(() => { appService = undefined })
+app.on('before-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  quitting = true
+  const dispose = disposeHandlers
+  disposeHandlers = undefined
+  dispose?.()
+  void appService?.close().finally(() => { appService = undefined; app.quit() })
 })
 
 export { createWindow }
