@@ -7,7 +7,8 @@ type RendererApi = { bootstrap(request: EmptyRequest): Promise<Result<unknown>>;
 
 export function createAppStore(api: RendererApi = window.ykc as unknown as RendererApi) {
   const state = reactive<{ snapshot: Snapshot; selectedPileId: string | null; subscriptionId: string | null }>({ snapshot: { revision: 0, piles: [] }, selectedPileId: null, subscriptionId: null })
-  let stopRequested = false
+  let generation = 0
+  let startFlight: { generation: number; promise: Promise<string | null> } | null = null
   const mergeSnapshot = (snapshot: Snapshot) => {
     if (snapshot.revision <= state.snapshot.revision) return false
     const selected = state.selectedPileId
@@ -22,15 +23,23 @@ export function createAppStore(api: RendererApi = window.ykc as unknown as Rende
     mergeSnapshot,
     selectPile(id: string | null) { state.selectedPileId = id },
     async start() {
-      stopRequested = false
       if (state.subscriptionId) return state.subscriptionId
-      const bootstrap = await api.bootstrap({}); if (bootstrap.ok) { const value = bootstrap.value as { snapshot?: Snapshot }; mergeSnapshot(value.snapshot ?? value as unknown as Snapshot) }
-      const initial = await api.getSnapshot({}); if (initial.ok) mergeSnapshot(initial.value as Snapshot)
-      const result = await api.subscribe({}, (snapshot) => mergeSnapshot(snapshot as Snapshot))
-      if (result.ok) { state.subscriptionId = result.value.subscriptionId; if (stopRequested) { const id = state.subscriptionId; state.subscriptionId = null; await api.unsubscribe({ subscriptionId: id }) } }
-      return state.subscriptionId
+      if (startFlight) return startFlight.promise
+      const currentGeneration = ++generation
+      const promise = (async () => {
+        const bootstrap = await api.bootstrap({}); if (generation === currentGeneration && bootstrap.ok) { const value = bootstrap.value as { snapshot?: Snapshot }; mergeSnapshot(value.snapshot ?? value as unknown as Snapshot) }
+        const initial = await api.getSnapshot({}); if (generation === currentGeneration && initial.ok) mergeSnapshot(initial.value as Snapshot)
+        const result = await api.subscribe({}, (snapshot) => { if (generation === currentGeneration) mergeSnapshot(snapshot as Snapshot) })
+        if (!result.ok) return null
+        const id = result.value.subscriptionId
+        if (generation !== currentGeneration) { await api.unsubscribe({ subscriptionId: id }); return null }
+        state.subscriptionId = id
+        return id
+      })()
+      startFlight = { generation: currentGeneration, promise }
+      try { return await promise } finally { if (startFlight?.generation === currentGeneration) startFlight = null }
     },
-    async stop() { stopRequested = true; if (state.subscriptionId) { const id = state.subscriptionId; state.subscriptionId = null; await api.unsubscribe({ subscriptionId: id }) } },
+    async stop() { generation++; startFlight = null; if (state.subscriptionId) { const id = state.subscriptionId; state.subscriptionId = null; await api.unsubscribe({ subscriptionId: id }) } },
     isSubscribed: computed(() => state.subscriptionId !== null),
   }
 }

@@ -79,4 +79,13 @@ describe('registerIpcHandlers', () => {
     dispose(); expect(service.unsubscribe).toHaveBeenCalledWith('sub-dispose')
     observer?.({ revision: 4, piles: [] }); expect(sender.send).not.toHaveBeenCalled()
   })
+
+  it('unsubscribes when the renderer sender is destroyed and never sends again', async () => {
+    const handlers = new Map<string, (event: unknown, request: unknown) => Promise<unknown>>(); let observer: ((snapshot: unknown) => unknown) | undefined; let destroyed: (() => void) | undefined
+    const sender = { send: vi.fn(), isDestroyed: vi.fn(() => false), once: vi.fn((_event: string, listener: () => void) => { destroyed = listener }) }
+    const service = makeAppServicePort({ subscribeOperation: vi.fn(async () => ({ contractVersion: 'v1', operation: 'subscribe', ok: true, value: { subscriptionId: 'sub-window' } })), subscribe: vi.fn((_id, cb) => { observer = cb }), unsubscribe: vi.fn() })
+    registerIpcHandlers({ handle: (channel, fn) => handlers.set(channel, async (event, request) => fn(event, request) as Promise<unknown>), removeHandler: vi.fn() }, service)
+    await handlers.get(IPC_OPERATION_CHANNELS.subscribe)?.({ sender }, {}); destroyed?.(); observer?.({ revision: 5, piles: [] })
+    expect(service.unsubscribe).toHaveBeenCalledWith('sub-window'); expect(sender.send).not.toHaveBeenCalled()
+  })
 })

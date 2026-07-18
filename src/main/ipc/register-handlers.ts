@@ -5,7 +5,7 @@ export interface IpcMainLike {
   handle(channel: string, listener: (event: unknown, request: unknown) => unknown): void
   removeHandler(channel: string): void
 }
-type Sender = { send(channel: string, payload: unknown): void }
+type Sender = { send(channel: string, payload: unknown): void; isDestroyed?(): boolean; once?(event: string, listener: () => void): void; removeListener?(event: string, listener: () => void): void }
 type ServiceMethod = (request: unknown) => unknown | Promise<unknown>
 export interface AppServicePort {
   bootstrap: ServiceMethod; getSnapshotOperation: ServiceMethod; subscribeOperation: ServiceMethod; unsubscribeOperation: ServiceMethod
@@ -45,6 +45,8 @@ const FIXED_HANDLERS: Record<Operation, FixedHandler> = {
 export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePort): () => void {
   const registered: string[] = []
   const activeSubscriptions = new Set<string>()
+  const subscriptionSenders = new Map<string, { sender?: Sender; destroyed: () => void }>()
+  const removeSubscription = (id: string) => { if (!activeSubscriptions.delete(id)) return; const binding = subscriptionSenders.get(id); binding?.sender?.removeListener?.('destroyed', binding.destroyed); subscriptionSenders.delete(id); service.unsubscribe?.(id) }
   for (const [operation, handler] of Object.entries(FIXED_HANDLERS) as [Operation, FixedHandler][]) {
     const channel = IPC_OPERATION_CHANNELS[operation]
     ipcMain.handle(channel, async (event, input) => {
@@ -53,12 +55,15 @@ export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePor
         const id = String((result.value as { subscriptionId: string }).subscriptionId)
         activeSubscriptions.add(id)
         const sender = (event as { sender?: Sender }).sender
-        service.subscribe?.(id, (snapshot) => { if (activeSubscriptions.has(id)) sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }) })
+        const destroyed = () => removeSubscription(id)
+        subscriptionSenders.set(id, { sender, destroyed }); sender?.once?.('destroyed', destroyed)
+        if (sender?.isDestroyed?.()) removeSubscription(id)
+        else service.subscribe?.(id, (snapshot) => { if (!activeSubscriptions.has(id) || sender?.isDestroyed?.()) { removeSubscription(id); return }; try { sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }) } catch { removeSubscription(id) } })
       }
-      if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) { const id = String((input as { subscriptionId: string }).subscriptionId); activeSubscriptions.delete(id); service.unsubscribe?.(id) }
+      if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) removeSubscription(String((input as { subscriptionId: string }).subscriptionId))
       return result
     })
     registered.push(channel)
   }
-  return () => { for (const id of activeSubscriptions) service.unsubscribe?.(id); activeSubscriptions.clear(); for (const channel of registered) ipcMain.removeHandler(channel) }
+  return () => { for (const id of [...activeSubscriptions]) removeSubscription(id); for (const channel of registered) ipcMain.removeHandler(channel) }
 }

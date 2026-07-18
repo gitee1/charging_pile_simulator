@@ -46,4 +46,22 @@ describe('renderer app store', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(api.unsubscribe).toHaveBeenCalled()
   })
+
+  it('coalesces concurrent start calls into one subscription', async () => {
+    const api = { bootstrap: vi.fn(async () => ({ ok: true, value: { snapshot: { revision: 1, piles: [] } } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [] } })), subscribe: vi.fn(async () => ({ ok: true, value: { subscriptionId: 'one' } })), unsubscribe: vi.fn(async () => undefined) }
+    const store = createAppStore(api as never)
+    await Promise.all([store.start(), store.start()])
+    expect(api.subscribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not leak a stale subscription across stop and restart', async () => {
+    let resolveFirst: ((value: { ok: true; value: { subscriptionId: string } }) => void) | undefined
+    const first = new Promise<{ ok: true; value: { subscriptionId: string } }>((resolve) => { resolveFirst = resolve })
+    const api = { bootstrap: vi.fn(async () => ({ ok: true, value: { snapshot: { revision: 1, piles: [] } } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [] } })), subscribe: vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce({ ok: true, value: { subscriptionId: 'new' } }), unsubscribe: vi.fn(async () => undefined) }
+    const store = createAppStore(api as never); const staleStart = store.start(); const stopping = store.stop(); const newStart = store.start()
+    resolveFirst?.({ ok: true, value: { subscriptionId: 'old' } })
+    await Promise.all([staleStart, stopping, newStart]); await store.stop()
+    expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'old' })
+    expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'new' })
+  })
 })
