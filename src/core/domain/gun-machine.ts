@@ -231,6 +231,7 @@ export interface InitialGunOptions {
 export type GunCommand =
   | { type: 'takeGun'; now: number }
   | { type: 'returnGun'; now: number }
+  | { type: 'setWorkAllowed'; now: number; allowed: boolean }
   | { type: 'plugIn'; now: number }
   | { type: 'unplug'; now: number; snapshot?: BillingSnapshot }
   | {
@@ -1304,6 +1305,16 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'returnGun':
       if (state.atHome) return rejected(state, '枪已归位')
       return accepted(state, { ...state, atHome: true })
+    case 'setWorkAllowed':
+      if (!command.allowed && state.phase === 'waiting-for-auth' && state.authAttempt) {
+        return accepted(state, {
+          ...state, workAllowed: false, phase: 'idle', authAttempt: undefined,
+        }, [
+          { type: 'cancel', timer: 'auth-deadline' },
+          { type: 'event', event: { kind: 'authorization-cancelled-work-disabled', at: command.now } },
+        ])
+      }
+      return accepted(state, { ...state, workAllowed: command.allowed })
     case 'plugIn': {
       if (state.pluggedIn) return rejected(state, '车辆已连接')
       const plugged = { ...state, pluggedIn: true }
@@ -1795,6 +1806,16 @@ function authorizationResponse(
   if (timing) return timing
   if (response.pileCode !== state.pileCode || response.gunCode !== state.gunCode)
     return rejected(state, '鉴权应答桩号或枪号不匹配')
+  if (!state.workAllowed) {
+    return accepted(
+      state,
+      { ...state, phase: 'idle', authAttempt: undefined },
+      [
+        { type: 'cancel', timer: 'auth-deadline' },
+        { type: 'event', event: { kind: 'authorization-cancelled-work-disabled', at: now } },
+      ],
+    )
+  }
   if (response.result === 0) {
     return accepted(
       state,

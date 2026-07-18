@@ -601,6 +601,44 @@ describe('remote start policies', () => {
 })
 
 describe('card and VIN authorization', () => {
+  it.each(['card', 'vin'] as const)('disabling work cancels a waiting %s authorization', (method) => {
+    const waiting = reduceGun(
+      reduceGun(state(), { type: 'plugIn', now: at(100) }).state,
+      { type: 'beginAuthorization', now: at(1_000), method, request: authRequest(method) },
+    ).state
+
+    const transition = reduceGun(waiting, { type: 'setWorkAllowed', now: at(2_000), allowed: false } as never)
+
+    expect(transition.accepted).toBe(true)
+    expect(transition.state).toMatchObject({ phase: 'idle', workAllowed: false })
+    expect(transition.state.authAttempt).toBeUndefined()
+    expect(transition.effects).toContainEqual(expect.objectContaining({ type: 'cancel', timer: 'auth-deadline' }))
+    expect(transition.effects).toContainEqual({
+      type: 'event',
+      event: { kind: 'authorization-cancelled-work-disabled', at: at(2_000) },
+    })
+  })
+
+  it('rejects authorization success when work is already disabled', () => {
+    const waiting = reduceGun(
+      reduceGun(state(), { type: 'plugIn', now: at(100) }).state,
+      { type: 'beginAuthorization', now: at(1_000), method: 'card', request: authRequest('card') },
+    ).state
+
+    const transition = reduceGun(
+      { ...waiting, workAllowed: false },
+      authorizationCommand(waiting, at(2_000), authResponse()),
+    )
+
+    expect(transition.state).toMatchObject({ phase: 'idle', workAllowed: false })
+    expect(transition.state.authAttempt).toBeUndefined()
+    expect(transition.state.startAttempt).toBeUndefined()
+    expect(transition.effects).toContainEqual(expect.objectContaining({ type: 'cancel', timer: 'auth-deadline' }))
+    expect(transition.effects).toContainEqual(expect.objectContaining({
+      type: 'event', event: expect.objectContaining({ kind: 'authorization-cancelled-work-disabled' }),
+    }))
+  })
+
   it.each(['card', 'vin'] as const)('0x31 %s creates only an auth attempt', (method) => {
     const plugged = reduceGun(state(), { type: 'plugIn', now: at(100) }).state
     const transition = reduceGun(plugged, {

@@ -2,13 +2,14 @@ import { EventEmitter } from 'node:events'
 
 import { describe, expect, it, vi } from 'vitest'
 import {
-  billingModelSettingCodec, billingModelSettingResponseCodec, createGunCode, createModelCode,
+  billingModelSettingCodec, billingModelSettingResponseCodec, billingModelVerifyResponseCodec, createGunCode, createModelCode,
   createPileCode, MessageType, pileBalanceResponseCodec, platformBalanceUpdateCodec,
-  timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
+  platformStartResponseCodec, timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
 } from '../../src/core/protocol/messages'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
 import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
 import type { BillRetryState } from '../../src/core/domain/bill-retry'
+import type { GunState } from '../../src/core/domain/gun-machine'
 
 const pileCode = createPileCode('10000000000001')
 const gunCode = createGunCode('01')
@@ -17,10 +18,14 @@ const model = { modelCode: createModelCode('0001'), sharpElectricityRate: 1n as 
 
 class Transport extends EventEmitter {
   responses: Array<{ sequence: number; type: number; body: Buffer }> = []
+  failResponses = false
   async start(): Promise<void> { this.emit('online') }
   async stop(): Promise<void> {}
   async writeActive(): Promise<number> { return 1 }
-  async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> { this.responses.push({ sequence, type, body: Buffer.from(body) }) }
+  async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> {
+    this.responses.push({ sequence, type, body: Buffer.from(body) })
+    if (this.failResponses) throw new Error('setting response write failed')
+  }
 }
 
 describe('platform setting runtime', () => {
@@ -58,6 +63,25 @@ describe('platform setting runtime', () => {
     await runtime.stop()
   })
 
+  it.each([
+    [MessageType.PLATFORM_BALANCE_UPDATE, platformBalanceUpdateCodec.encode({ pileCode, gunCode, physicalCard: Buffer.alloc(8, 3), balance: 30n })],
+    [MessageType.WORK_SETTING, workSettingCodec.encode({ pileCode, permission: 1, powerPercent: 60 })],
+    [MessageType.TIME_SETTING, timeSettingCodec.encode({ pileCode, time: new Date(BASE + 4_000) })],
+    [MessageType.BILLING_MODEL_SETTING, billingModelSettingCodec.encode({ ...model, pileCode, modelCode: createModelCode('0002') })],
+  ] as const)('does not turn applied setting 0x%s into failure when its response write fails', async (type, body) => {
+    const transport = new Transport()
+    transport.failResponses = true
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    transport.emit('frame', { sequence: type, encryption: 0, type, body })
+    await vi.waitFor(() => expect(runtime.protocolEvents.some(({ detail }) => detail?.includes('setting response write failed'))).toBe(true))
+
+    expect(transport.responses).toHaveLength(1)
+    expect(runtime.platformSettingsSnapshot().history).toHaveLength(1)
+    expect(runtime.platformSettingsSnapshot().history[0]).toMatchObject({ frameType: type, result: 'applied' })
+    await runtime.stop()
+  })
+
   it.each(['AC', 'DC'] as const)('accepts 30 and 100 percent for %s and keeps local settings pending per active order', async (pileType) => {
     const transport = new Transport()
     const runtime = new PileRuntime({ pileCode, pileType, gunCodes: [gunCode], billingModel: model, transport, ratedPowerWatts: 120_000n, now: () => BASE })
@@ -82,6 +106,49 @@ describe('platform setting runtime', () => {
     expect(local).toMatchObject({ pending: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 } })
     expect(() => { (local.effective as { testClockOffsetMs: number }).testClockOffsetMs = 9 }).toThrow()
     expect(gun.gunState.startAttempt).toMatchObject({ clockOffsetMs: 2_000 })
+    await runtime.stop()
+  })
+
+  it.each([
+    ['AC', 'card'], ['AC', 'vin'], ['DC', 'card'], ['DC', 'vin'],
+  ] as const)('cancels %s %s authorization when work is disabled and rejects late success', async (pileType, method) => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType, gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    await expect(runtime.beginAuthorization(gunCode, method,
+      method === 'card' ? Buffer.alloc(8, 1) : 'SIMULATOR00000001')).resolves.toBe(true)
+    const gun = runtime.guns.get(gunCode)!
+    expect(gun.gunState).toMatchObject({ phase: 'waiting-for-auth', authAttempt: expect.any(Object) })
+    expect(gun.gunState.timers['auth-deadline']).toBeDefined()
+
+    transport.emit('frame', {
+      sequence: 52, encryption: 0, type: MessageType.WORK_SETTING,
+      body: workSettingCodec.encode({ pileCode, permission: 0, powerPercent: 100 }),
+    })
+    await vi.waitFor(() => expect(runtime.platformSettingsSnapshot().workAllowed).toBe(false))
+    expect(gun.gunState.phase).toBe('idle')
+    expect(gun.gunState.authAttempt).toBeUndefined()
+    expect(gun.gunState.timers['auth-deadline']).toBeUndefined()
+    expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
+      direction: 'error', detail: expect.stringContaining('authorization-cancelled-work-disabled'),
+    }))
+
+    transport.emit('frame', {
+      sequence: 32, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+      body: platformStartResponseCodec.encode({
+        transactionId: Buffer.alloc(16, 4), pileCode, gunCode,
+        logicalCard: '0000000000000004' as never, balance: 1_000n, result: 1, failureReason: 1,
+      }),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(gun.gunState.startAttempt).toBeUndefined()
+    expect(runtime.billRetries.size).toBe(0)
     await runtime.stop()
   })
 
@@ -146,6 +213,91 @@ describe('platform setting runtime', () => {
 
     await first.dispatch({ type: 'remoteStart', now: BASE + 3, request: { transactionId: Buffer.alloc(16, 3), pileCode, gunCode, logicalCard: '0000000000000003' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
     expect(first.gunState.startAttempt).toMatchObject({ ratedPowerWatts: 80_000n, clockOffsetMs: 3_000 })
+    await runtime.stop()
+  })
+
+  it('rejects an invalid local combined clock without replacing effective settings', async () => {
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), now: () => BASE,
+    })
+    await runtime.start()
+    const before = runtime.platformSettingsSnapshot().localSettings
+
+    expect(() => runtime.updateLocalSettings({ testClockOffsetMs: Number.MAX_SAFE_INTEGER })).toThrowError(
+      expect.objectContaining({ field: 'combinedClockOffsetMs' }),
+    )
+    expect(runtime.platformSettingsSnapshot().localSettings).toEqual(before)
+    await runtime.stop()
+  })
+
+  it.each([
+    [new Date(2000, 0, 1).getTime(), new Date(2000, 0, 1).getTime() - BASE],
+    [new Date(2099, 0, 1).getTime(), new Date(2099, 0, 1).getTime() - BASE],
+  ] as const)('rejects platform time %s when the local offset makes the combined clock unserializable', async (platformTime, localOffset) => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    runtime.updateLocalSettings({ testClockOffsetMs: localOffset })
+    const before = runtime.platformSettingsSnapshot()
+
+    transport.emit('frame', {
+      sequence: 156, encryption: 0, type: MessageType.TIME_SETTING,
+      body: timeSettingCodec.encode({ pileCode, time: new Date(platformTime) }),
+    })
+    await vi.waitFor(() => expect(transport.responses).toHaveLength(1))
+
+    const after = runtime.platformSettingsSnapshot()
+    expect(after.platformClockOffsetMs).toBe(before.platformClockOffsetMs)
+    expect(after.localSettings).toEqual(before.localSettings)
+    expect(after.history.at(-1)).toMatchObject({ frameType: MessageType.TIME_SETTING, result: 'failure' })
+    expect(timeResponseCodec.decode(transport.responses[0].body).time.getTime()).toBe(BASE)
+    await runtime.stop()
+  })
+
+  it('revalidates a pending local clock against the system time when it becomes effective', async () => {
+    let now = new Date(2099, 11, 31, 23, 59, 58).getTime()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), now: () => now,
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now })
+    await gun.dispatch({
+      type: 'remoteStart', now,
+      request: { transactionId: Buffer.alloc(16, 7), pileCode, gunCode, logicalCard: '0000000000000007' as never, physicalCard: Buffer.alloc(8), balance: 1n },
+    })
+    const pending = runtime.updateLocalSettings({ testClockOffsetMs: 1_000 })
+    now += 2_000
+
+    await expect(gun.dispatch({ type: 'startupFailed', now, failure: 'device-fault' })).rejects.toThrowError(
+      expect.objectContaining({ field: 'effectiveTime' }),
+    )
+    expect(runtime.platformSettingsSnapshot().localSettings).toEqual(pending)
+    await runtime.stop()
+  })
+
+  it('does not commit charging when billing initialization rejects the frozen clock', async () => {
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model,
+      transport: new Transport(), now: () => BASE,
+    })
+    await runtime.start()
+    const gun = runtime.guns.get(gunCode)!
+    await gun.dispatch({ type: 'plugIn', now: BASE })
+    await gun.dispatch({
+      type: 'remoteStart', now: BASE,
+      request: { transactionId: Buffer.alloc(16, 8), pileCode, gunCode, logicalCard: '0000000000000008' as never, physicalCard: Buffer.alloc(8), balance: 1n },
+    })
+    const mutable = gun as unknown as { state: GunState }
+    mutable.state = {
+      ...mutable.state,
+      startAttempt: { ...mutable.state.startAttempt!, clockOffsetMs: Number.MAX_SAFE_INTEGER },
+    }
+
+    await expect(gun.dispatch({ type: 'enterCharging', now: BASE })).rejects.toThrow()
+    expect(gun.gunState.phase).toBe('starting')
     await runtime.stop()
   })
 

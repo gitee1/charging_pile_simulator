@@ -11,6 +11,14 @@ function timestamp(value: number | Date, field: string): number {
   return milliseconds;
 }
 
+export function validateCombinedClockOffset(systemTimeMs: number, platformOffsetMs: number, localOffsetMs: number): void {
+  timestamp(platformOffsetMs, 'combinedClockOffsetMs')
+  timestamp(localOffsetMs, 'combinedClockOffsetMs')
+  const combined = platformOffsetMs + localOffsetMs
+  if (!Number.isSafeInteger(combined)) invalidBillingField('combinedClockOffsetMs', combined)
+  protocolDate(systemTimeMs, combined)
+}
+
 export function protocolDate(
   systemTimeMs: number,
   offsetMs: number,

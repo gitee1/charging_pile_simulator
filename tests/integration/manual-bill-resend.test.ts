@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { BillingModel } from '../../src/core/billing/model'
 import { advanceBillRetry, createBillRetryState, type BillRetryState } from '../../src/core/domain/bill-retry'
 import type { BillRecord } from '../../src/core/domain/gun-machine'
@@ -144,6 +144,77 @@ describe('manual bill resend runtime port', () => {
     expect(runtime.billTimerCount).toBe(timersBefore)
     expect(transport.writes).toHaveLength(writesBefore)
     repository.conflict = false
+    await runtime.stop()
+  })
+
+  it.each(['success', 'failure'] as const)('does not recreate an automatic timer while its send is in flight with %s', async (outcome) => {
+    class Scheduler {
+      now = BASE + 299_000
+      next = 1
+      tasks = new Map<number, { callback: () => void; delay: number }>()
+      api = {
+        set: (callback: () => void, delay: number): unknown => {
+          const handle = this.next++
+          this.tasks.set(handle, { callback, delay })
+          return handle
+        },
+        clear: (handle: unknown): void => { this.tasks.delete(handle as number) },
+      }
+      fireRetry(): void {
+        const entry = [...this.tasks.entries()].find(([, task]) => task.delay === 1_000)
+        if (!entry) throw new Error('missing due retry')
+        this.tasks.delete(entry[0])
+        entry[1].callback()
+      }
+      retryCount(): number { return [...this.tasks.values()].filter(({ delay }) => delay === 0).length }
+    }
+    let releaseAutomatic!: () => void
+    let markAutomaticStarted!: () => void
+    const automaticStarted = new Promise<void>((resolve) => { markAutomaticStarted = resolve })
+    const automaticGate = new Promise<void>((resolve) => { releaseAutomatic = resolve })
+    class BlockingTransport extends Transport {
+      billWrites = 0
+      override async writeActive(type: number): Promise<number> {
+        this.writes.push(type)
+        if (type === MessageType.TRANSACTION_RECORD && ++this.billWrites === 1) {
+          markAutomaticStarted()
+          await automaticGate
+          if (outcome === 'failure') throw new Error('automatic write failed')
+        }
+        return this.writes.length
+      }
+    }
+    const repository = new InMemoryBillRetryRepository()
+    await repository.initialize()
+    const initial = createBillRetryState(bill(BASE, outcome === 'success' ? 7 : 8), 'FIVE_MINUTE_ONE_RETRY')
+    const onceSent = advanceBillRetry(initial, { type: 'writeSucceeded', now: BASE, mode: 'automatic' }).state
+    await repository.compareAndSet(onceSent)
+    const scheduler = new Scheduler()
+    const transport = new BlockingTransport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      billRetryRepository: repository, now: () => scheduler.now, scheduler: scheduler.api,
+    })
+    await runtime.start()
+    expect([...scheduler.tasks.values()].filter(({ delay }) => delay === 1_000)).toHaveLength(1)
+
+    scheduler.now += 1_000
+    scheduler.fireRetry()
+    await automaticStarted
+    await expect(runtime.manualResendBill(onceSent.transactionKey)).resolves.toBe(true)
+    expect(scheduler.retryCount()).toBe(0)
+    expect(runtime.billTimerCount).toBe(0)
+    expect(transport.billWrites).toBe(2)
+    expect(repository.read(onceSent.transactionKey)).toMatchObject({ automaticAttempts: 1, manualAttempts: 1 })
+
+    releaseAutomatic()
+    if (outcome === 'success') {
+      await vi.waitFor(() => expect(repository.read(onceSent.transactionKey)?.automaticAttempts).toBe(2))
+    } else {
+      await vi.waitFor(() => expect(repository.read(onceSent.transactionKey)?.lastWriteFailureAt).toBe(scheduler.now))
+    }
+    expect(transport.billWrites).toBe(2)
+    expect(repository.read(onceSent.transactionKey)?.automaticAttempts).toBe(outcome === 'success' ? 2 : 1)
     await runtime.stop()
   })
 })

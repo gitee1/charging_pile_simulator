@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import type { EventEmitter } from 'node:events'
 
 import type { BillingModel } from '../../core/billing/model'
+import { validateCombinedClockOffset } from '../../core/billing/clock'
 import {
   advanceBillRetry,
   createBillRetryState,
@@ -121,6 +122,7 @@ export class PileRuntime {
   private readonly eventRing: ProtocolRuntimeEvent[] = []
   private readonly protocolEventLimit: number
   private readonly billTimers = new Map<string, unknown>()
+  private readonly automaticBillFlights = new Set<string>()
   private readonly transport: PileTransport
   private readonly scheduler: RuntimeScheduler
   private readonly billRepository: BillRetryRepository
@@ -139,6 +141,7 @@ export class PileRuntime {
   private queuedStartFlight?: Promise<void>
   private stopFlight?: Promise<void>
   private lifecycleTail = Promise.resolve()
+  private platformSettingTail = Promise.resolve()
   private lifecycleGeneration = 0
   private listenersBound = false
   private readonly usesPostLoginRecovery: boolean
@@ -283,6 +286,7 @@ export class PileRuntime {
       ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
       testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
     }
+    validateCombinedClockOffset(this.now(), this.platformSettingsSnapshot().platformClockOffsetMs, next.testClockOffsetMs)
     if ([...this.guns.values()].some((gun) => gun.hasActiveAttemptOrSettlementEffects)) {
       this.pendingLocalSettings = next
     } else {
@@ -730,7 +734,9 @@ export class PileRuntime {
       MessageType.PLATFORM_BALANCE_UPDATE, MessageType.WORK_SETTING,
       MessageType.TIME_SETTING, MessageType.BILLING_MODEL_SETTING,
     ].includes(frame.type as never)) {
-      await this.onPlatformSettingFrame(frame)
+      const current = this.platformSettingTail.catch(() => undefined).then(() => this.onPlatformSettingFrame(frame))
+      this.platformSettingTail = current.then(() => undefined, () => undefined)
+      await current
       return
     }
     if (
@@ -831,59 +837,58 @@ export class PileRuntime {
 
   private async onPlatformSettingFrame(frame: DecodedFrame): Promise<void> {
     const receivedAt = this.now()
+    let response: { readonly type: number; readonly body: object }
     try {
       if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
         const request = platformBalanceUpdateCodec.decode(frame.body)
         const applied = this.platformSettings.applyBalance(request, receivedAt, frame.body)
-        await this.writeResponse(frame.sequence, { type: MessageType.PILE_BALANCE_RESPONSE, body: {
+        response = { type: MessageType.PILE_BALANCE_RESPONSE, body: {
           pileCode: this.options.pileCode, physicalCard: request.physicalCard, result: applied ? 0 : 1,
-        } })
-        return
-      }
-      if (frame.type === MessageType.WORK_SETTING) {
+        } }
+      } else if (frame.type === MessageType.WORK_SETTING) {
         const request = workSettingCodec.decode(frame.body)
         const applied = this.platformSettings.applyWork(request, receivedAt, frame.body)
-        if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({
+        if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
           workAllowed: request.permission === 1, powerPercent: request.powerPercent,
         }, receivedAt)
-        await this.writeResponse(frame.sequence, { type: MessageType.WORK_RESPONSE, body: {
+        response = { type: MessageType.WORK_RESPONSE, body: {
           pileCode: this.options.pileCode, result: applied ? 0 : 1,
-        } })
-        return
-      }
-      if (frame.type === MessageType.TIME_SETTING) {
+        } }
+      } else if (frame.type === MessageType.TIME_SETTING) {
         const request = timeSettingCodec.decode(frame.body)
         const offset = request.time.getTime() - receivedAt
+        validateCombinedClockOffset(receivedAt, offset, this.effectiveLocalSettings.testClockOffsetMs)
         const applied = this.platformSettings.applyTime(request, receivedAt, frame.body, offset)
-        if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({ platformClockOffsetMs: offset }, receivedAt)
-        await this.writeResponse(frame.sequence, { type: MessageType.TIME_RESPONSE, body: {
+        if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({ platformClockOffsetMs: offset }, receivedAt)
+        response = { type: MessageType.TIME_RESPONSE, body: {
           pileCode: this.options.pileCode, time: request.time,
-        } })
-        return
+        } }
+      } else {
+        const request = billingModelSettingCodec.decode(frame.body)
+        const applied = this.platformSettings.applyBillingModel(request, receivedAt, frame.body)
+        if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
+          billingModel: this.platformSettings.effectiveBillingModel,
+        }, receivedAt)
+        response = { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: {
+          pileCode: this.options.pileCode, result: applied ? 0 : 1,
+        } }
       }
-      const request = billingModelSettingCodec.decode(frame.body)
-      const applied = this.platformSettings.applyBillingModel(request, receivedAt, frame.body)
-      if (applied) for (const gun of this.guns.values()) gun.updatePlatformSettings({
-        billingModel: this.platformSettings.effectiveBillingModel,
-      }, receivedAt)
-      await this.writeResponse(frame.sequence, { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: {
-        pileCode: this.options.pileCode, result: applied ? 0 : 1,
-      } })
     } catch (error) {
       this.platformSettings.recordFailure(frame.type as 0x42 | 0x52 | 0x56 | 0x58, receivedAt, frame.body, error)
       if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
-        await this.writeResponse(frame.sequence, { type: MessageType.PILE_BALANCE_RESPONSE, body: {
+        response = { type: MessageType.PILE_BALANCE_RESPONSE, body: {
           pileCode: this.options.pileCode,
           physicalCard: frame.body.length >= 16 ? Buffer.from(frame.body.subarray(8, 16)) : Buffer.alloc(8), result: 1,
-        } })
+        } }
       } else if (frame.type === MessageType.WORK_SETTING) {
-        await this.writeResponse(frame.sequence, { type: MessageType.WORK_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } })
+        response = { type: MessageType.WORK_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       } else if (frame.type === MessageType.TIME_SETTING) {
-        await this.writeResponse(frame.sequence, { type: MessageType.TIME_RESPONSE, body: { pileCode: this.options.pileCode, time: new Date(receivedAt) } })
+        response = { type: MessageType.TIME_RESPONSE, body: { pileCode: this.options.pileCode, time: new Date(receivedAt) } }
       } else {
-        await this.writeResponse(frame.sequence, { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } })
+        response = { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       }
     }
+    await this.writeResponse(frame.sequence, response)
   }
 
   private async onBillingModelFrame(frame: DecodedFrame): Promise<void> {
@@ -1161,6 +1166,7 @@ export class PileRuntime {
     if (schedule && this.started && generation === this.lifecycleGeneration) {
       this.restoreBill(transition.state, generation)
     } else if (preservePending && timer === undefined &&
+      !this.automaticBillFlights.has(previous.transactionKey) &&
       this.started && generation === this.lifecycleGeneration) {
       this.restoreBill(transition.state, generation)
     }
@@ -1251,11 +1257,13 @@ export class PileRuntime {
       () => {
         if (!this.started || generation !== this.lifecycleGeneration) return
         if (this.billTimers.get(state.transactionKey) !== timer) return
+        this.automaticBillFlights.add(state.transactionKey)
         this.billTimers.delete(state.transactionKey)
-        this.trackRuntimeOperation(this.sendBill(
+        const flight = this.sendBill(
           this.billRetries.get(state.transactionKey) ?? state,
           generation,
-        ))
+        ).finally(() => this.automaticBillFlights.delete(state.transactionKey))
+        this.trackRuntimeOperation(flight)
       },
       Math.max(0, state.nextRetryAt - this.now()),
     )

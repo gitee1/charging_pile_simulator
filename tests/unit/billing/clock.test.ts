@@ -6,7 +6,7 @@ import {
   createRawRate,
   type PeriodValue,
 } from "../../../src/core/protocol/messages";
-import { ProtocolClock } from "../../../src/core/billing/clock";
+import { ProtocolClock, validateCombinedClockOffset } from "../../../src/core/billing/clock";
 
 const BASE_TIME = new Date(2026, 0, 1).getTime();
 
@@ -27,6 +27,19 @@ function model(periods: PeriodValue[] = Array(48).fill(2) as PeriodValue[]) {
 }
 
 describe("ProtocolClock effective offset priority", () => {
+  it("rejects a combined offset that overflows the safe integer range", () => {
+    expect(() => validateCombinedClockOffset(BASE_TIME, Number.MAX_SAFE_INTEGER - 1, 2)).toThrowError(
+      expect.objectContaining({ field: "combinedClockOffsetMs" }),
+    );
+  });
+
+  it.each([1999, 2100])("rejects a combined clock outside CP56 year %i", (year) => {
+    const effective = new Date(year, 0, 1).getTime();
+    expect(() => validateCombinedClockOffset(BASE_TIME, effective - BASE_TIME, 0)).toThrowError(
+      expect.objectContaining({ field: "effectiveTime", actual: effective }),
+    );
+  });
+
   it("uses enabled test offset before latest platform offset before the injected system clock", () => {
     let systemNow = BASE_TIME;
     const clock = new ProtocolClock(() => systemNow);

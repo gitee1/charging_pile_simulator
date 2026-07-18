@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer'
 
 import { BillingEngine, type BillingSnapshot } from '../../core/billing/engine'
-import { ProtocolClock } from '../../core/billing/clock'
+import { ProtocolClock, protocolDate, validateCombinedClockOffset } from '../../core/billing/clock'
+import { invalidBillingField } from '../../core/billing/fraction'
 import type { BillingModel } from '../../core/billing/model'
 import type { ScenarioProgressSnapshot, ScenarioRuntimeParameters, ScenarioStopCause } from './scenario-runner'
 import {
@@ -191,15 +192,19 @@ export class GunRuntime {
     this.state = { ...this.state, billingModel: model }
   }
 
-  updatePlatformSettings(input: { workAllowed?: boolean; powerPercent?: number; platformClockOffsetMs?: number; billingModel?: BillingModel }, now: number): void {
+  async updatePlatformSettings(input: { workAllowed?: boolean; powerPercent?: number; platformClockOffsetMs?: number; billingModel?: BillingModel }, now: number): Promise<void> {
+    const nextPlatformOffset = input.platformClockOffsetMs ?? this.platformClockOffsetMs
+    validateCombinedClockOffset(now, nextPlatformOffset, this.effectiveLocalSettings.testClockOffsetMs)
     if (input.powerPercent !== undefined && this.state.phase === 'charging') this.currentBillingSnapshot(now)
     if (input.powerPercent !== undefined) this.platformPowerPercent = input.powerPercent
     if (input.platformClockOffsetMs !== undefined) this.platformClockOffsetMs = input.platformClockOffsetMs
     this.state = {
       ...this.state,
-      workAllowed: input.workAllowed ?? this.state.workAllowed,
       billingModel: input.billingModel ?? this.state.billingModel,
       clockOffsetMs: this.platformClockOffsetMs + this.effectiveLocalSettings.testClockOffsetMs,
+    }
+    if (input.workAllowed !== undefined) {
+      await this.dispatch({ type: 'setWorkAllowed', now, allowed: input.workAllowed })
     }
   }
 
@@ -207,6 +212,13 @@ export class GunRuntime {
     const next = {
       ratedPowerWatts: input.ratedPowerWatts ?? this.effectiveLocalSettings.ratedPowerWatts,
       testClockOffsetMs: input.testClockOffsetMs ?? this.effectiveLocalSettings.testClockOffsetMs,
+    }
+    try {
+      validateCombinedClockOffset(this.now(), this.platformClockOffsetMs, next.testClockOffsetMs)
+    } catch (error) {
+      if ((error as { field?: string }).field === 'combinedClockOffsetMs')
+        invalidBillingField('effectiveTime', this.now() + this.platformClockOffsetMs + next.testClockOffsetMs)
+      throw error
     }
     this.applyLocalSettings(next)
   }
@@ -220,9 +232,11 @@ export class GunRuntime {
     if (command.type === 'enterCharging' && this.lockedSessionScenario?.bms) {
       this.state = { ...this.state, dcProfile: dcProfileFromScenario(this.lockedSessionScenario) }
     }
+    const previousState = this.state
     const previousPhase = this.state.phase
     const hadStartAttempt = this.state.startAttempt !== undefined
     const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
+    if (this.state.startAttempt) protocolDate(command.now, this.state.startAttempt.clockOffsetMs, 'effectiveTime')
     const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
     const startAttemptChanged = hadStartAttempt !== (this.state.startAttempt !== undefined)
@@ -232,7 +246,12 @@ export class GunRuntime {
       this.lockedSessionScenario = this.liveScenario ? structuredClone(this.liveScenario) : undefined
     }
     if (transition.accepted && previousPhase !== 'charging' && this.state.phase === 'charging') {
-      this.startBilling(this.commandTime(command))
+      try {
+        this.startBilling(this.commandTime(command))
+      } catch (error) {
+        this.state = previousState
+        throw error
+      }
     }
     this.cadenceCharging = this.state.phase === 'charging'
     if (this.running) {
@@ -581,6 +600,7 @@ export class GunRuntime {
   private startBilling(now: number): void {
     const attempt = this.state.startAttempt
     if (!attempt) return
+    protocolDate(now, attempt.clockOffsetMs, 'effectiveTime')
     const clock = new ProtocolClock(() => attempt.createdAt)
     clock.enableTestOffset(attempt.clockOffsetMs)
     const batteryCapacityDeciWh = this.lockedSessionScenario?.batteryCapacityDeciWh ??
