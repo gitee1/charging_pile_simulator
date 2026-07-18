@@ -103,6 +103,16 @@ export interface ProtocolRuntimeEvent {
   readonly gunCode?: GunCode
 }
 
+interface EffectiveLocalSettings {
+  readonly ratedPowerWatts: bigint
+  readonly testClockOffsetMs: number
+}
+
+interface LocalSettingsSnapshot {
+  readonly effective: { readonly ratedPowerWatts: string; readonly testClockOffsetMs: number }
+  readonly pending?: { readonly ratedPowerWatts: string; readonly testClockOffsetMs: number }
+}
+
 export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
   readonly billRetries = new Map<string, BillRetryState>()
@@ -136,6 +146,8 @@ export class PileRuntime {
   private readonly shutdownTimeoutMs: number
   private lifecycleController = new AbortController()
   private readonly platformSettings: PlatformSettingsState
+  private effectiveLocalSettings: EffectiveLocalSettings
+  private pendingLocalSettings?: EffectiveLocalSettings
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
     this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
@@ -203,6 +215,10 @@ export class PileRuntime {
     this.platformSettings = new PlatformSettingsState({
       pileCode: options.pileCode, gunCodes: options.gunCodes, billingModel: options.billingModel,
     })
+    this.effectiveLocalSettings = {
+      ratedPowerWatts: options.ratedPowerWatts ?? options.chargingPowerWatts ?? 10_000n,
+      testClockOffsetMs: 0,
+    }
     this.transport = options.transport ?? new TcpClient({
       host: options.host ?? '127.0.0.1',
       port: options.port ?? 0,
@@ -226,6 +242,7 @@ export class PileRuntime {
         batteryCapacityWh: options.batteryCapacityWh,
         scheduler: this.scheduler,
         settlementTimeoutMs: this.shutdownTimeoutMs,
+        onStartAttemptChanged: () => this.onStartAttemptChanged(),
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
         send: (message) => this.send(gunCode, message),
         sendBatch: (messages) => this.sendBatch(gunCode, messages),
@@ -250,20 +267,48 @@ export class PileRuntime {
     return this.billTimers.size
   }
 
-  platformSettingsSnapshot(): PlatformSettingsSnapshot & { readonly localSettings: ReturnType<GunRuntime['localSettingsSnapshot']> } {
-    const localSettings = this.guns.values().next().value?.localSettingsSnapshot() ?? {
-      effective: { ratedPowerWatts: String(this.options.ratedPowerWatts ?? this.options.chargingPowerWatts ?? 10_000n), testClockOffsetMs: 0 },
-    }
-    return Object.freeze({ ...this.platformSettings.snapshot(), localSettings: structuredClone(localSettings) })
+  platformSettingsSnapshot(): PlatformSettingsSnapshot & { readonly localSettings: LocalSettingsSnapshot } {
+    return Object.freeze({ ...this.platformSettings.snapshot(), localSettings: this.localSettingsSnapshot() })
   }
 
-  updateLocalSettings(input: { readonly ratedPowerWatts?: bigint; readonly testClockOffsetMs?: number }): ReturnType<GunRuntime['localSettingsSnapshot']> {
+  updateLocalSettings(input: { readonly ratedPowerWatts?: bigint; readonly testClockOffsetMs?: number }): LocalSettingsSnapshot {
     if (input.ratedPowerWatts !== undefined && (input.ratedPowerWatts <= 0n || input.ratedPowerWatts > BigInt(Number.MAX_SAFE_INTEGER)))
       throw new RangeError('ratedPowerWatts must be a positive scaled integer')
     if (input.testClockOffsetMs !== undefined && !Number.isSafeInteger(input.testClockOffsetMs))
       throw new RangeError('testClockOffsetMs must be a safe integer')
-    for (const gun of this.guns.values()) gun.updateLocalSettings(input)
-    return this.guns.values().next().value!.localSettingsSnapshot()
+    const base = this.pendingLocalSettings ?? this.effectiveLocalSettings
+    const next = {
+      ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
+      testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
+    }
+    if ([...this.guns.values()].some((gun) => gun.gunState.startAttempt !== undefined)) {
+      this.pendingLocalSettings = next
+    } else {
+      this.applyLocalSettings(next)
+    }
+    return this.localSettingsSnapshot()
+  }
+
+  private localSettingsSnapshot(): LocalSettingsSnapshot {
+    const serialize = (value: EffectiveLocalSettings) => Object.freeze({
+      ratedPowerWatts: String(value.ratedPowerWatts), testClockOffsetMs: value.testClockOffsetMs,
+    })
+    return Object.freeze({
+      effective: serialize(this.effectiveLocalSettings),
+      pending: this.pendingLocalSettings ? serialize(this.pendingLocalSettings) : undefined,
+    })
+  }
+
+  private applyLocalSettings(next: EffectiveLocalSettings): void {
+    this.effectiveLocalSettings = { ...next }
+    this.pendingLocalSettings = undefined
+    for (const gun of this.guns.values()) gun.updateLocalSettings(next)
+  }
+
+  private onStartAttemptChanged(): void {
+    if (!this.pendingLocalSettings) return
+    if ([...this.guns.values()].some((gun) => gun.gunState.startAttempt !== undefined)) return
+    this.applyLocalSettings(this.pendingLocalSettings)
   }
 
   async manualResendBill(transactionKey: string): Promise<boolean> {

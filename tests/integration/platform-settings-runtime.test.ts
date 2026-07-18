@@ -110,4 +110,71 @@ describe('platform setting runtime', () => {
     expect(gun.gunState.phase).toBe('idle')
     await runtime.stop()
   })
+
+  it('defers pile-local settings atomically across two guns until every active attempt settles', async () => {
+    const gun02 = createGunCode('02')
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode, gun02], billingModel: model,
+      transport: new Transport(), now: () => BASE, ratedPowerWatts: 100_000n,
+    })
+    await runtime.start()
+    runtime.updateLocalSettings({ testClockOffsetMs: 2_000 })
+    const first = runtime.guns.get(gunCode)!
+    const second = runtime.guns.get(gun02)!
+    await first.dispatch({ type: 'plugIn', now: BASE })
+    await first.dispatch({ type: 'remoteStart', now: BASE, request: { transactionId: Buffer.alloc(16, 1), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+
+    runtime.updateLocalSettings({ ratedPowerWatts: 80_000n })
+    const pending = runtime.updateLocalSettings({ testClockOffsetMs: 3_000 })
+    expect(pending).toMatchObject({
+      effective: { ratedPowerWatts: '100000', testClockOffsetMs: 2_000 },
+      pending: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 },
+    })
+
+    await second.dispatch({ type: 'plugIn', now: BASE })
+    await second.dispatch({ type: 'remoteStart', now: BASE, request: { transactionId: Buffer.alloc(16, 2), pileCode, gunCode: gun02, logicalCard: '0000000000000002' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    expect(second.gunState.startAttempt).toMatchObject({ ratedPowerWatts: 100_000n, clockOffsetMs: 2_000 })
+
+    await first.dispatch({ type: 'startupFailed', now: BASE + 1, failure: 'device-fault' })
+    expect(runtime.platformSettingsSnapshot().localSettings).toEqual(pending)
+    await second.dispatch({ type: 'startupFailed', now: BASE + 2, failure: 'device-fault' })
+    expect(runtime.platformSettingsSnapshot().localSettings).toEqual({
+      effective: { ratedPowerWatts: '80000', testClockOffsetMs: 3_000 }, pending: undefined,
+    })
+
+    await first.dispatch({ type: 'remoteStart', now: BASE + 3, request: { transactionId: Buffer.alloc(16, 3), pileCode, gunCode, logicalCard: '0000000000000003' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+    expect(first.gunState.startAttempt).toMatchObject({ ratedPowerWatts: 80_000n, clockOffsetMs: 3_000 })
+    await runtime.stop()
+  })
+
+  it.each([
+    MessageType.PLATFORM_BALANCE_UPDATE,
+    MessageType.WORK_SETTING,
+    MessageType.TIME_SETTING,
+    MessageType.BILLING_MODEL_SETTING,
+  ] as const)('records an owned unchanged effective snapshot for malformed frame 0x%s', async (type) => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    const before = runtime.platformSettingsSnapshot()
+    transport.emit('frame', { sequence: type, encryption: 0, type, body: Buffer.alloc(0) })
+    await vi.waitFor(() => expect(transport.responses).toHaveLength(1))
+    const after = runtime.platformSettingsSnapshot()
+    const history = after.history.at(-1)!
+    expect(history).toMatchObject({ frameType: type, result: 'failure' })
+    expect(history).toHaveProperty('prior')
+    expect(history).toHaveProperty('next')
+    expect(history.prior).toEqual(history.next)
+    expect(after.balances).toEqual(before.balances)
+    expect(after.workAllowed).toBe(before.workAllowed)
+    expect(after.powerPercent).toBe(before.powerPercent)
+    expect(after.platformClockOffsetMs).toBe(before.platformClockOffsetMs)
+    expect(after.billingModel).toEqual(before.billingModel)
+    const roundTrip = JSON.parse(JSON.stringify(after)) as typeof after
+    const serializedHistory = roundTrip.history.at(-1)!
+    expect(serializedHistory).toHaveProperty('prior')
+    expect(serializedHistory).toHaveProperty('next')
+    expect(serializedHistory.prior).toEqual(serializedHistory.next)
+    await runtime.stop()
+  })
 })

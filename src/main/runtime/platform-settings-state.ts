@@ -105,7 +105,7 @@ export class PlatformSettingsState {
   }
 
   recordFailure(frameType: 0x42 | 0x52 | 0x56 | 0x58, receivedAt: number, rawFrame: Buffer, error: unknown): void {
-    this.failure(frameType, receivedAt, rawFrame, undefined, error instanceof Error ? error.message : String(error))
+    this.failure(frameType, receivedAt, rawFrame, this.effectiveValue(frameType), error instanceof Error ? error.message : String(error))
   }
 
   snapshot(): PlatformSettingsSnapshot {
@@ -116,6 +116,12 @@ export class PlatformSettingsState {
   }
 
   private balanceValue(gunCode: GunCode, card: Buffer): unknown { return this.balances.get(`${gunCode}:${card.toString('hex')}`) }
+  private effectiveValue(frameType: PlatformSettingsHistoryItem['frameType']): unknown {
+    if (frameType === 0x42) return [...this.balances.values()].map((value) => ({ ...value }))
+    if (frameType === 0x52) return { workAllowed: this.workAllowed, powerPercent: this.powerPercent }
+    if (frameType === 0x56) return this.platformClockOffsetMs
+    return serializeModel(this.billingModel)
+  }
   private success(type: PlatformSettingsHistoryItem['frameType'], at: number, raw: Buffer, prior: unknown, next: unknown): true {
     this.append({ prior, next, frameType: type, receivedAt: at, rawFrameHex: raw.toString('hex'), result: 'applied' }); return true
   }

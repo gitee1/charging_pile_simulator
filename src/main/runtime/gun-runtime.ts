@@ -55,6 +55,7 @@ export interface GunRuntimeOptions {
   readonly scheduler?: RuntimeScheduler
   readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
   readonly settlementTimeoutMs?: number
+  readonly onStartAttemptChanged?: () => void
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -91,7 +92,6 @@ export class GunRuntime {
   private platformPowerPercent = 100
   private platformClockOffsetMs = 0
   private effectiveLocalSettings: { ratedPowerWatts: bigint; testClockOffsetMs: number }
-  private pendingLocalSettings?: { ratedPowerWatts: bigint; testClockOffsetMs: number }
   private requestedPowerWatts = 0n
   private effectivePowerWatts = 0n
   private readonly settlementWaiters = new Map<string, {
@@ -199,18 +199,11 @@ export class GunRuntime {
   }
 
   updateLocalSettings(input: { ratedPowerWatts?: bigint; testClockOffsetMs?: number }): void {
-    const base = this.pendingLocalSettings ?? this.effectiveLocalSettings
     const next = {
-      ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
-      testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
+      ratedPowerWatts: input.ratedPowerWatts ?? this.effectiveLocalSettings.ratedPowerWatts,
+      testClockOffsetMs: input.testClockOffsetMs ?? this.effectiveLocalSettings.testClockOffsetMs,
     }
-    if (this.state.startAttempt) { this.pendingLocalSettings = next; return }
     this.applyLocalSettings(next)
-  }
-
-  localSettingsSnapshot(): { effective: { ratedPowerWatts: string; testClockOffsetMs: number }; pending?: { ratedPowerWatts: string; testClockOffsetMs: number } } {
-    const serialize = (value: { ratedPowerWatts: bigint; testClockOffsetMs: number }) => Object.freeze({ ratedPowerWatts: String(value.ratedPowerWatts), testClockOffsetMs: value.testClockOffsetMs })
-    return Object.freeze({ effective: serialize(this.effectiveLocalSettings), pending: this.pendingLocalSettings ? serialize(this.pendingLocalSettings) : undefined })
   }
 
   updateConnected(connected: boolean): void {
@@ -223,9 +216,11 @@ export class GunRuntime {
       this.state = { ...this.state, dcProfile: dcProfileFromScenario(this.lockedSessionScenario) }
     }
     const previousPhase = this.state.phase
+    const hadStartAttempt = this.state.startAttempt !== undefined
     const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
     const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
+    const startAttemptChanged = hadStartAttempt !== (this.state.startAttempt !== undefined)
     if (!transactionKey && this.state.startAttempt) {
       this.lockedSessionScenario = this.liveScenario ? structuredClone(this.liveScenario) : undefined
     }
@@ -250,8 +245,8 @@ export class GunRuntime {
       }
       if (this.state.phase === 'idle') {
         this.lockedSessionScenario = undefined
-        if (this.pendingLocalSettings) this.applyLocalSettings(this.pendingLocalSettings)
       }
+      if (startAttemptChanged) this.options.onStartAttemptChanged?.()
     }
     return transition.accepted
   }
@@ -669,7 +664,6 @@ export class GunRuntime {
 
   private applyLocalSettings(next: { ratedPowerWatts: bigint; testClockOffsetMs: number }): void {
     this.effectiveLocalSettings = { ...next }
-    this.pendingLocalSettings = undefined
     this.state = { ...this.state, ratedPowerWatts: next.ratedPowerWatts, clockOffsetMs: this.platformClockOffsetMs + next.testClockOffsetMs }
   }
 
