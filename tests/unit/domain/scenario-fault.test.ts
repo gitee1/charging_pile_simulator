@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  BMS_START_FAILURE_REASONS,
   CHARGING_ABORT_REASONS,
   PROTOCOL_STOP_REASONS,
   TRANSPORT_FAULT_TYPES,
@@ -224,9 +225,21 @@ describe('injectFaultCommandSchema', () => {
     }).success).toBe(true)
   })
 
+  it.each(BMS_START_FAILURE_REASONS)(
+    'rejects BMS start failure %s for AC and accepts it for DC',
+    (reason) => {
+      const fault = { type: 'START_FAILURE' as const, timing: 'IMMEDIATE' as const, reason }
+      expect(injectFaultCommandSchema.safeParse({
+        scope: { kind: 'CURRENT_GUN', target: acTarget }, fault,
+      }).success).toBe(false)
+      expect(injectFaultCommandSchema.safeParse({
+        scope: { kind: 'CURRENT_GUN', target: dcTarget }, fault,
+      }).success).toBe(true)
+    },
+  )
+
   it.each([
     { type: 'BMS_TIMEOUT', durationMs: 0 },
-    { type: 'CHARGING_ABORT', reason: 'bms-not-ready' },
     { type: 'CHARGING_ABORT', reason: 'bms-information-timeout' },
   ])('rejects AC target with DC-only fault $type', (fault) => {
     expect(() => injectFaultCommandSchema.parse({

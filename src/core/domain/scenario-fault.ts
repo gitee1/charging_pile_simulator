@@ -1,7 +1,8 @@
 import { z } from 'zod'
 
-import type { GunFault } from './gun-machine'
-import type { StartupFailure } from './start-policy'
+import type { StopReason } from '../protocol/messages'
+import type { GUN_STOP_REASON, GunFault } from './gun-machine'
+import type { STARTUP_STOP_REASON, StartupFailure } from './start-policy'
 
 type ExactUnion<Expected, Actual> =
   [Expected] extends [Actual]
@@ -56,6 +57,16 @@ export const BMS_ABORT_REASONS = exactValues<BmsAbortReason>()([
   'bms-information-timeout',
 ] as const satisfies readonly BmsAbortReason[])
 
+type BmsStartFailureReason = Extract<
+  StartupFailure,
+  'bms-not-ready' | `bms-${string}-timeout`
+>
+
+export const BMS_START_FAILURE_REASONS = exactValues<BmsStartFailureReason>()([
+  'bms-not-ready',
+  ...BMS_ABORT_REASONS,
+] as const satisfies readonly BmsStartFailureReason[])
+
 export const CHARGING_ABORT_REASONS = exactValues<
   GunFault | 'emergency-stop' | BmsAbortReason
 >()([
@@ -64,22 +75,18 @@ export const CHARGING_ABORT_REASONS = exactValues<
   ...BMS_ABORT_REASONS,
 ] as const satisfies readonly (GunFault | 'emergency-stop' | BmsAbortReason)[])
 
-const bmsAbortReasons = new Set<string>(BMS_ABORT_REASONS)
+const bmsFaultReasons = new Set<string>(BMS_START_FAILURE_REASONS)
 
-export const PROTOCOL_STOP_REASONS = [
+type SelectableStopReason =
+  | (typeof GUN_STOP_REASON)[keyof typeof GUN_STOP_REASON]
+  | (typeof STARTUP_STOP_REASON)[keyof typeof STARTUP_STOP_REASON]
+
+export const PROTOCOL_STOP_REASONS = exactValues<SelectableStopReason>()([
   0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
   0x4a, 0x4b, 0x4f, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
   0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x65,
   0x6a, 0x6b, 0x71, 0x72, 0x74, 0x77, 0x83,
-] as const
-
-export const TRANSPORT_FAULT_TYPES = [
-  'CRC_CORRUPTION',
-  'SPLIT_WRITE',
-  'MERGE_FRAME',
-  'OMIT_HEARTBEAT',
-  'PLATFORM_RESPONSE_DELAY',
-] as const
+] as const satisfies readonly StopReason[])
 
 const UINT32_MAX = 0xffff_ffffn
 
@@ -129,13 +136,20 @@ const platformResponseDelayFaultSchema = z.object({
   delayMs: boundedInteger(300_000),
 }).strict()
 
-export const transportFaultSchema = z.discriminatedUnion('type', [
+const transportFaultSchemas = [
   crcCorruptionFaultSchema,
   splitWriteFaultSchema,
   mergeFrameFaultSchema,
   omitHeartbeatFaultSchema,
   platformResponseDelayFaultSchema,
-])
+] as const
+
+export const transportFaultSchema = z.discriminatedUnion('type', transportFaultSchemas)
+export type TransportFault = z.infer<typeof transportFaultSchema>
+export const TRANSPORT_FAULT_TYPES = exactValues<TransportFault['type']>()(
+  (transportFaultSchemas.map((schema) => schema.shape.type.value) satisfies
+    readonly TransportFault['type'][]),
+)
 
 export const scenarioFaultSchema = z.discriminatedUnion('type', [
   z.object({
@@ -183,7 +197,9 @@ export const injectFaultCommandSchema = z.object({
 }).strict().superRefine(({ scope, fault }, context) => {
   if (scope.target.pileType !== 'AC') return
   const isBmsFault = fault.type === 'BMS_TIMEOUT' ||
-    (fault.type === 'CHARGING_ABORT' && bmsAbortReasons.has(fault.reason))
+    (fault.type === 'CHARGING_ABORT' && bmsFaultReasons.has(fault.reason)) ||
+    (fault.type === 'START_FAILURE' && fault.reason !== undefined &&
+      bmsFaultReasons.has(fault.reason))
   if (isBmsFault) {
     context.addIssue({
       code: 'custom',
@@ -194,7 +210,6 @@ export const injectFaultCommandSchema = z.object({
 })
 
 export type ScenarioFault = z.infer<typeof scenarioFaultSchema>
-export type TransportFault = z.infer<typeof transportFaultSchema>
 export type ScenarioScope = z.infer<typeof scenarioScopeSchema>
 export type ScenarioTarget = ScenarioScope['target']
 export type InjectFaultCommand = z.infer<typeof injectFaultCommandSchema>
