@@ -82,7 +82,7 @@ export const OPERATION_SCHEMAS = {
 export type Operation = keyof typeof OPERATION_SCHEMAS
 export type RequestOf<O extends Operation> = z.infer<(typeof OPERATION_SCHEMAS)[O]>
 export type JsonSafe = string | number | boolean | null | JsonSafe[] | { [key: string]: JsonSafe }
-export type JsonSafeOf<T> = [T] extends [never] ? never : unknown extends T ? JsonSafe : T extends bigint ? string : T extends Date ? string : T extends Buffer ? string : T extends readonly (infer U)[] ? JsonSafeOf<U>[] : T extends object ? { [K in keyof T]: JsonSafeOf<T[K]> } : T extends undefined ? never : T
+export type JsonSafeOf<T> = [T] extends [never] ? never : unknown extends T ? JsonSafe : T extends bigint ? string : T extends Date ? string : T extends Uint8Array ? string : T extends readonly (infer U)[] ? JsonSafeOf<U>[] : T extends object ? { [K in keyof T]: JsonSafeOf<T[K]> } : T extends undefined ? never : T
 export type OperationResponseMap = { [O in Operation]: JsonSafeOf<RequestOf<O>> }
 export type OperationResult<T> = { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: true; value: T } | { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: false; error: { code: string; message: string; details?: JsonSafe } }
 
@@ -106,7 +106,8 @@ export function serializeDto(value: unknown, seen = new WeakSet<object>(), depth
   if (depth > 64 || ++budget.count > 10000) throw new TypeError('DTO exceeds serialization limits')
   if (typeof value === 'bigint') return value.toString(10)
   if (value instanceof Date) { if (Number.isNaN(value.getTime())) throw new TypeError('DTO contains invalid Date'); return value.toISOString() }
-  if (Buffer.isBuffer(value)) return value.toString('hex')
+  const bufferConstructor = (globalThis as { Buffer?: { isBuffer(value: unknown): value is { toString(encoding: string): string } } }).Buffer
+  if (bufferConstructor?.isBuffer(value)) return value.toString('hex')
   if (Array.isArray(value)) { if (seen.has(value)) throw new TypeError('DTO contains cycle'); seen.add(value); const result: JsonSafe[] = []; for (let index = 0; index < value.length; index++) { if (!(index in value)) throw new TypeError('DTO contains sparse array'); result.push(serializeDto(value[index], seen, depth + 1, budget)) } seen.delete(value); return result }
   if (value && typeof value === 'object') {
     if (seen.has(value)) throw new TypeError('DTO contains cycle'); if (Object.getPrototypeOf(value) !== Object.prototype) throw new TypeError('DTO must be a plain object'); seen.add(value); const result = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, serializeDto(v, seen, depth + 1, budget)])); seen.delete(value); return result
