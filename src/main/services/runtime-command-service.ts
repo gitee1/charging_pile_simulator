@@ -1,0 +1,71 @@
+import type { GunActionCommand } from '../../shared/runtime-commands'
+import { GunActionCommandSchema } from '../../shared/runtime-commands'
+
+export { GunActionCommandSchema }
+
+type Result = { readonly accepted: boolean; readonly status: 'accepted' | 'rejected'; readonly reason?: string }
+type Pile = {
+  takeGun(gun: string): Promise<boolean>; returnGun(gun: string): Promise<boolean>
+  plugIn(gun: string): Promise<boolean>; unplug(gun: string): Promise<boolean>
+  beginAuthorization(gun: string, method: 'card' | 'vin', credential: string): Promise<boolean>
+  localStop(gun: string): Promise<boolean>; emergencyStop(gun: string): Promise<boolean>
+  resetEmergencyStop(gun: string): Promise<boolean>; setFault(gun: string, fault: string): Promise<boolean>
+  clearFault(gun: string): Promise<boolean>; start(): Promise<void>; stop(): Promise<void>
+}
+type Runner = {
+  readonly mode?: string
+  readonly pileType?: 'AC' | 'DC'
+  nextStage(target: { pileId: string; gunId: string; pileType: 'AC' | 'DC' }): void
+  injectFault(scope: unknown, fault: unknown): Promise<void>
+}
+
+export interface RuntimeCommandPorts {
+  runtimeLookup: { getPile(pileCode: string): Pile | undefined }
+  scenarioLookup: { getRunner(pileCode: string, gunCode: string): Runner | undefined }
+}
+
+const disabled = (reason: string): Result => ({ accepted: false, status: 'rejected', reason })
+const applied = (accepted: boolean): Result => accepted
+  ? { accepted: true, status: 'accepted' }
+  : disabled('当前状态不允许执行该操作')
+
+export class RuntimeCommandService {
+  constructor(private readonly ports: RuntimeCommandPorts) {}
+
+  async execute(input: unknown): Promise<Result> {
+    let command: GunActionCommand
+    try { command = GunActionCommandSchema.parse(input) } catch { return disabled('命令格式无效') }
+    try {
+      const pile = this.ports.runtimeLookup.getPile(command.pileCode)
+      if (!pile) return disabled('充电桩不存在')
+      if (command.command === 'disconnect') { await pile.stop(); return applied(true) }
+      if (command.command === 'recover') { await pile.start(); return applied(true) }
+      if (command.command === 'restart') { await pile.stop(); await pile.start(); return applied(true) }
+      const gun = 'gunCode' in command ? command.gunCode : ''
+      if (command.command === 'take') return applied(await pile.takeGun(gun))
+      if (command.command === 'return') return applied(await pile.returnGun(gun))
+      if (command.command === 'plug') return applied(await pile.plugIn(gun))
+      if (command.command === 'unplug') return applied(await pile.unplug(gun))
+      if (command.command === 'start') return applied(await pile.beginAuthorization(gun, command.method, command.credential))
+      if (command.command === 'local-stop') return applied(await pile.localStop(gun))
+      if (command.command === 'emergency-stop') return applied(await pile.emergencyStop(gun))
+      if (command.command === 'reset') return applied(await pile.resetEmergencyStop(gun))
+      if (command.command === 'fault') return applied(await pile.setFault(gun, (command as Extract<GunActionCommand, { command: 'fault' }>).reason))
+      if (command.command === 'clear-fault') return applied(await pile.clearFault(gun))
+      const runner = this.ports.scenarioLookup.getRunner(command.pileCode, gun)
+      if (!runner) return disabled('场景运行器不存在')
+      const target = { pileId: command.pileCode, gunId: gun, pileType: runner.pileType ?? 'DC' as const }
+      if (command.command === 'BMS_READY') {
+        if (target.pileType !== 'DC') return disabled('BMS 就绪仅支持直流桩')
+        if (runner.mode !== 'MANUAL') return disabled('BMS 就绪仅支持手动场景')
+        runner.nextStage(target); return applied(true)
+      }
+      if (target.pileType !== 'DC') return disabled('BMS 异常仅支持直流桩')
+      const abnormal = command as Extract<GunActionCommand, { command: 'BMS_ABNORMAL' }>
+      await runner.injectFault({ kind: 'CURRENT_GUN', target }, abnormal.reason === 'BMS_TIMEOUT'
+        ? { type: 'BMS_TIMEOUT', durationMs: 0 }
+        : { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' })
+      return applied(true)
+    } catch { return disabled('当前状态不允许执行该操作') }
+  }
+}
