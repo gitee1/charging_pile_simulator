@@ -8,6 +8,7 @@ import {
   logQueryRequestSchema,
   parseRequest,
   serializeDto,
+  errorResult,
 } from '../../../src/shared/ipc-contract'
 import { IPC_CHANNELS, IPC_OPERATION_CHANNELS } from '../../../src/main/ipc/channels'
 
@@ -72,6 +73,8 @@ describe('typed IPC contract', () => {
     expect(() => serializeDto({ value: Number.POSITIVE_INFINITY })).toThrow()
     expect(() => serializeDto({ path: 'C:\\temp\\x' })).toThrow()
     expect(() => serializeDto(new (class Socket {})())).toThrow()
+    const badDetails: Record<string, unknown> = {}; badDetails.self = badDetails
+    expect(() => errorResult('x', 'E', 'bad', badDetails)).not.toThrow()
     const self: Record<string, unknown> = {}; self.self = self
     const left: Record<string, unknown> = {}; const right: Record<string, unknown> = {}; left.right = right; right.left = left
     expect(() => serializeDto(self)).toThrow()
@@ -99,5 +102,13 @@ describe('typed IPC contract', () => {
     expect(logQueryRequestSchema.safeParse({ pageSize: 500 }).success).toBe(true)
     expect(logQueryRequestSchema.safeParse({ pageSize: 501 }).success).toBe(false)
     expect(parseRequest('logQuery', { pageSize: 2 })).toMatchObject({ ok: true, value: { pageSize: 2 } })
+  })
+
+  it('preserves operation-specific JSON-safe response types', () => {
+    const parsed = parseRequest('pileGet', { pileId: '12345678901234' })
+    if (parsed.ok) {
+      const pile: string = parsed.value.pileId
+      expect(pile).toBe('12345678901234')
+    }
   })
 })

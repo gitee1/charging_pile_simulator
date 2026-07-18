@@ -81,7 +81,8 @@ export const OPERATION_SCHEMAS = {
 export type Operation = keyof typeof OPERATION_SCHEMAS
 export type RequestOf<O extends Operation> = z.infer<(typeof OPERATION_SCHEMAS)[O]>
 export type JsonSafe = string | number | boolean | null | JsonSafe[] | { [key: string]: JsonSafe }
-export type JsonSafeOf<T> = T extends unknown ? JsonSafe : never
+export type JsonSafeOf<T> = T extends bigint ? string : T extends Date ? string : T extends Buffer ? string : T extends readonly (infer U)[] ? JsonSafeOf<U>[] : T extends object ? { [K in keyof T]: JsonSafeOf<T[K]> } : T extends undefined ? never : T
+export type OperationResponseMap = { [O in Operation]: JsonSafeOf<RequestOf<O>> }
 export type OperationResult<T> = { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: true; value: T } | { contractVersion: typeof CONTRACT_VERSION; operation: string; ok: false; error: { code: string; message: string; details?: JsonSafe } }
 
 export function successResult<T>(operation: string, value: T): OperationResult<JsonSafe> {
@@ -89,14 +90,15 @@ export function successResult<T>(operation: string, value: T): OperationResult<J
 }
 
 export function errorResult(operation: string, code: string, message: string, details?: unknown): OperationResult<never> {
-  return { contractVersion: CONTRACT_VERSION, operation, ok: false, error: { code, message, ...(details === undefined ? {} : { details: serializeDto(details) as JsonSafe }) } }
+  if (details === undefined) return { contractVersion: CONTRACT_VERSION, operation, ok: false, error: { code, message } }
+  try { return { contractVersion: CONTRACT_VERSION, operation, ok: false, error: { code, message, details: serializeDto(details) } } } catch { return { contractVersion: CONTRACT_VERSION, operation, ok: false, error: { code, message, details: { code: 'UNSERIALIZABLE_DETAILS' } } } }
 }
 
-export function parseRequest<O extends Operation>(operation: O, input: unknown): OperationResult<JsonSafe> {
+export function parseRequest<O extends Operation>(operation: O, input: unknown): OperationResult<OperationResponseMap[O]> {
   const schema = OPERATION_SCHEMAS[operation]
   if (!schema) return errorResult(String(operation), 'INVALID_OPERATION', 'Unknown IPC operation')
   const parsed = schema.safeParse(input)
-  try { return parsed.success ? successResult<RequestOf<O>>(operation, parsed.data as RequestOf<O>) : errorResult(operation, 'INVALID_REQUEST', parsed.error.message) } catch (error) { return errorResult(operation, 'INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid request') }
+  try { return parsed.success ? successResult<RequestOf<O>>(operation, parsed.data as RequestOf<O>) as OperationResult<OperationResponseMap[O]> : errorResult(operation, 'INVALID_REQUEST', parsed.error.message) as OperationResult<OperationResponseMap[O]> } catch (error) { return errorResult(operation, 'INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid request') as OperationResult<OperationResponseMap[O]> }
 }
 
 export function serializeDto(value: unknown, seen = new WeakSet<object>(), depth = 0, budget = { count: 0 }): JsonSafe {
