@@ -15,6 +15,7 @@ import {
   parseTenths,
   type BillingModel,
 } from "../../../src/core/billing/engine";
+import { SCENARIO_SPEEDS } from "../../../src/core/domain/models";
 
 const CATEGORIES = ["sharp", "peak", "flat", "valley"] as const;
 
@@ -388,6 +389,30 @@ describe("billing fixed vectors", () => {
 });
 
 describe("interval, clock, and state invariants", () => {
+  it.each(SCENARIO_SPEEDS)("accepts shared scenario speed %i", (speed) => {
+    const start = localTime(12, 0);
+    const engine = engineAt(start);
+    expect(() =>
+      engine.advance({
+        systemTimeMs: start + 1_000,
+        powerWatts: 1_000n,
+        speed,
+      }),
+    ).not.toThrow();
+  });
+
+  it.each([2, 59, 3601])("rejects unsupported scenario speed %i", (speed) => {
+    const start = localTime(12, 0);
+    const engine = engineAt(start);
+    expect(() =>
+      engine.advance({
+        systemTimeMs: start + 1_000,
+        powerWatts: 1_000n,
+        speed,
+      }),
+    ).toThrowError(expect.objectContaining({ field: "speed", actual: speed }));
+  });
+
   it("owns only the frozen attempt fields needed for later billing", () => {
     const periods = Array<PeriodValue>(48).fill(2);
     periods[18] = 0;
@@ -718,7 +743,7 @@ describe("interval, clock, and state invariants", () => {
       engine.advance({
         systemTimeMs,
         powerWatts: BigInt(next() % 100_001),
-        speed: (next() % 3600) + 1,
+        speed: SCENARIO_SPEEDS[next() % SCENARIO_SPEEDS.length],
         paused: next() % 5 === 0,
       });
       const current = engine.snapshot();

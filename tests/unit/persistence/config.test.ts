@@ -17,7 +17,9 @@ import {
   DEFAULT_PILE_CONFIG,
   PILE_DEFAULTS,
   PILE_FIELD_DESCRIPTORS,
+  SCENARIO_SPEEDS,
   configurationSchema,
+  createDefaultPileConfig,
   exportConfigurationJson,
   exportPilesCsv,
   importConfigurationJson,
@@ -25,6 +27,7 @@ import {
   pileConfigSchema,
   pileListSchema,
   rateSettingSchema,
+  scenarioSpeedSchema,
   scenarioSchema,
 } from "../../../src/core/domain/models";
 import type { PileInput } from "../../../src/core/domain/models";
@@ -39,6 +42,7 @@ void invalidDescriptorKey;
 const validPile = () => ({
   pileCode: "00123456789012",
   pileType: "DC" as const,
+  ratedPowerKw: "120.000",
   gunCount: 2,
   protocolVersion: 16,
   programVersion: "V1.6",
@@ -129,6 +133,52 @@ const validRate = () => ({
 });
 
 describe("pile configuration schema", () => {
+  it("preserves positive rated power text with at most three decimals", () => {
+    expect(
+      pileConfigSchema.parse({ ...validPile(), ratedPowerKw: "007.500" })
+        .ratedPowerKw,
+    ).toBe("007.500");
+    for (const ratedPowerKw of ["0", "0.000", "-1", ".5", "1.0000"]) {
+      expect(
+        pileConfigSchema.safeParse({ ...validPile(), ratedPowerKw }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("exposes renderer metadata and pile-type-specific rated power defaults", () => {
+    const descriptor = PILE_FIELD_DESCRIPTORS.find(
+      (field) => field.key === "ratedPowerKw",
+    );
+    expect(descriptor).toMatchObject({
+      control: "decimal",
+      fractionDigits: 3,
+      defaultByPileType: { AC: "7", DC: "120" },
+    });
+    expect(createDefaultPileConfig("AC")).toMatchObject({
+      pileType: "AC",
+      ratedPowerKw: "7",
+    });
+    expect(createDefaultPileConfig("DC")).toMatchObject({
+      pileType: "DC",
+      ratedPowerKw: "120",
+    });
+  });
+
+  it("does not silently add rated power to legacy imported data", () => {
+    const { ratedPowerKw: _ratedPowerKw, ...legacyPile } = validPile();
+    expect(pileConfigSchema.safeParse(legacyPile).success).toBe(false);
+    expect(() =>
+      importConfigurationJson(
+        JSON.stringify({
+          schemaVersion: 1,
+          piles: [legacyPile],
+          scenarios: [validScenario()],
+          rateSettings: [validRate()],
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: "INVALID_JSON" }));
+  });
+
   it("preserves protocol-native text and derives the standard marker", () => {
     const parsed = pileConfigSchema.parse(validPile());
     expect(parsed).toMatchObject({
@@ -363,6 +413,22 @@ describe("pile configuration schema", () => {
 });
 
 describe("scenario and rate settings", () => {
+  it("exports one four-value scenario speed contract", () => {
+    expect(SCENARIO_SPEEDS).toEqual([1, 10, 60, 3600]);
+    for (const speed of SCENARIO_SPEEDS) {
+      expect(scenarioSpeedSchema.parse(speed)).toBe(speed);
+      expect(
+        scenarioSchema.safeParse({ ...validScenario(), speed }).success,
+      ).toBe(true);
+    }
+    for (const speed of [2, 59, 3601]) {
+      expect(scenarioSpeedSchema.safeParse(speed).success).toBe(false);
+      expect(
+        scenarioSchema.safeParse({ ...validScenario(), speed }).success,
+      ).toBe(false);
+    }
+  });
+
   it("keeps strict decimal text unchanged and contains no runtime state", () => {
     const scenario = scenarioSchema.parse(validScenario());
     expect(scenario.powerKw).toBe("060.000");
@@ -753,6 +819,9 @@ describe("configuration import and export", () => {
       parsed,
     );
     expect(exportConfigurationJson(parsed)).toContain('"000130000"');
+    expect(exportConfigurationJson(parsed)).toContain(
+      '"ratedPowerKw": "120.000"',
+    );
   });
 
   it("rejects JSON input over five MiB before parsing", () => {
@@ -794,6 +863,7 @@ describe("configuration import and export", () => {
     const csv = exportPilesCsv([pileConfigSchema.parse(pile)]);
     expect(csv).toContain("'=V,1\"");
     expect(importPilesCsv(csv)).toEqual([pileConfigSchema.parse(pile)]);
+    expect(importPilesCsv(csv)[0].ratedPowerKw).toBe("120.000");
   });
 
   it.each(["'=V1", "'abc", "''=x", "+V1", "-V1", "@V1"])(

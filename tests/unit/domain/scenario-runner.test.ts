@@ -9,6 +9,7 @@ import {
   type ScenarioFault,
 } from '../../../src/main/runtime/scenario-runner'
 import { loadBundledDefaultScenarios } from '../../../src/main/persistence/default-scenarios'
+import { SCENARIO_SPEEDS } from '../../../src/core/domain/models'
 
 const ac = { pileId: 'ac-1', gunId: '01', pileType: 'AC' as const }
 const acPeer = { pileId: 'ac-1', gunId: '02', pileType: 'AC' as const }
@@ -195,11 +196,11 @@ describe('ScenarioRunner', () => {
     expect(runner.snapshot(ac)).toMatchObject({ stage: 'AC_CHARGING', stopped: false })
   })
 
-  it.each([1, 10, 60, 3600])('accepts supported integer speed %i', (speed) => {
+  it.each(SCENARIO_SPEEDS)('accepts supported integer speed %i', (speed) => {
     expect(() => new ScenarioRunner({ targets: [ac], mode: 'AUTO', speed })).not.toThrow()
   })
 
-  it.each([0, 2, 10.5, 3601])('rejects unsupported speed %s', (speed) => {
+  it.each([0, 2, 10.5, 59, 3601])('rejects unsupported speed %s', (speed) => {
     expect(() => new ScenarioRunner({ targets: [ac], mode: 'AUTO', speed })).toThrow(/speed/i)
   })
 

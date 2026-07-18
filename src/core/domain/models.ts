@@ -34,7 +34,12 @@ const MAX_CSV_ROWS = 1001;
 const MAX_CSV_CELL_BYTES = 64 * 1024;
 const MAX_CONFIGURATION_ITEMS = 1000;
 
-type FieldControl = "text" | "number" | "select" | "number-list";
+type FieldControl =
+  | "text"
+  | "number"
+  | "decimal"
+  | "select"
+  | "number-list";
 interface PileFieldMetadata<K extends string = string> {
   readonly key: K;
   readonly label: string;
@@ -42,6 +47,8 @@ interface PileFieldMetadata<K extends string = string> {
   readonly defaultValue?: unknown;
   readonly range?: readonly [number, number];
   readonly options?: readonly string[];
+  readonly fractionDigits?: number;
+  readonly defaultByPileType?: Readonly<Record<"AC" | "DC", string>>;
 }
 
 const integerRange = (minimum: number, maximum: number) =>
@@ -84,7 +91,10 @@ function customField<const K extends string, S extends z.ZodType>(
   label: string,
   control: FieldControl,
   schema: S,
-  metadata: Pick<PileFieldMetadata, "range"> = {},
+  metadata: Pick<
+    PileFieldMetadata,
+    "range" | "fractionDigits" | "defaultByPileType"
+  > = {},
   defaultFactory?: () => unknown,
 ): PileFieldDefinition<K, S> {
   return {
@@ -130,6 +140,20 @@ function enumField<
 const PILE_FIELD_DEFINITIONS = [
   customField("pileCode", "桩号", "text", z.string().regex(/^\d{14}$/)),
   enumField("pileType", "桩类型", ["AC", "DC"], "DC"),
+  customField(
+    "ratedPowerKw",
+    "额定功率(kW)",
+    "decimal",
+    z
+      .string()
+      .max(16)
+      .regex(/^\d{1,12}(?:\.\d{1,3})?$/)
+      .refine((value) => /[1-9]/.test(value), "额定功率必须大于 0"),
+    {
+      fractionDigits: 3,
+      defaultByPileType: { AC: "7", DC: "120" },
+    },
+  ),
   numberField("gunCount", "枪数量", 1, 8, 2),
   numberField("protocolVersion", "协议版本", 10, 99, 16),
   customField(
@@ -256,6 +280,12 @@ export const PILE_FIELD_DESCRIPTORS = Object.freeze(
       ...("options" in field && field.options
         ? { options: Object.freeze([...field.options]) }
         : {}),
+      ...("fractionDigits" in field && field.fractionDigits !== undefined
+        ? { fractionDigits: field.fractionDigits }
+        : {}),
+      ...("defaultByPileType" in field && field.defaultByPileType
+        ? { defaultByPileType: deepFreeze({ ...field.defaultByPileType }) }
+        : {}),
     };
     if (field.defaultFactory)
       Object.defineProperty(descriptor, "defaultValue", {
@@ -267,6 +297,25 @@ export const PILE_FIELD_DESCRIPTORS = Object.freeze(
 ) satisfies readonly PileFieldDescriptor[];
 export const DEFAULT_PILE_CONFIG: Readonly<Record<string, unknown>> =
   deepFreeze(defaultSnapshot());
+
+export function createDefaultPileConfig(
+  pileType: "AC" | "DC",
+): Readonly<Record<string, unknown>> {
+  const ratedPower = PILE_FIELD_DEFINITIONS.find(
+    (field) => field.key === "ratedPowerKw",
+  );
+  if (
+    !ratedPower ||
+    !("defaultByPileType" in ratedPower) ||
+    !ratedPower.defaultByPileType
+  )
+    throw new Error("Rated power defaults are not configured");
+  return deepFreeze({
+    ...defaultSnapshot(),
+    pileType,
+    ratedPowerKw: ratedPower.defaultByPileType[pileType],
+  });
+}
 
 type SchemasFromDefinitions<D extends readonly PileFieldDefinition[]> = {
   [F in D[number] as F["key"]]: F["schema"];
@@ -435,6 +484,13 @@ const bmsScenarioSchema = z
     demand: bmsDemandSchema,
   })
   .strict();
+export const SCENARIO_SPEEDS = [1, 10, 60, 3600] as const;
+export type ScenarioSpeed = (typeof SCENARIO_SPEEDS)[number];
+export const scenarioSpeedSchema = z.number().refine(
+  (value) => SCENARIO_SPEEDS.includes(value as ScenarioSpeed),
+  "仅支持 1、10、60、3600 倍速",
+);
+
 export const scenarioSchema = z
   .object({
     id: identifier,
@@ -451,7 +507,7 @@ export const scenarioSchema = z
     bms: bmsScenarioSchema.nullable(),
     initialSoc: integerRange(0, 100),
     targetSoc: integerRange(0, 100),
-    speed: integerRange(1, 3600),
+    speed: scenarioSpeedSchema,
     endCondition: z.enum(["NONE", "SOC", "ENERGY", "AMOUNT", "DURATION"]),
     endTarget: z.string(),
   })
