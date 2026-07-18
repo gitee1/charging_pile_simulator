@@ -105,6 +105,46 @@ export class AppService {
   exportTestBundle(request: unknown) { return this.execute('testBundleExport', request) }
   exportApprovedBundle(request: unknown) { return this.execute('approvedBundleExport', request) }
   exportLogs(request: unknown) { return this.execute('logExport', request) }
+  pileList(request: unknown) { return this.execute('pileList', request) }
+  pileGet(request: unknown) { return this.execute('pileGet', request) }
+  pileCreate(request: unknown) { return this.execute('pileCreate', request) }
+  pileCopy(request: unknown) { return this.execute('pileCopy', request) }
+  pileUpdate(request: unknown) { return this.execute('pileUpdate', request) }
+  pileDelete(request: unknown) { return this.execute('pileDelete', request) }
+  configurationImportJson(request: unknown) { return this.execute('configurationImportJson', request) }
+  configurationImportCsv(request: unknown) { return this.execute('configurationImportCsv', request) }
+  batchStart(request: unknown) { return this.execute('batchStart', request) }
+  batchStop(request: unknown) { return this.execute('batchStop', request) }
+  pileDisconnect(request: unknown) { return this.execute('pileDisconnect', request) }
+  pileRecover(request: unknown) { return this.execute('pileRecover', request) }
+  pileRestart(request: unknown) { return this.execute('pileRestart', request) }
+  unplug(request: unknown) { return this.execute('unplug', request) }
+  localStop(request: unknown) { return this.execute('localStop', request) }
+  emergencyStop(request: unknown) { return this.execute('emergencyStop', request) }
+  reset(request: unknown) { return this.execute('reset', request) }
+  deviceFault(request: unknown) { return this.execute('deviceFault', request) }
+  clearFault(request: unknown) { return this.execute('clearFault', request) }
+  scenarioList(request: unknown) { return this.execute('scenarioList', request) }
+  scenarioSave(request: unknown) { return this.execute('scenarioSave', request) }
+  scenarioLoad(request: unknown) { return this.execute('scenarioLoad', request) }
+  scenarioDelete(request: unknown) { return this.execute('scenarioDelete', request) }
+  scenarioApply(request: unknown) { return this.execute('scenarioApply', request) }
+  nextStage(request: unknown) { return this.execute('nextStage', request) }
+  injectFault(request: unknown) { return this.execute('injectFault', request) }
+  billingPresetList(request: unknown) { return this.execute('billingPresetList', request) }
+  billingPresetCreate(request: unknown) { return this.execute('billingPresetCreate', request) }
+  billingPresetUpdate(request: unknown) { return this.execute('billingPresetUpdate', request) }
+  billingPresetDelete(request: unknown) { return this.execute('billingPresetDelete', request) }
+  billingPresetImport(request: unknown) { return this.execute('billingPresetImport', request) }
+  effectiveBillingQuery(request: unknown) { return this.execute('effectiveBillingQuery', request) }
+  platformQuery(request: unknown) { return this.execute('platformQuery', request) }
+  orderQuery(request: unknown) { return this.execute('orderQuery', request) }
+  manualResend(request: unknown) { return this.execute('manualResend', request) }
+  logQuery(request: unknown) { return this.execute('logQuery', request) }
+  retentionUpdate(request: unknown) { return this.execute('retentionUpdate', request) }
+  retentionStatus(request: unknown) { return this.execute('retentionStatus', request) }
+  testClockOffsetGet(request: unknown) { return this.execute('testClockOffsetGet', request) }
+  testClockOffsetUpdate(request: unknown) { return this.execute('testClockOffsetUpdate', request) }
 
   getSnapshot(): SnapshotDto { return this.latest }
   subscribe(id: string, observer: (snapshot: SnapshotDto) => unknown): void {
