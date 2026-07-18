@@ -1,20 +1,17 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  CHARGING_ABORT_REASONS,
+  PROTOCOL_STOP_REASONS,
+  TRANSPORT_FAULT_TYPES,
   injectFaultCommandSchema,
   scenarioFaultSchema,
   scenarioScopeSchema,
+  transportFaultSchema,
 } from '../../../src/core/domain/scenario-fault'
 
 const dcTarget = { pileId: 'dc-1', gunId: '01', pileType: 'DC' as const }
 const acTarget = { pileId: 'ac-1', gunId: '01', pileType: 'AC' as const }
-const selectableStopReasons = [
-  0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
-  0x4a, 0x4b, 0x4f, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
-  0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x65,
-  0x6a, 0x6b, 0x71, 0x72, 0x74, 0x77, 0x83,
-] as const
-
 const validFaults = [
   { type: 'START_FAILURE', timing: 'IMMEDIATE' },
   { type: 'START_FAILURE', timing: 'NEXT_STAGE', reason: 'bms-not-ready' },
@@ -62,7 +59,7 @@ describe('scenarioFaultSchema', () => {
     expect(scenarioFaultSchema.parse(fault)).toEqual(fault)
   })
 
-  it.each(selectableStopReasons)('accepts selectable V1.6 stop reason %s', (value) => {
+  it.each(PROTOCOL_STOP_REASONS)('accepts selectable V1.6 stop reason %s', (value) => {
     expect(scenarioFaultSchema.parse({ type: 'WRONG_STOP_REASON', value })).toEqual({
       type: 'WRONG_STOP_REASON', value,
     })
@@ -122,6 +119,22 @@ describe('scenarioFaultSchema', () => {
     })).toThrow()
   })
 
+  it.each(['1.0', 'x'])('returns a failed safeParse for malformed bucket value %s', (value) => {
+    const parse = () => scenarioFaultSchema.safeParse({
+      type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 0, amount: 0,
+      buckets: { flat: { energyTenThousandths: value, amountTenThousandths: '0' } },
+    })
+    expect(parse).not.toThrow()
+    expect(parse().success).toBe(false)
+  })
+
+  it.each([
+    'offline', 'unplugged', 'no-billing-model', 'already-charging',
+    'bms-not-ready', 'battery-reversed', 'contactor', 'insulation', 'other',
+  ])('rejects unsupported charging abort reason %s', (reason) => {
+    expect(scenarioFaultSchema.safeParse({ type: 'CHARGING_ABORT', reason }).success).toBe(false)
+  })
+
   it.each([
     { type: 'EMERGENCY_STOP', extra: true },
     { type: 'START_FAILURE', timing: 'IMMEDIATE', extra: true },
@@ -163,6 +176,33 @@ describe('scenarioScopeSchema', () => {
   ])('rejects invalid or unknown scope fields', (scope) => {
     expect(() => scenarioScopeSchema.parse(scope)).toThrow()
   })
+
+  it.each(['CURRENT_GUN', 'ALL_SAME_TYPE'] as const)('rejects blank target IDs for %s without normalizing values', (kind) => {
+    for (const target of [
+      { ...dcTarget, pileId: '' },
+      { ...dcTarget, pileId: '   ' },
+      { ...dcTarget, gunId: '' },
+      { ...dcTarget, gunId: '\t' },
+    ]) expect(scenarioScopeSchema.safeParse({ kind, target }).success).toBe(false)
+
+    const target = { ...dcTarget, pileId: ' dc-1 ', gunId: ' 01 ' }
+    expect(scenarioScopeSchema.parse({ kind, target }).target).toEqual(target)
+  })
+})
+
+describe('transportFaultSchema', () => {
+  it.each(TRANSPORT_FAULT_TYPES)('accepts transport fault %s', (type) => {
+    const fault = type === 'SPLIT_WRITE'
+      ? { type, parts: 2 }
+      : type === 'PLATFORM_RESPONSE_DELAY'
+        ? { type, delayMs: 0 }
+        : { type }
+    expect(transportFaultSchema.parse(fault)).toEqual(fault)
+  })
+
+  it('rejects non-transport scenario faults', () => {
+    expect(transportFaultSchema.safeParse({ type: 'EMERGENCY_STOP' }).success).toBe(false)
+  })
 })
 
 describe('injectFaultCommandSchema', () => {
@@ -175,6 +215,13 @@ describe('injectFaultCommandSchema', () => {
       scope: { kind: 'CURRENT_GUN', target: dcTarget },
       fault: { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' },
     })).toBeDefined()
+  })
+
+  it.each(CHARGING_ABORT_REASONS)('accepts runtime-supported charging abort reason %s', (reason) => {
+    expect(injectFaultCommandSchema.safeParse({
+      scope: { kind: 'CURRENT_GUN', target: dcTarget },
+      fault: { type: 'CHARGING_ABORT', reason },
+    }).success).toBe(true)
   })
 
   it.each([

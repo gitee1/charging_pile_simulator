@@ -10,6 +10,7 @@ import {
 } from '../../../src/main/runtime/scenario-runner'
 import { loadBundledDefaultScenarios } from '../../../src/main/persistence/default-scenarios'
 import { SCENARIO_SPEEDS, isScenarioSpeed } from '../../../src/core/domain/scenario-speed'
+import { CHARGING_ABORT_REASONS } from '../../../src/core/domain/scenario-fault'
 
 const ac = { pileId: 'ac-1', gunId: '01', pileType: 'AC' as const }
 const acPeer = { pileId: 'ac-1', gunId: '02', pileType: 'AC' as const }
@@ -600,6 +601,20 @@ describe('ScenarioRunner', () => {
     expect(deferred.snapshot(dc)).toMatchObject({ stopped: true, failureReason: 'START_FAILURE' })
   })
 
+  it.each(CHARGING_ABORT_REASONS)('stops the lightweight charging runner for abort reason %s', async (reason) => {
+    const runner = new ScenarioRunner({ targets: [dc], mode: 'MANUAL', speed: 1 })
+    await runner.start({ kind: 'CURRENT_GUN', target: dc })
+    runner.nextStage(dc)
+    runner.nextStage(dc)
+    expect(runner.snapshot(dc).stage).toBe('DC_CHARGING')
+
+    await runner.injectFault(
+      { kind: 'CURRENT_GUN', target: dc },
+      { type: 'CHARGING_ABORT', reason },
+    )
+    expect(runner.snapshot(dc).stopped).toBe(true)
+  })
+
   it('queues faults per target before start and consumes them through the runtime port', async () => {
     const effects: Array<{ target: typeof ac; fault: ScenarioFault }> = []
     const events: Record<string, unknown>[] = []
@@ -749,6 +764,20 @@ describe('ScenarioRunner', () => {
 })
 
 describe('TransportFaultAdapter', () => {
+  it('rejects non-transport faults passed through runtime casts without writing', async () => {
+    const writes: Buffer[] = []
+    const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
+    const valid = Buffer.from('6804000102030000', 'hex')
+
+    expect(() => adapter.setSavedFault({ type: 'EMERGENCY_STOP' } as never)).toThrow()
+    await expect(adapter.send(
+      valid,
+      activeContext,
+      { type: 'EMERGENCY_STOP' } as never,
+    )).rejects.toThrow()
+    expect(writes).toEqual([])
+  })
+
   it('mutates valid encoded bytes outside the normal codec and keeps overrides one-shot', async () => {
     const writes: Buffer[] = []
     const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })

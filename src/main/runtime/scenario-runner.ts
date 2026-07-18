@@ -3,16 +3,18 @@ import { Buffer } from 'node:buffer'
 import { scenarioSchema, type Scenario } from '../../core/domain/models'
 import {
   injectFaultCommandSchema,
-  scenarioFaultSchema,
+  TRANSPORT_FAULT_TYPES,
+  transportFaultSchema,
   type ScenarioFault,
   type ScenarioScope,
   type ScenarioTarget,
+  type TransportFault,
 } from '../../core/domain/scenario-fault'
 import { isScenarioSpeed } from '../../core/domain/scenario-speed'
 import type { BillRecord } from '../../core/domain/gun-machine'
 import type { ScenarioTemplateStore as PersistedScenarioTemplateStore } from '../persistence/scenario-template-store'
 
-export type { ScenarioFault, ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
+export type { ScenarioFault, ScenarioScope, ScenarioTarget, TransportFault } from '../../core/domain/scenario-fault'
 export type PileType = ScenarioTarget['pileType']
 export interface RunningParameters {
   readonly powerKw: number
@@ -599,6 +601,7 @@ export class ScenarioRunner {
         else state.pendingStartFailure = true
       }
       if (fault.type === 'EMERGENCY_STOP') state.stopped = true
+      if (fault.type === 'CHARGING_ABORT') state.stopped = true
       if (fault.type === 'BMS_TIMEOUT') state.bmsTimeoutUntil = (this.options.now?.() ?? Date.now()) + fault.durationMs
       if (fault.type === 'BILL_DELAY') state.billDelayMs = fault.delayMs
       if (fault.type === 'DUPLICATE_BILL') state.duplicateBill = true
@@ -779,7 +782,7 @@ function scenarioEndCondition(scenario?: Scenario): EndCondition | undefined {
 }
 
 function isTransportFault(fault: ScenarioFault): fault is TransportFault {
-  return ['CRC_CORRUPTION', 'SPLIT_WRITE', 'MERGE_FRAME', 'OMIT_HEARTBEAT', 'PLATFORM_RESPONSE_DELAY'].includes(fault.type)
+  return TRANSPORT_FAULT_TYPES.includes(fault.type as TransportFault['type'])
 }
 function transportFaultMatches(fault: TransportFault, context: TransportWriteContext): boolean {
   if (fault.type === 'OMIT_HEARTBEAT') return context.type === 0x03
@@ -787,8 +790,6 @@ function transportFaultMatches(fault: TransportFault, context: TransportWriteCon
   return true
 }
 
-export type TransportFault = Extract<ScenarioFault,
-  { type: 'CRC_CORRUPTION' | 'SPLIT_WRITE' | 'MERGE_FRAME' | 'OMIT_HEARTBEAT' | 'PLATFORM_RESPONSE_DELAY' }>
 export interface TransportWriteContext {
   readonly pileId: string
   readonly gunId: string
@@ -812,7 +813,7 @@ export class TransportFaultAdapter {
   ) => Promise<void>) {}
   get savedFault(): TransportFault | undefined { return this.saved ? structuredClone(this.saved) : undefined }
   setSavedFault(fault?: TransportFault): void {
-    this.saved = fault ? scenarioFaultSchema.parse(fault) as TransportFault : undefined
+    this.saved = fault ? transportFaultSchema.parse(fault) : undefined
   }
 
   async send(
@@ -825,7 +826,7 @@ export class TransportFaultAdapter {
     if (signal?.aborted) throw new Error('Transport write aborted')
     if (!Buffer.isBuffer(validFrame)) throw new TypeError('Transport adapter requires encoded bytes')
     const fault = oneShotOverride
-      ? scenarioFaultSchema.parse(oneShotOverride) as TransportFault
+      ? transportFaultSchema.parse(oneShotOverride)
       : this.saved
     if (fault && !transportFaultMatches(fault, context)) {
       await this.write(Buffer.from(validFrame), signal, context)
@@ -858,7 +859,9 @@ export class TransportFaultAdapter {
   ): readonly Promise<void>[] {
     if (this.closed) return frames.map(() => Promise.reject(new Error('Transport fault adapter is closed')))
     if (frames.length < 2) return frames.map(({ wire, context }) => this.send(wire, context, oneShotOverride, signal))
-    const fault = oneShotOverride ?? this.saved
+    const fault = oneShotOverride
+      ? transportFaultSchema.parse(oneShotOverride)
+      : this.saved
     const distinct = frames.some((frame, index) => index > 0 &&
       (frame.context.type !== frames[0].context.type || !frame.wire.equals(frames[0].wire)))
     if (fault?.type !== 'MERGE_FRAME' || !distinct) {

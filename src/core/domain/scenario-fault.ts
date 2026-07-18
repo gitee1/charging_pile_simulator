@@ -1,6 +1,19 @@
 import { z } from 'zod'
 
-const startupFailureValues = [
+import type { GunFault } from './gun-machine'
+import type { StartupFailure } from './start-policy'
+
+type ExactUnion<Expected, Actual> =
+  [Expected] extends [Actual]
+    ? [Actual] extends [Expected] ? true : false
+    : false
+
+const exactValues = <Expected>() =>
+  <const Values extends readonly Expected[]>(
+    values: ExactUnion<Expected, Values[number]> extends true ? Values : never,
+  ): Values => values
+
+export const STARTUP_FAILURE_REASONS = exactValues<StartupFailure>()([
   'unplugged',
   'offline',
   'device-fault',
@@ -22,17 +35,18 @@ const startupFailureValues = [
   'bms-demand-timeout',
   'bms-information-timeout',
   'other',
-] as const
+] as const satisfies readonly StartupFailure[])
 
-const gunFaultValues = [
+export const GUN_FAULT_REASONS = exactValues<GunFault>()([
   'device-fault',
   'module-fault',
   'temperature',
   'electronic-lock',
-] as const
+] as const satisfies readonly GunFault[])
 
-const bmsAbortReasons = new Set<string>([
-  'bms-not-ready',
+type BmsAbortReason = Extract<StartupFailure, `bms-${string}-timeout`>
+
+export const BMS_ABORT_REASONS = exactValues<BmsAbortReason>()([
   'bms-handshake-timeout',
   'bms-identification-timeout',
   'bms-parameters-timeout',
@@ -40,13 +54,31 @@ const bmsAbortReasons = new Set<string>([
   'bms-status-timeout',
   'bms-demand-timeout',
   'bms-information-timeout',
-])
+] as const satisfies readonly BmsAbortReason[])
 
-const protocolStopReasons = [
+export const CHARGING_ABORT_REASONS = exactValues<
+  GunFault | 'emergency-stop' | BmsAbortReason
+>()([
+  ...GUN_FAULT_REASONS,
+  'emergency-stop',
+  ...BMS_ABORT_REASONS,
+] as const satisfies readonly (GunFault | 'emergency-stop' | BmsAbortReason)[])
+
+const bmsAbortReasons = new Set<string>(BMS_ABORT_REASONS)
+
+export const PROTOCOL_STOP_REASONS = [
   0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
   0x4a, 0x4b, 0x4f, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
   0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x65,
   0x6a, 0x6b, 0x71, 0x72, 0x74, 0x77, 0x83,
+] as const
+
+export const TRANSPORT_FAULT_TYPES = [
+  'CRC_CORRUPTION',
+  'SPLIT_WRITE',
+  'MERGE_FRAME',
+  'OMIT_HEARTBEAT',
+  'PLATFORM_RESPONSE_DELAY',
 ] as const
 
 const UINT32_MAX = 0xffff_ffffn
@@ -64,10 +96,14 @@ const protocolDecimal = z.number().finite().nonnegative().max(429_496.7295).refi
   isProtocolDecimal,
   'Value must have at most four decimal places',
 )
-const protocolUint32Text = z.string().regex(/^\d+$/).refine(
-  (value) => BigInt(value) <= UINT32_MAX,
-  'Value must fit an unsigned 32-bit integer',
-)
+const protocolUint32Text = z.string().superRefine((value, context) => {
+  if (!/^\d+$/.test(value)) {
+    context.addIssue({ code: 'custom', message: 'Value must be a decimal integer' })
+    return
+  }
+  if (BigInt(value) > UINT32_MAX)
+    context.addIssue({ code: 'custom', message: 'Value must fit an unsigned 32-bit integer' })
+})
 
 const periodBucketSchema = z.object({
   energyTenThousandths: protocolUint32Text,
@@ -81,27 +117,47 @@ const periodBucketsSchema = z.object({
   valley: periodBucketSchema.optional(),
 }).strict()
 
+const crcCorruptionFaultSchema = z.object({ type: z.literal('CRC_CORRUPTION') }).strict()
+const splitWriteFaultSchema = z.object({
+  type: z.literal('SPLIT_WRITE'),
+  parts: z.number().int().min(2).max(64),
+}).strict()
+const mergeFrameFaultSchema = z.object({ type: z.literal('MERGE_FRAME') }).strict()
+const omitHeartbeatFaultSchema = z.object({ type: z.literal('OMIT_HEARTBEAT') }).strict()
+const platformResponseDelayFaultSchema = z.object({
+  type: z.literal('PLATFORM_RESPONSE_DELAY'),
+  delayMs: boundedInteger(300_000),
+}).strict()
+
+export const transportFaultSchema = z.discriminatedUnion('type', [
+  crcCorruptionFaultSchema,
+  splitWriteFaultSchema,
+  mergeFrameFaultSchema,
+  omitHeartbeatFaultSchema,
+  platformResponseDelayFaultSchema,
+])
+
 export const scenarioFaultSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('START_FAILURE'),
     timing: z.enum(['IMMEDIATE', 'NEXT_STAGE']),
-    reason: z.enum([...startupFailureValues, 'number-mismatch']).optional(),
+    reason: z.enum([...STARTUP_FAILURE_REASONS, 'number-mismatch']).optional(),
   }).strict(),
   z.object({
     type: z.literal('CHARGING_ABORT'),
-    reason: z.enum([...new Set([...gunFaultValues, ...startupFailureValues])]),
+    reason: z.enum(CHARGING_ABORT_REASONS),
   }).strict(),
   z.object({ type: z.literal('EMERGENCY_STOP') }).strict(),
   z.object({ type: z.literal('BMS_TIMEOUT'), durationMs: boundedInteger(300_000) }).strict(),
-  z.object({ type: z.literal('CRC_CORRUPTION') }).strict(),
-  z.object({ type: z.literal('SPLIT_WRITE'), parts: z.number().int().min(2).max(64) }).strict(),
-  z.object({ type: z.literal('MERGE_FRAME') }).strict(),
-  z.object({ type: z.literal('OMIT_HEARTBEAT') }).strict(),
-  z.object({ type: z.literal('PLATFORM_RESPONSE_DELAY'), delayMs: boundedInteger(300_000) }).strict(),
+  crcCorruptionFaultSchema,
+  splitWriteFaultSchema,
+  mergeFrameFaultSchema,
+  omitHeartbeatFaultSchema,
+  platformResponseDelayFaultSchema,
   z.object({ type: z.literal('BILL_DELAY'), delayMs: boundedInteger(86_400_000) }).strict(),
   z.object({ type: z.literal('DUPLICATE_BILL') }).strict(),
   z.object({ type: z.literal('WRONG_TRANSACTION_ID'), value: z.string().regex(/^\d{32}$/) }).strict(),
-  z.object({ type: z.literal('WRONG_STOP_REASON'), value: z.union(protocolStopReasons.map((value) => z.literal(value))) }).strict(),
+  z.object({ type: z.literal('WRONG_STOP_REASON'), value: z.union(PROTOCOL_STOP_REASONS.map((value) => z.literal(value))) }).strict(),
   z.object({
     type: z.literal('ILLEGAL_PERIOD_TOTALS'),
     energyKwh: protocolDecimal,
@@ -111,8 +167,8 @@ export const scenarioFaultSchema = z.discriminatedUnion('type', [
 ])
 
 const scenarioTargetSchema = z.object({
-  pileId: z.string(),
-  gunId: z.string(),
+  pileId: z.string().refine((value) => value.trim().length > 0, 'Pile ID must not be blank'),
+  gunId: z.string().refine((value) => value.trim().length > 0, 'Gun ID must not be blank'),
   pileType: z.enum(['AC', 'DC']),
 }).strict()
 
@@ -138,6 +194,7 @@ export const injectFaultCommandSchema = z.object({
 })
 
 export type ScenarioFault = z.infer<typeof scenarioFaultSchema>
+export type TransportFault = z.infer<typeof transportFaultSchema>
 export type ScenarioScope = z.infer<typeof scenarioScopeSchema>
 export type ScenarioTarget = ScenarioScope['target']
 export type InjectFaultCommand = z.infer<typeof injectFaultCommandSchema>
