@@ -180,3 +180,4 @@ export function getPilesStore(): PilesStore {
   singleton ??= createPilesStore()
   return singleton
 }
+export function resetPilesStoreForTests(): void { singleton = undefined }

@@ -1,9 +1,10 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import App from '../../src/renderer/src/App.vue'
 import WorkbenchView from '../../src/renderer/src/views/WorkbenchView.vue'
 import router from '../../src/renderer/src/router'
+import { resetPilesStoreForTests } from '../../src/renderer/src/stores/piles'
 
 describe('renderer shell', () => {
   it('renders Chinese navigation and fixed three-column workbench slots', () => {
@@ -22,6 +23,20 @@ describe('renderer shell', () => {
     expect(root.find('[data-slot="gun-grid"]').exists()).toBe(true)
     expect(root.find('[data-slot="scenario-drawer-host"]').exists()).toBe(true)
     expect(root.find('[data-slot="protocol-dock"]').exists()).toBe(false)
+  })
+
+  it('shows Chinese feedback when Workbench import is canceled', async () => {
+    resetPilesStoreForTests()
+    window.ykc = {
+      bootstrap: vi.fn(async () => ({ contractVersion: 'v1', operation: 'bootstrap', ok: true, value: { snapshot: { revision: 1, piles: [] } } })),
+      getSnapshot: vi.fn(async () => ({ contractVersion: 'v1', operation: 'getSnapshot', ok: true, value: { revision: 1, piles: [] } })),
+      subscribe: vi.fn(async () => ({ contractVersion: 'v1', operation: 'subscribe', ok: true, value: { subscriptionId: 's' } })),
+      unsubscribe: vi.fn(async () => ({ contractVersion: 'v1', operation: 'unsubscribe', ok: true, value: {} })),
+      configurationImportJson: vi.fn(async () => ({ contractVersion: 'v1', operation: 'configurationImportJson', ok: true, value: { canceled: true, piles: [] } })),
+    } as never
+    const wrapper = mount(WorkbenchView)
+    await wrapper.find('[aria-label="导入 JSON 配置"]').trigger('click')
+    expect(wrapper.find('[data-testid="workbench-feedback"]').text()).toContain('已取消导入')
   })
 
   it('restores the workbench route and declares a minimum desktop width', () => {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { inject, onMounted } from 'vue'
+import { inject, onMounted, ref } from 'vue'
 import { routerKey } from 'vue-router'
+import { ElAlert, ElMessageBox } from 'element-plus'
 
 import GunGrid from '../components/GunGrid.vue'
 import PileHeader from '../components/PileHeader.vue'
@@ -10,8 +11,17 @@ import { getPilesStore } from '../stores/piles'
 
 const store = getPilesStore()
 const router = inject(routerKey, null)
+const feedback = ref('')
 onMounted(() => { void store.refresh() })
 const openCreate = () => router?.push('/piles')
+async function importConfiguration(format: 'json' | 'csv') {
+  const result = await store.importConfiguration(format)
+  if (store.error.includes('桩号已存在')) {
+    try { await ElMessageBox.confirm('检测到重复桩号，确认后使用已选内容覆盖。是否继续？', '重复桩号确认', { confirmButtonText: '继续导入', cancelButtonText: '取消', type: 'warning' }); await store.importConfiguration(format) } catch { feedback.value = '已取消重复桩号确认'; return }
+  }
+  feedback.value = result && typeof result === 'object' && 'canceled' in result && result.canceled ? '已取消导入' : store.error || '配置导入成功，已刷新最新快照'
+}
+async function exportConfiguration() { const result = await store.exportConfiguration(true); feedback.value = result && typeof result === 'object' && 'canceled' in result && result.canceled ? '已取消导出' : store.error || '配置导出成功' }
 </script>
 
 <template>
@@ -19,11 +29,20 @@ const openCreate = () => router?.push('/piles')
     class="workbench"
     data-view="workbench"
   >
+    <ElAlert
+      v-if="feedback || store.error"
+      class="workbench-feedback"
+      :title="feedback || store.error"
+      :type="store.error ? 'error' : 'success'"
+      show-icon
+      :closable="false"
+      data-testid="workbench-feedback"
+    />
     <PileHeader
       :store="store"
       @create="openCreate"
-      @import="store.importConfiguration"
-      @export="store.exportConfiguration(true)"
+      @import="importConfiguration"
+      @export="exportConfiguration"
     />
     <div class="workbench-body">
       <PileSidebar

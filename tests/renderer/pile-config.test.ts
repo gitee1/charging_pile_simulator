@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 
 import { PILE_FIELD_DESCRIPTORS, createDefaultPileConfig } from '../../src/core/domain/pile-fields'
 import PileConfigView from '../../src/renderer/src/views/PileConfigView.vue'
@@ -41,9 +42,22 @@ describe('pile configuration view', () => {
     expect(Object.keys(config).sort()).toEqual(PILE_FIELD_DESCRIPTORS.map(({ key }) => key).sort())
   })
 
+  it('loads and submits every descriptor with non-default values unchanged', async () => {
+    const expected: Record<string, unknown> = { pileCode: '12345678901234', pileType: 'AC', ratedPowerKw: '8.125', gunCount: 3, protocolVersion: 17, programVersion: 'V2.3', networkType: 'LAN', simNumber: '13800138000', carrier: 'MOBILE', host: '2001:db8::2', port: 9100, loginTimeout: 12, authTimeout: 42, heartbeatInterval: 11, idleRealtimeInterval: 301, chargingRealtimeInterval: 16, bmsInterval: 17, reconnectDelays: [3, 7, 11], disconnectPolicy: 'STOP_IMMEDIATELY', unpluggedStartPolicy: 'STRICT_IMMEDIATE_FAILURE', billRetryPolicy: 'FIVE_MINUTE_ONCE', defaultScenarioId: 'night_test' }
+    const api = { pileUpdate: vi.fn(async (request: unknown) => { void request; return success('pileUpdate', {}) }), getSnapshot: vi.fn(async (request: unknown) => { void request; return success('getSnapshot', { revision: 1, piles: [{ ...expected, status: 'STOPPED' }] }) }) }
+    const store = createPilesStore(api as never)
+    const wrapper = mount(PileConfigView, { props: { store }, global: { plugins: [ElementPlus] } })
+    store.consumeSnapshot({ revision: 1, piles: [{ ...expected, status: 'STOPPED' }] })
+    await nextTick()
+    const vm = wrapper.vm as unknown as ConfigVm
+    await vm.submit()
+    expect((api.pileUpdate.mock.calls[0]![0] as { config: Record<string, unknown> }).config).toEqual(expected)
+  })
+
   it('uses path-free import/export bridge requests and surfaces nonstandard periods', async () => {
     const api = {
       configurationImportJson: vi.fn(async (request: unknown) => { void request; return success('configurationImportJson', { canceled: true }) }),
+      configurationImportCsv: vi.fn(async (request: unknown) => { void request; return success('configurationImportCsv', { canceled: true }) }),
       configurationExport: vi.fn(async (request: unknown) => { void request; return success('configurationExport', { exported: true }) }),
       getSnapshot: vi.fn(async (request: unknown) => { void request; return success('getSnapshot', { revision: 1, piles: [] }) }),
     }
@@ -53,8 +67,10 @@ describe('pile configuration view', () => {
     vm.form.heartbeatInterval = 11
     expect(vm.nonstandardPeriod).toBe(true)
     await vm.importConfiguration('json')
+    await vm.importConfiguration('csv')
     await vm.exportConfiguration()
     expect(api.configurationImportJson).toHaveBeenCalledWith({ kind: 'configuration', format: 'json' })
+    expect(api.configurationImportCsv).toHaveBeenCalledWith({ kind: 'configuration', format: 'csv' })
     expect(api.configurationExport).toHaveBeenCalledWith({ kind: 'configuration', redactSensitive: true })
     expect(JSON.stringify([api.configurationImportJson.mock.calls, api.configurationExport.mock.calls])).not.toMatch(/[A-Za-z]:\\|(?:path|filePath)/i)
   })
