@@ -17,10 +17,6 @@ export interface AppServicePort {
   logQuery: ServiceMethod; retentionUpdate: ServiceMethod; retentionStatus: ServiceMethod; testClockOffsetGet: ServiceMethod; testClockOffsetUpdate: ServiceMethod; exportTestBundle: ServiceMethod; exportApprovedBundle: ServiceMethod; exportLogs: ServiceMethod
 }
 
-const OPERATION_HANDLER_NAMES = [
-  'bootstrap','getSnapshot','subscribe','unsubscribe','pileList','pileGet','pileCreate','pileCopy','pileUpdate','pileDelete','configurationImportJson','configurationImportCsv','configurationExport','batchStart','batchStop','pileDisconnect','pileRecover','pileRestart','take','return','plug','unplug','startByCard','startByVin','localStop','emergencyStop','reset','deviceFault','clearFault','bmsReady','bmsAbnormal','scenarioList','scenarioSave','scenarioLoad','scenarioDelete','scenarioApply','pauseScenario','resumeScenario','nextStage','injectFault','billingPresetList','billingPresetCreate','billingPresetUpdate','billingPresetDelete','billingPresetImport','effectiveBillingQuery','platformQuery','orderQuery','manualResend','logQuery','retentionUpdate','retentionStatus','testClockOffsetGet','testClockOffsetUpdate','testBundleExport','approvedBundleExport','logExport',
-] as const satisfies readonly Operation[]
-
 type FixedHandler = (service: AppServicePort, input: unknown) => Promise<unknown>
 const invoke = async (operation: Operation, method: ServiceMethod, input: unknown): Promise<unknown> => {
   const parsed = parseRequest(operation, input)
@@ -46,10 +42,10 @@ const FIXED_HANDLERS: Record<Operation, FixedHandler> = {
 
 export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePort): () => void {
   const registered: string[] = []
-  for (const operation of OPERATION_HANDLER_NAMES) {
+  for (const [operation, handler] of Object.entries(FIXED_HANDLERS) as [Operation, FixedHandler][]) {
     const channel = IPC_OPERATION_CHANNELS[operation]
     ipcMain.handle(channel, async (_event, input) => {
-      return FIXED_HANDLERS[operation](service, input)
+      return handler(service, input)
     })
     registered.push(channel)
   }
