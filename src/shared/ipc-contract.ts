@@ -108,6 +108,7 @@ export function serializeDto(value: unknown, seen = new WeakSet<object>(), depth
   if (value instanceof Date) { if (Number.isNaN(value.getTime())) throw new TypeError('DTO contains invalid Date'); return value.toISOString() }
   const bufferConstructor = (globalThis as { Buffer?: { isBuffer(value: unknown): value is { toString(encoding: string): string } } }).Buffer
   if (bufferConstructor?.isBuffer(value)) return value.toString('hex')
+  if (value instanceof Uint8Array) return Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('')
   if (Array.isArray(value)) { if (seen.has(value)) throw new TypeError('DTO contains cycle'); seen.add(value); const result: JsonSafe[] = []; for (let index = 0; index < value.length; index++) { if (!(index in value)) throw new TypeError('DTO contains sparse array'); result.push(serializeDto(value[index], seen, depth + 1, budget)) } seen.delete(value); return result }
   if (value && typeof value === 'object') {
     if (seen.has(value)) throw new TypeError('DTO contains cycle'); if (Object.getPrototypeOf(value) !== Object.prototype) throw new TypeError('DTO must be a plain object'); seen.add(value); const result = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, serializeDto(v, seen, depth + 1, budget)])); seen.delete(value); return result

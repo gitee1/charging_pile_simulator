@@ -77,6 +77,7 @@ describe('typed IPC contract', () => {
     expect(() => serializeDto({ value: Number.POSITIVE_INFINITY })).toThrow()
     expect(() => serializeDto({ path: 'C:\\temp\\x' })).toThrow()
     expect(() => serializeDto(new (class Socket {})())).toThrow()
+    expect(serializeDto(new Uint8Array([0xab, 0x01]))).toBe('ab01')
     const badDetails: Record<string, unknown> = {}; badDetails.self = badDetails
     expect(() => errorResult('x', 'E', 'bad', badDetails)).not.toThrow()
     const self: Record<string, unknown> = {}; self.self = self

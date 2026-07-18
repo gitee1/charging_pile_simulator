@@ -7,9 +7,13 @@ export interface IpcMainLike {
 }
 export interface AppServicePort { execute(operation: Operation, request: unknown): Promise<unknown> }
 
+const OPERATION_HANDLER_NAMES = [
+  'bootstrap','getSnapshot','subscribe','unsubscribe','pileList','pileGet','pileCreate','pileCopy','pileUpdate','pileDelete','configurationImportJson','configurationImportCsv','configurationExport','batchStart','batchStop','pileDisconnect','pileRecover','pileRestart','take','return','plug','unplug','startByCard','startByVin','localStop','emergencyStop','reset','deviceFault','clearFault','bmsReady','bmsAbnormal','scenarioList','scenarioSave','scenarioLoad','scenarioDelete','scenarioApply','pauseScenario','resumeScenario','nextStage','injectFault','billingPresetList','billingPresetCreate','billingPresetUpdate','billingPresetDelete','billingPresetImport','effectiveBillingQuery','platformQuery','orderQuery','manualResend','logQuery','retentionUpdate','retentionStatus','testClockOffsetGet','testClockOffsetUpdate','testBundleExport','approvedBundleExport','logExport',
+] as const satisfies readonly Operation[]
+
 export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePort): () => void {
   const registered: string[] = []
-  for (const operation of Object.keys(IPC_OPERATION_CHANNELS) as Operation[]) {
+  for (const operation of OPERATION_HANDLER_NAMES) {
     const channel = IPC_OPERATION_CHANNELS[operation]
     ipcMain.handle(channel, async (_event, input) => {
       const parsed = parseRequest(operation, input)
