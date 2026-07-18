@@ -5,6 +5,8 @@ import {
   OPERATION_SCHEMAS,
   exportRequestSchema,
   approvedBundleExportRequestSchema,
+  configurationExportRequestSchema,
+  configExportRequestSchema,
   logQueryRequestSchema,
   parseRequest,
   serializeDto,
@@ -42,11 +44,26 @@ describe('typed IPC contract', () => {
   })
 
   it('keeps import and export requests path-free', () => {
-    expect(parseRequest('configurationImportJson', { kind: 'configuration', path: 'x.json' })).toMatchObject({ ok: false })
-    expect(parseRequest('configurationImportJson', { kind: 'configuration' })).toMatchObject({ ok: true })
+    expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json', path: 'x.json' })).toMatchObject({ ok: false })
+    expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json' })).toMatchObject({ ok: true })
+    expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'csv' })).toMatchObject({ ok: false })
+    expect(parseRequest('configurationImportCsv', { kind: 'configuration', format: 'csv' })).toMatchObject({ ok: true })
+    expect(parseRequest('billingPresetImport', { kind: 'billing-presets', format: 'json' })).toMatchObject({ ok: true })
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true }).success).toBe(true)
     expect(exportRequestSchema.safeParse({ kind: 'logs', redactSensitive: true, path: 'x' }).success).toBe(false)
     expect(approvedBundleExportRequestSchema.safeParse({ kind: 'approved-bundle', redactSensitive: true }).success).toBe(true)
+    expect(configExportRequestSchema).not.toBe(configurationExportRequestSchema)
+  })
+
+  it('rejects non-protocol pile and gun identifiers in every relevant operation', () => {
+    const pileOps = ['pileCopy', 'pileUpdate', 'batchStart', 'batchStop', 'scenarioApply', 'effectiveBillingQuery', 'platformQuery', 'logQuery'] as const
+    for (const operation of pileOps) {
+      const input = operation === 'batchStart' || operation === 'batchStop' ? { pileIds: ['abc'] } : { pileId: 'abc' }
+      expect(parseRequest(operation, input).ok, operation).toBe(false)
+    }
+    for (const operation of ['take', 'return', 'plug', 'unplug', 'startByCard', 'startByVin', 'localStop', 'emergencyStop', 'reset', 'deviceFault', 'clearFault', 'bmsReady', 'bmsAbnormal', 'nextStage', 'injectFault'] as const) {
+      expect(parseRequest(operation, { pileId: '12345678901234', gunId: 'x', ...(operation === 'startByCard' ? { card: '1' } : {}), ...(operation === 'startByVin' ? { vin: '1' } : {}), ...(operation === 'deviceFault' ? { fault: 'module' } : {}), ...(operation === 'bmsAbnormal' ? { reason: 'bms-timeout' } : {}), ...(operation === 'injectFault' ? { fault: 'x' } : {}) }).ok, operation).toBe(false)
+    }
   })
 
   it('serializes bigint, Date, Buffer and nested values into JSON-safe data', () => {
