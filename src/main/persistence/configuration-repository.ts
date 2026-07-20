@@ -122,10 +122,23 @@ export class ConfigurationRepository {
           available.delete(exact.pileCode)
         }
       }
-      for (const pile of validated) {
-        if (orderStorageKeys[pile.pileCode]) continue
-        const matches = [...available.values()].filter((candidate) => samePileExceptCode(candidate, pile))
+      const unmatched = validated.filter((pile) => !orderStorageKeys[pile.pileCode])
+      const matchesByPile = new Map(unmatched.map((pile) => [
+        pile.pileCode,
+        [...available.values()].filter((candidate) => samePileExceptCode(candidate, pile)),
+      ]))
+      for (const pile of unmatched) {
+        const matches = matchesByPile.get(pile.pileCode) ?? []
+        if (matches.length > 1) {
+          throw new Error(`Ambiguous order ownership for pile ${pile.pileCode}: matches ${matches.map(({ pileCode }) => pileCode).join(', ')}`)
+        }
         const previous = matches.length === 1 ? matches[0] : undefined
+        if (previous) {
+          const competitors = unmatched.filter((candidate) => matchesByPile.get(candidate.pileCode)?.some(({ pileCode }) => pileCode === previous.pileCode))
+          if (competitors.length > 1) {
+            throw new Error(`Ambiguous order ownership for pile ${previous.pileCode}: matches ${competitors.map(({ pileCode }) => pileCode).join(', ')}`)
+          }
+        }
         orderStorageKeys[pile.pileCode] = previous ? storageKeys[previous.pileCode] : randomUUID()
         if (previous) available.delete(previous.pileCode)
       }
