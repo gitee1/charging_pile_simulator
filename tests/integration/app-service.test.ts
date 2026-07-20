@@ -194,9 +194,9 @@ describe('AppService', () => {
     const operationPorts = Object.fromEntries(operations.map((operation) => [operation, async () => { calls.push(operation); return { operation } }]))
     const app = new AppService({ dataRoot, operationPorts })
     const inputs: Record<string, unknown> = {
-      batchStart: { pileIds: ['00000000000001'] }, batchStop: { pileIds: ['00000000000001'] }, scenarioApply: { pileId: '00000000000001', scenarioId: 'scenario' },
+      batchStart: { pileIds: ['00000000000001'] }, batchStop: { pileIds: ['00000000000001'] }, scenarioApply: { pileId: '00000000000001', gunId: '01', pileType: 'DC', scenarioId: 'scenario', scope: 'current-gun' },
       pauseScenario: { pileId: '00000000000001' }, resumeScenario: { pileId: '00000000000001' }, nextStage: { pileId: '00000000000001', gunId: '01' },
-      injectFault: { pileId: '00000000000001', gunId: '01', fault: 'fault' }, manualResend: { orderId: 'order' }, orderQuery: { orderId: 'order' },
+      injectFault: { scope: { kind: 'CURRENT_GUN', target: { pileId: '00000000000001', gunId: '01', pileType: 'DC' } }, fault: { type: 'CRC_CORRUPTION' } }, manualResend: { orderId: 'order' }, orderQuery: { orderId: 'order' },
       effectiveBillingQuery: { pileId: '00000000000001' }, platformQuery: { pileId: '00000000000001' }, billingPresetImport: { kind: 'billing-presets', format: 'json' },
     }
     for (const operation of operations) expect((await app.execute(operation, inputs[operation])).ok).toBe(true)

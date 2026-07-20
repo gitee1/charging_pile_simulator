@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { injectFaultCommandSchema } from '../core/domain/scenario-fault'
 
 export const CONTRACT_VERSION = 'v1' as const
 const id = z.string().trim().min(1).max(128).refine((v) => !/^(?:[A-Za-z]:|[\\/]|\.\.?$)|[\\/]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(v), 'path-like value is not allowed')
@@ -45,11 +46,14 @@ export const scenarioListRequestSchema = z.object({ pileId: pileId.optional(), p
 export const scenarioSaveRequestSchema = z.object({ scenarioId: id.optional(), scenario: z.record(z.string(), z.unknown()) }).strict()
 export const scenarioLoadRequestSchema = z.object({ scenarioId: id }).strict()
 export const scenarioDeleteRequestSchema = z.object({ scenarioId: id }).strict()
-export const scenarioApplyRequestSchema = z.object({ pileId, scenarioId: id }).strict()
+export const scenarioApplyRequestSchema = z.object({ pileId, gunId, pileType: z.enum(['AC', 'DC']), scenarioId: id, scope: z.enum(['current-gun', 'all-same-type']) }).strict()
 export const pauseScenarioRequestSchema = z.object({ pileId }).strict()
 export const resumeScenarioRequestSchema = z.object({ pileId }).strict()
 export const nextStageRequestSchema = z.object({ pileId, gunId }).strict()
-export const injectFaultRequestSchema = z.object({ pileId, gunId, fault: id, parameters: z.record(z.string(), z.unknown()).optional() }).strict()
+export const injectFaultRequestSchema = injectFaultCommandSchema.superRefine(({ scope }, context) => {
+  if (!/^\d{14}$/.test(scope.target.pileId)) context.addIssue({ code: 'custom', path: ['scope', 'target', 'pileId'], message: 'pileId must be 14 digits' })
+  if (!/^\d{2}$/.test(scope.target.gunId)) context.addIssue({ code: 'custom', path: ['scope', 'target', 'gunId'], message: 'gunId must be 2 digits' })
+})
 export const billingPresetListRequestSchema = list
 export const billingPresetCreateRequestSchema = z.object({ preset: z.record(z.string(), z.unknown()) }).strict()
 export const billingPresetUpdateRequestSchema = z.object({ presetId: id, preset: z.record(z.string(), z.unknown()) }).strict()
