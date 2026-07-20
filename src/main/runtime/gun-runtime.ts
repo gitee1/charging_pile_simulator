@@ -8,6 +8,7 @@ import type { ScenarioProgressSnapshot, ScenarioRuntimeParameters, ScenarioStopC
 import {
   createInitialGunState,
   reduceGun,
+  type AuthAttempt,
   type BillRecord,
   type DcProtocolProfile,
   type GunCommand,
@@ -57,6 +58,7 @@ export interface GunRuntimeOptions {
   readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
   readonly settlementTimeoutMs?: number
   readonly onStartAttemptChanged?: () => void
+  readonly onAuthAttemptChanged?: (attempt: AuthAttempt | undefined) => void
 }
 
 const HARDWARE_OK: HardwareFaults = {
@@ -236,11 +238,13 @@ export class GunRuntime {
     const previousState = this.state
     const previousPhase = this.state.phase
     const hadStartAttempt = this.state.startAttempt !== undefined
+    const previousAuthGeneration = this.state.authAttempt?.generation
     const transactionKey = this.state.startAttempt?.transactionId.toString('hex')
     if (this.state.startAttempt) protocolDate(command.now, this.state.startAttempt.clockOffsetMs, 'effectiveTime')
     const transition = reduceGun(this.state, this.withFinalSnapshot(command))
     this.state = transition.state
     const startAttemptChanged = hadStartAttempt !== (this.state.startAttempt !== undefined)
+    const authAttemptChanged = previousAuthGeneration !== this.state.authAttempt?.generation
     const settlementEffectsStarted = hadStartAttempt && this.state.startAttempt === undefined
     if (settlementEffectsStarted) this.settlementEffectsInFlight += 1
     if (!transactionKey && this.state.startAttempt) {
@@ -275,6 +279,7 @@ export class GunRuntime {
       }
       if (settlementEffectsStarted) this.settlementEffectsInFlight -= 1
       if (startAttemptChanged) this.options.onStartAttemptChanged?.()
+      if (authAttemptChanged) this.options.onAuthAttemptChanged?.(this.state.authAttempt)
     }
     return transition.accepted
   }

@@ -146,8 +146,7 @@ describe('gun isolation', () => {
         physicalCard: Buffer.alloc(8), balance: 1_000n,
       }),
     })
-    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
-    await runtime.enterCharging(gunCode)
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
     scheduler.now += 1_000
     transport.emit('frame', {
       sequence: 3, encryption: 0, type: 0x36,
@@ -206,8 +205,7 @@ describe('gun isolation', () => {
         logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
       }),
     })
-    await vi.waitFor(() => expect(exhaustedRuntime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
-    await exhaustedRuntime.enterCharging(gunCode)
+    await vi.waitFor(() => expect(exhaustedRuntime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
     exhaustedScheduler.now += 1_000
     exhaustedTransport.emit('frame', {
       sequence: 7, encryption: 0, type: 0x36,
@@ -270,8 +268,7 @@ describe('gun isolation', () => {
         physicalCard: Buffer.alloc(8), balance: 1_000_000n,
       }),
     })
-    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
-    expect(await runtime.enterCharging(gunCode)).toBe(true)
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
     transport.armed = true
     transport.emit('frame', {
       sequence: 3, encryption: 0, type: 0x36,

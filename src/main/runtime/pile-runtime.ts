@@ -116,6 +116,7 @@ interface LocalSettingsSnapshot {
 }
 
 type BillTimerPolicy = 'transition-effects' | 'preserve-pending'
+const RETIRED_AUTH_SEQUENCE_LIMIT = 64
 
 export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
@@ -139,7 +140,15 @@ export class PileRuntime {
   private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
   private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
   private readonly scenarioStopTransactions = new Map<GunCode, string>()
-  private readonly pendingAuthorizations = new Map<GunCode, { readonly sequence: number; readonly generation: number }>()
+  private readonly pendingAuthorizations = new Map<GunCode, {
+    readonly sequence: number
+    readonly generation: number
+    readonly connectionEpoch: number
+  }>()
+  private readonly retiredAuthorizationSequences = new Map<GunCode, Map<number, number>>()
+  private readonly rejectedAuthorizationSequences = new Set<GunCode>()
+  private readonly remoteStartFlights = new Map<GunCode, Set<Promise<void>>>()
+  private readonly remoteStopTails = new Map<GunCode, Promise<void>>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -149,6 +158,7 @@ export class PileRuntime {
   private lifecycleTail = Promise.resolve()
   private platformSettingTail = Promise.resolve()
   private lifecycleGeneration = 0
+  private connectionEpoch = 0
   private listenersBound = false
   private readonly usesPostLoginRecovery: boolean
   private onlineRecoveryFlight?: Promise<void>
@@ -161,7 +171,7 @@ export class PileRuntime {
   private pendingLocalSettings?: EffectiveLocalSettings
 
   private readonly onFrameListener = (frame: DecodedFrame): void => {
-    this.trackRuntimeOperation(this.onFrame(frame).catch((error: unknown) => this.logError(error, frame)))
+    this.trackRuntimeOperation(this.scheduleRemoteFrame(frame).catch((error: unknown) => this.logError(error, frame)))
   }
   private readonly onOnlineListener = (): void => {
     const flight = this.trackRuntimeOperation(this.onOnline().catch((error: unknown) => this.logError(error)))
@@ -274,15 +284,33 @@ export class PileRuntime {
         scheduler: this.scheduler,
         settlementTimeoutMs: this.shutdownTimeoutMs,
         onStartAttemptChanged: () => this.onStartAttemptChanged(),
+        onAuthAttemptChanged: (attempt) => {
+          const pending = this.pendingAuthorizations.get(gunCode)
+          if (!attempt || pending?.generation !== attempt.generation ||
+            pending.connectionEpoch !== this.connectionEpoch) {
+            if (pending) this.retireAuthorization(gunCode, pending)
+            else this.pendingAuthorizations.delete(gunCode)
+          }
+        },
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
         send: async (message) => {
           const authorization = message.type === MessageType.PILE_START_REQUEST
             ? this.gun(gunCode).gunState.authAttempt
             : undefined
+          const connectionEpoch = this.connectionEpoch
           const sequence = await this.send(gunCode, message)
-          if (sequence !== undefined && authorization &&
+          if (sequence !== undefined && authorization && connectionEpoch === this.connectionEpoch &&
             this.gun(gunCode).gunState.authAttempt?.generation === authorization.generation) {
-            this.pendingAuthorizations.set(gunCode, { sequence, generation: authorization.generation })
+            if (this.authorizationSequenceRetired(gunCode, sequence)) {
+              this.rejectedAuthorizationSequences.add(gunCode)
+              await this.gun(gunCode).dispatch({
+                type: 'cancelAuthorization', now: this.now(), reason: 'sequence-reused-before-timeout',
+              })
+              return
+            }
+            this.pendingAuthorizations.set(gunCode, {
+              sequence, generation: authorization.generation, connectionEpoch,
+            })
           }
         },
         sendBatch: (messages) => this.sendBatch(gunCode, messages),
@@ -531,7 +559,8 @@ export class PileRuntime {
     if (!this._billingModelValid) return false
     const gun = this.guns.get(gunCode)
     if (!gun) return false
-    return gun.dispatch({
+    this.rejectedAuthorizationSequences.delete(gunCode)
+    const accepted = await gun.dispatch({
       type: 'beginAuthorization',
       now: this.now(),
       method,
@@ -545,6 +574,8 @@ export class PileRuntime {
         vin: typeof credential === 'string' ? credential : '',
       },
     })
+    const sequenceRejected = this.rejectedAuthorizationSequences.delete(gunCode)
+    return accepted && !sequenceRejected
   }
 
   async takeGun(gunCode: GunCode): Promise<boolean> {
@@ -772,12 +803,21 @@ export class PileRuntime {
 
   private onDisconnected(): void {
     this._billingModelValid = false
+    this.connectionEpoch += 1
+    this.pendingAuthorizations.clear()
+    this.retiredAuthorizationSequences.clear()
+    this.rejectedAuthorizationSequences.clear()
     for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()
     const gunsToSettle: GunRuntime[] = []
     for (const gun of this.guns.values()) {
       gun.updateConnected(false)
       gun.stopPeriodic()
+      if (gun.gunState.authAttempt) {
+        void gun.dispatch({
+          type: 'cancelAuthorization', now: this.now(), reason: 'connection-lost',
+        }).catch((error: unknown) => this.logError(error))
+      }
       if (this.options.disconnectPolicy === 'STOP_IMMEDIATELY' && gun.gunState.phase === 'charging') {
         gunsToSettle.push(gun)
       }
@@ -884,8 +924,9 @@ export class PileRuntime {
         const gun = this.matchGun(response.pileCode, response.gunCode)
         const pending = this.pendingAuthorizations.get(response.gunCode)
         const attempt = gun.gunState.authAttempt
-        if (attempt && pending?.sequence === frame.sequence && pending.generation === attempt.generation) {
-          this.pendingAuthorizations.delete(response.gunCode)
+        if (attempt && pending?.sequence === frame.sequence && pending.generation === attempt.generation &&
+          pending.connectionEpoch === this.connectionEpoch) {
+          this.retireAuthorization(response.gunCode, pending)
           const accepted = await gun.dispatch({
             type: 'authorizationResponse', now: this.now(), generation: attempt.generation, response,
           })
@@ -1325,6 +1366,76 @@ export class PileRuntime {
     this.listenersBound = true
   }
 
+  private scheduleRemoteFrame(frame: DecodedFrame): Promise<void> {
+    let gunCode: GunCode
+    try {
+      if (frame.type === MessageType.REMOTE_START_REQUEST) {
+        gunCode = remoteStartRequestCodec.decode(frame.body).gunCode
+      } else if (frame.type === MessageType.REMOTE_STOP_REQUEST) {
+        gunCode = remoteStopRequestCodec.decode(frame.body).gunCode
+      } else {
+        return this.onFrame(frame)
+      }
+    } catch {
+      return this.onFrame(frame)
+    }
+    if (frame.type === MessageType.REMOTE_START_REQUEST) {
+      const stopBarrier = this.remoteStopTails.get(gunCode) ?? Promise.resolve()
+      const flight = stopBarrier.catch(() => undefined).then(() => this.onFrame(frame))
+      const flights = this.remoteStartFlights.get(gunCode) ?? new Set<Promise<void>>()
+      flights.add(flight)
+      this.remoteStartFlights.set(gunCode, flights)
+      void flight.finally(() => {
+        flights.delete(flight)
+        if (flights.size === 0 && this.remoteStartFlights.get(gunCode) === flights)
+          this.remoteStartFlights.delete(gunCode)
+      }).catch(() => undefined)
+      return flight
+    }
+    const priorStop = this.remoteStopTails.get(gunCode) ?? Promise.resolve()
+    const starts = [...(this.remoteStartFlights.get(gunCode) ?? [])]
+    const flight = Promise.all([
+      priorStop.catch(() => undefined),
+      ...starts.map((start) => start.catch(() => undefined)),
+    ]).then(() => this.onFrame(frame))
+    this.remoteStopTails.set(gunCode, flight)
+    void flight.finally(() => {
+      if (this.remoteStopTails.get(gunCode) === flight) this.remoteStopTails.delete(gunCode)
+    }).catch(() => undefined)
+    return flight
+  }
+
+  private authorizationSequenceRetired(gunCode: GunCode, sequence: number): boolean {
+    const retired = this.retiredAuthorizationSequences.get(gunCode)
+    if (!retired) return false
+    const now = this.now()
+    for (const [candidate, expiresAt] of retired) {
+      if (expiresAt <= now) retired.delete(candidate)
+    }
+    if (retired.size === 0) this.retiredAuthorizationSequences.delete(gunCode)
+    return (retired.get(sequence) ?? 0) > now
+  }
+
+  private retireAuthorization(
+    gunCode: GunCode,
+    pending: { readonly sequence: number; readonly generation: number; readonly connectionEpoch: number },
+  ): void {
+    if (this.pendingAuthorizations.get(gunCode) === pending) this.pendingAuthorizations.delete(gunCode)
+    if (pending.connectionEpoch !== this.connectionEpoch) return
+    const retired = this.retiredAuthorizationSequences.get(gunCode) ?? new Map<number, number>()
+    const now = this.now()
+    for (const [sequence, expiresAt] of retired) {
+      if (expiresAt <= now) retired.delete(sequence)
+    }
+    retired.set(pending.sequence, now + this.gun(gunCode).gunState.authTimeoutMs)
+    while (retired.size > RETIRED_AUTH_SEQUENCE_LIMIT) {
+      const oldest = retired.keys().next().value
+      if (oldest === undefined) break
+      retired.delete(oldest)
+    }
+    this.retiredAuthorizationSequences.set(gunCode, retired)
+  }
+
   private enqueueLifecycle(operation: () => Promise<void>): Promise<void> {
     const current = this.lifecycleTail.catch(() => undefined).then(operation)
     this.lifecycleTail = current.then(() => undefined, () => undefined)
@@ -1363,6 +1474,10 @@ export class PileRuntime {
     for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()
     this.pendingAuthorizations.clear()
+    this.retiredAuthorizationSequences.clear()
+    this.rejectedAuthorizationSequences.clear()
+    this.remoteStartFlights.clear()
+    this.remoteStopTails.clear()
   }
 
   private logError(error: unknown, frame?: DecodedFrame): void {

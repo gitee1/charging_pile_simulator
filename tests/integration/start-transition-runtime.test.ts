@@ -10,6 +10,8 @@ import {
   platformStartResponseCodec,
   remoteStartRequestCodec,
   remoteStartResponseCodec,
+  remoteStopRequestCodec,
+  remoteStopResponseCodec,
   transactionRecordCodec,
   workSettingCodec,
 } from '../../src/core/protocol/messages'
@@ -60,6 +62,23 @@ class DeferredResponseTransport extends EventEmitter implements PileTransport {
   release(): void { this.releaseFirstRemoteResponse() }
 }
 
+class FixedAuthorizationSequenceTransport extends EventEmitter implements PileTransport {
+  readonly active: Array<{ sequence: number; type: number; body: Buffer }> = []
+  readonly responses: Array<{ sequence: number; type: number; body: Buffer }> = []
+  private nextSequence = 100
+
+  async start(): Promise<void> { this.emit('online') }
+  async stop(): Promise<void> {}
+  async writeActive(type: number, body: Buffer): Promise<number> {
+    const sequence = type === MessageType.PILE_START_REQUEST ? 7 : this.nextSequence++
+    this.active.push({ sequence, type, body: Buffer.from(body) })
+    return sequence
+  }
+  async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> {
+    this.responses.push({ sequence, type, body: Buffer.from(body) })
+  }
+}
+
 function remoteRequest(byte: number) {
   return remoteStartRequestCodec.encode({
     transactionId: Buffer.alloc(16, byte), pileCode, gunCode,
@@ -88,6 +107,36 @@ describe('start transition runtime', () => {
     expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting')
     transport.release()
     await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+    await runtime.stop()
+  })
+
+  it('linearizes an immediate remote stop after the accepted start response reaches the peer', async () => {
+    const transport = new DeferredResponseTransport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+
+    transport.emit('frame', {
+      sequence: 100, encryption: 0, type: MessageType.REMOTE_START_REQUEST, body: remoteRequest(1),
+    })
+    await transport.firstRemoteResponseStarted
+    expect(remoteStartResponseCodec.decode(transport.responses.find(({ sequence }) => sequence === 100)!.body))
+      .toMatchObject({ result: 1, failureReason: 0 })
+    transport.emit('frame', {
+      sequence: 102, encryption: 0, type: MessageType.REMOTE_STOP_REQUEST,
+      body: remoteStopRequestCodec.encode({ pileCode, gunCode }),
+    })
+
+    transport.release()
+    await vi.waitFor(() => expect(transport.responses.some(({ sequence }) => sequence === 102)).toBe(true))
+    const stop = transport.responses.find(({ sequence }) => sequence === 102)!
+    expect(remoteStopResponseCodec.decode(stop.body)).toMatchObject({ result: 1, failureReason: 0 })
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle'))
     await runtime.stop()
   })
 
@@ -138,6 +187,94 @@ describe('start transition runtime', () => {
     await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
     await runtime.stop()
   })
+
+  it('rejects an old-session authorization response and safely reuses its sequence after reconnect', async () => {
+    const transport = new FixedAuthorizationSequenceTransport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, 1))).toBe(true)
+
+    transport.emit('recovering', new Error('replace connection'))
+    transport.emit('online')
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.connected).toBe(true))
+    transport.emit('frame', {
+      sequence: 7, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+      body: platformStartResponseCodec.encode({
+        transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+      }),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(runtime.guns.get(gunCode)?.gunState).toMatchObject({ phase: 'idle', startAttempt: undefined })
+
+    transport.emit('frame', {
+      sequence: 8, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, 2))).toBe(true)
+    transport.emit('frame', {
+      sequence: 7, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+      body: platformStartResponseCodec.encode({
+        transactionId: Buffer.alloc(16, 2), pileCode, gunCode,
+        logicalCard: '0000000000000002' as never, balance: 1_000n, result: 1, failureReason: 1,
+      }),
+    })
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+    await runtime.stop()
+  })
+
+  it.each(['work-disabled', 'timeout'] as const)(
+    'rejects same-session authorization sequence ABA after %s cancellation',
+    async (cancellation) => {
+      const transport = new FixedAuthorizationSequenceTransport()
+      const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport })
+      await runtime.start()
+      transport.emit('frame', {
+        sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+      })
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+      await runtime.plugIn(gunCode)
+      expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, 1))).toBe(true)
+      const gun = runtime.guns.get(gunCode)!
+
+      if (cancellation === 'work-disabled') {
+        transport.emit('frame', {
+          sequence: 40, encryption: 0, type: MessageType.WORK_SETTING,
+          body: workSettingCodec.encode({ pileCode, permission: 0, powerPercent: 100 }),
+        })
+        await vi.waitFor(() => expect(gun.gunState.phase).toBe('idle'))
+        transport.emit('frame', {
+          sequence: 41, encryption: 0, type: MessageType.WORK_SETTING,
+          body: workSettingCodec.encode({ pileCode, permission: 1, powerPercent: 100 }),
+        })
+        await vi.waitFor(() => expect(gun.gunState.workAllowed).toBe(true))
+      } else {
+        const timer = gun.gunState.timers['auth-deadline']!
+        await gun.dispatch({ type: 'timerFired', now: timer.dueAt, ...timer })
+        expect(gun.gunState.phase).toBe('idle')
+      }
+
+      expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, 2))).toBe(false)
+      transport.emit('frame', {
+        sequence: 7, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+        body: platformStartResponseCodec.encode({
+          transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }),
+      })
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(gun.gunState).toMatchObject({ phase: 'idle', startAttempt: undefined })
+      await runtime.stop()
+    },
+  )
 
   it.each(['disconnect', 'work-disabled'] as const)(
     'revalidates %s before committing a start whose successful response write was pending',

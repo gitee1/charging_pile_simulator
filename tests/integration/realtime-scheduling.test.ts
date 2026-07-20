@@ -805,8 +805,7 @@ describe('real-time scheduling', () => {
         balance: 100n,
       }),
     })
-    await Promise.resolve()
-    expect(transport.writes.at(-1)).toMatchObject({ sequence: 91, type: 0x33 })
+    await vi.waitFor(() => expect(transport.writes.some(({ sequence, type }) => sequence === 91 && type === 0x33)).toBe(true))
     expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8))).toBe(false)
     expect(await runtime.beginAuthorization(gunCode, 'vin', 'SIMULATOR00000001')).toBe(false)
     expect(transport.writes.filter((entry) => entry.type === 0x31)).toHaveLength(0)
@@ -879,10 +878,10 @@ describe('real-time scheduling', () => {
     })
     await vi.waitFor(() => expect(transport.writes.some(({ type }) => type === 0x33)).toBe(true))
     expect(transport.writes.find(({ type }) => type === 0x33)).toMatchObject({ sequence: 700, active: false })
-    expect(transport.writes.filter(({ active }) => active).length).toBe(activeBeforeStart)
+    expect(transport.writes.filter(({ active }) => active).length).toBe(activeBeforeStart + 1)
+    expect(transport.writes.filter(({ active }) => active).at(-1)?.type).toBe(MessageType.REALTIME_DATA)
 
     now += 1
-    await runtime.enterCharging(gunCode)
     now += 1_000
     const writesBeforeStop = transport.writes.length
     transport.emit('frame', {
@@ -991,8 +990,8 @@ describe('real-time scheduling', () => {
       body: remoteStopRequestCodec.encode({ pileCode, gunCode: createGunCode('02') }),
     })
     await vi.waitFor(() => expect(runtime.protocolEvents.filter(({ direction }) => direction === 'error').length).toBeGreaterThanOrEqual(1))
+    await vi.waitFor(() => expect(transport.writes.some(({ sequence, type }) => sequence === 3 && type === 0x35)).toBe(true))
     const wrongStop = transport.writes.find(({ sequence, type }) => sequence === 3 && type === 0x35)
-    expect(wrongStop).toBeDefined()
     expect(remoteStopResponseCodec.decode(wrongStop!.body)).toMatchObject({
       pileCode, gunCode: createGunCode('02'), result: 0, failureReason: 1,
     })
@@ -1029,7 +1028,7 @@ describe('real-time scheduling', () => {
       }),
     })
     await vi.waitFor(() => expect(transport.writes.some(({ sequence, type }) => sequence === 4 && type === 0x33)).toBe(true))
-    expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting')
+    expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging')
     await runtime.stop()
   })
 

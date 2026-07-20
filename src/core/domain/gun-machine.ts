@@ -263,6 +263,7 @@ export type GunCommand =
       generation: number
       response: PlatformStartResponse
     }
+  | { type: 'cancelAuthorization'; now: number; reason: string }
   | ({ type: 'timerFired'; now: number } & TimerRegistration)
   | { type: 'startupFailed'; now: number; failure: StartupFailure }
   | { type: 'enterCharging'; now: number; expectedTransactionId?: Buffer }
@@ -1472,6 +1473,15 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       if (command.generation !== state.authAttempt?.generation)
         return rejected(state, '鉴权应答代际不匹配')
       return authorizationResponse(state, command.now, command.response)
+    case 'cancelAuthorization':
+      if (!state.authAttempt || state.phase !== 'waiting-for-auth')
+        return rejected(state, '当前未等待鉴权')
+      return accepted(state, {
+        ...state, phase: 'idle', authAttempt: undefined,
+      }, [
+        { type: 'cancel', timer: 'auth-deadline' },
+        { type: 'event', event: { kind: 'authorization-cancelled', at: command.now, detail: command.reason } },
+      ])
     case 'timerFired': {
       const registration = state.timers[command.timer]
       if (
