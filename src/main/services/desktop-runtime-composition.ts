@@ -69,7 +69,7 @@ export class DesktopRuntimeComposition {
       const runtime = this.createRuntime(config)
       this.runtimes.set(pileId, runtime)
       try { await runtime.start() } catch (error) {
-        this.runtimes.delete(pileId)
+        if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
         this.scenarioRuntimes.unregister(runtime)
         await Promise.allSettled([runtime.stop()])
         await Promise.allSettled([this.releaseRunner(runtime)])
@@ -82,18 +82,11 @@ export class DesktopRuntimeComposition {
 
   async batchStop(request: Record<string, unknown>): Promise<{ stopped: string[] }> {
     const pileIds = Array.isArray(request.pileIds) ? request.pileIds.map(String) : []
-    for (const pileId of pileIds) {
-      const runtime = this.runtimes.get(pileId)
-      if (!runtime) continue
-      this.runtimes.delete(pileId)
-      this.scenarioRuntimes.unregister(runtime)
-      const results = await Promise.allSettled([runtime.stop()])
-      results.push(...await Promise.allSettled([this.releaseRunner(runtime)]))
-      const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
-      if (failures.length === 1) throw failures[0]
-      if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
-    }
-    await this.publish()
+    const results = await Promise.allSettled(pileIds.map((pileId) => this.stopRuntime(pileId)))
+    results.push(...await Promise.allSettled([this.publish()]))
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, 'Desktop runtimes failed to stop cleanly')
     return { stopped: pileIds }
   }
 
@@ -104,9 +97,11 @@ export class DesktopRuntimeComposition {
     const runtime = this.runtimes.get(pileId)
     if (!runtime) throw new Error(`Pile is not running: ${pileId}`)
     if (runtime.options.pileType !== pileType) throw new Error('Scenario target pile type does not match the running pile')
+    const gunCode = createGunCode(gunId)
+    if (!runtime.guns.has(gunCode)) throw new Error(`Scenario target gun is not available: ${pileId}/${gunId}`)
     const scenario = await this.scenarios.load(String(request.scenarioId))
     if (!scenario) throw new Error(`Scenario template not found: ${String(request.scenarioId)}`)
-    const target: ScenarioTarget = { pileId, gunId, pileType }
+    const target: ScenarioTarget = { pileId, gunId: gunCode, pileType }
     const runner = this.runners.get(pileId)
     if (!runner) throw new Error(`Scenario runner is not available: ${pileId}`)
     const scope: ScenarioScope = request.scope === 'all-same-type'
@@ -171,13 +166,28 @@ export class DesktopRuntimeComposition {
 
   private async releaseRunner(runtime: PileRuntime): Promise<void> {
     const pileId = runtime.options.pileCode
-    const runner = this.runners.get(pileId)
-    this.runners.delete(pileId)
+    const currentRuntime = this.runtimes.get(pileId)
+    const runner = runtime.options.scenarioController
     if (!runner) return
+    const currentRunner = this.runners.get(pileId)
+    if (currentRuntime && currentRuntime !== runtime && currentRunner === runner) return
+    if (currentRunner === runner) this.runners.delete(pileId)
     runner.unregisterTargets(runtime.options.gunCodes.map((gunId) => ({ pileId, gunId, pileType: runtime.options.pileType })))
     if ([...this.runners.values()].includes(runner)) return
-    this.runnersByType.delete(runtime.options.pileType)
+    if (this.runnersByType.get(runtime.options.pileType) === runner) this.runnersByType.delete(runtime.options.pileType)
     await runner.close()
+  }
+
+  private async stopRuntime(pileId: string): Promise<void> {
+    const runtime = this.runtimes.get(pileId)
+    if (!runtime) return
+    if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
+    this.scenarioRuntimes.unregister(runtime)
+    const results = await Promise.allSettled([runtime.stop()])
+    results.push(...await Promise.allSettled([this.releaseRunner(runtime)]))
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
   }
 
   private async publish(): Promise<void> { await this.options.publish?.(await this.snapshot()) }

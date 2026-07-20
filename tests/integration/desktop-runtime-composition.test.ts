@@ -136,4 +136,98 @@ describe('desktop runtime composition', () => {
       await composition.close(); await platform.close()
     }
   })
+
+  it('rejects a current-gun scenario target that is absent from the selected runtime', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-invalid-scenario-target-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    await repository.create({ pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'desktop-ac' })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    try {
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+      const scenario = { ...baseline, id: 'desktop-ac', voltageV: '610.0' }
+      expect((await app.execute('scenarioSave', { scenarioId: scenario.id, scenario })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: ['10000000000001'] })).ok).toBe(true)
+      const internals = composition as unknown as CompositionInternals
+      const runner = internals.runners.get('10000000000001')!
+
+      const rejected = await app.execute('scenarioApply', {
+        pileId: '10000000000001', gunId: '99', pileType: 'AC', scenarioId: scenario.id, scope: 'current-gun',
+      })
+
+      expect(rejected).toMatchObject({ ok: false })
+      expect(() => runner.snapshot({ pileId: '10000000000001', gunId: '99', pileType: 'AC' })).toThrow(/not running/i)
+      const gun = [...internals.runtimes.get('10000000000001')!.guns.values()][0] as unknown as { liveScenario?: unknown }
+      expect(gun.liveScenario).toBeUndefined()
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
+  it('keeps a replacement runtime registered when start overlaps the previous stop', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-runtime-replacement-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    await repository.create({ pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'desktop-ac' })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    let oldRuntime: PileRuntime | undefined
+    let stop: ReturnType<typeof vi.spyOn> | undefined
+    try {
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+      expect((await app.execute('scenarioSave', { scenarioId: 'desktop-ac', scenario: { ...baseline, id: 'desktop-ac' } })).ok).toBe(true)
+      await composition.batchStart({ pileIds: ['10000000000001'] })
+      oldRuntime = (composition as unknown as CompositionInternals).runtimes.get('10000000000001')!
+      let releaseStop!: () => void
+      const deferredStop = new Promise<void>((resolve) => { releaseStop = resolve })
+      stop = vi.spyOn(oldRuntime, 'stop').mockReturnValueOnce(deferredStop)
+
+      const stopping = composition.batchStop({ pileIds: ['10000000000001'] })
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce())
+      const starting = composition.batchStart({ pileIds: ['10000000000001'] })
+      await vi.waitFor(() => expect((composition as unknown as CompositionInternals).runtimes.get('10000000000001')).not.toBe(oldRuntime))
+      releaseStop()
+      await stopping
+      await starting
+
+      const internals = composition as unknown as CompositionInternals
+      expect(internals.runtimes.get('10000000000001')).not.toBe(oldRuntime)
+      expect(internals.runners.has('10000000000001')).toBe(true)
+      await expect(composition.scenarioApply({ pileId: '10000000000001', gunId: '01', pileType: 'AC', scenarioId: 'desktop-ac', scope: 'current-gun' })).resolves.toMatchObject({ scenarioId: 'desktop-ac' })
+    } finally {
+      stop?.mockRestore()
+      await oldRuntime?.stop().catch(() => undefined)
+      await composition.close(); await app.close(); await platform.close()
+    }
+  })
+
+  it('attempts every requested runtime cleanup before reporting batch stop failures', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-batch-stop-cleanup-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    const config = (pileCode: string) => ({ pileCode, pileType: 'AC' as const, ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM' as const, simNumber: '', carrier: 'OTHER' as const, host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING' as const, unpluggedStartPolicy: 'V16_WAIT_60_SECONDS' as const, billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES' as const, defaultScenarioId: 'normal' })
+    await repository.create(config('10000000000001')); await repository.create(config('10000000000002'))
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    let first: PileRuntime | undefined
+    let firstStop: ReturnType<typeof vi.spyOn> | undefined
+    try {
+      await composition.batchStart({ pileIds: ['10000000000001', '10000000000002'] })
+      const internals = composition as unknown as CompositionInternals
+      first = internals.runtimes.get('10000000000001')!
+      const second = internals.runtimes.get('10000000000002')!
+      firstStop = vi.spyOn(first, 'stop').mockRejectedValueOnce(new Error('first stop failed'))
+      const secondStop = vi.spyOn(second, 'stop')
+
+      await expect(composition.batchStop({ pileIds: ['10000000000001', '10000000000002'] })).rejects.toThrow('first stop failed')
+
+      expect(secondStop).toHaveBeenCalledOnce()
+      expect(internals.runtimes.has('10000000000001')).toBe(false)
+      expect(internals.runtimes.has('10000000000002')).toBe(false)
+      expect(internals.runners.has('10000000000001')).toBe(false)
+      expect(internals.runners.has('10000000000002')).toBe(false)
+    } finally {
+      firstStop?.mockRestore()
+      await first?.stop().catch(() => undefined)
+      await composition.close(); await platform.close()
+    }
+  })
 })
