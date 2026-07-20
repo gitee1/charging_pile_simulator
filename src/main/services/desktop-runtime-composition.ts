@@ -1,7 +1,11 @@
 import type { PileConfig } from '../../core/domain/models'
+import type { ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
 import { createGunCode, createPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
+import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
 import { PileRuntime } from '../runtime/pile-runtime'
+import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
+import { ScenarioRunner } from '../runtime/scenario-runner'
 import { RuntimeCommandService, type RuntimeCommandPorts } from './runtime-command-service'
 
 const billingModel = {
@@ -20,15 +24,26 @@ export interface DesktopRuntimeCompositionOptions {
 
 export class DesktopRuntimeComposition {
   private readonly configurations: ConfigurationRepository
+  private readonly scenarios: JsonScenarioTemplateStore
+  private readonly scenarioRuntimes = new ScenarioRuntimeRegistry()
   private readonly runtimes = new Map<string, PileRuntime>()
+  private readonly runners = new Map<string, ScenarioRunner>()
   private closeFlight?: Promise<void>
   readonly commandService: RuntimeCommandService
 
   constructor(private readonly options: DesktopRuntimeCompositionOptions) {
     this.configurations = new ConfigurationRepository({ dataRoot: options.dataRoot })
+    this.scenarios = new JsonScenarioTemplateStore(options.dataRoot)
     const ports: RuntimeCommandPorts = {
       runtimeLookup: { getPile: (pileCode) => this.runtimes.get(pileCode) },
-      scenarioLookup: { getRunner: () => undefined, getMetadata: () => undefined },
+      scenarioLookup: {
+        getRunner: (pileCode) => this.runners.get(pileCode),
+        getMetadata: (pileCode, gunCode) => {
+          const runtime = this.runtimes.get(pileCode)
+          const scenario = this.runners.get(pileCode)?.scenarioFor({ pileId: pileCode, gunId: gunCode, pileType: runtime?.options.pileType ?? 'AC' })
+          return runtime && scenario ? { mode: scenario.mode, pileType: runtime.options.pileType } : undefined
+        },
+      },
     }
     this.commandService = new PublishingRuntimeCommandService(ports, () => this.publish())
   }
@@ -36,6 +51,7 @@ export class DesktopRuntimeComposition {
   readonly operationPorts = {
     batchStart: (request: Record<string, unknown>) => this.batchStart(request),
     batchStop: (request: Record<string, unknown>) => this.batchStop(request),
+    scenarioApply: (request: Record<string, unknown>) => this.scenarioApply(request),
     platformQuery: (request: Record<string, unknown>) => this.platformQuery(request),
     effectiveBillingQuery: (request: Record<string, unknown>) => this.effectiveBillingQuery(request),
     orderQuery: (request: Record<string, unknown>) => ({ orderId: String(request.orderId), status: 'pending', modelCode: '0001', clockOffsetMs: 0, retryCount: 0 }),
@@ -51,7 +67,14 @@ export class DesktopRuntimeComposition {
       if (!config) throw new Error(`Pile not found: ${pileId}`)
       const runtime = this.createRuntime(config)
       this.runtimes.set(pileId, runtime)
-      try { await runtime.start() } catch (error) { this.runtimes.delete(pileId); await runtime.stop().catch(() => undefined); throw error }
+      try { await runtime.start() } catch (error) {
+        this.runtimes.delete(pileId)
+        this.scenarioRuntimes.unregister(runtime)
+        const runner = this.runners.get(pileId)
+        this.runners.delete(pileId)
+        await Promise.allSettled([runtime.stop(), runner?.close()])
+        throw error
+      }
     }
     await this.publish()
     return { started: pileIds }
@@ -59,9 +82,54 @@ export class DesktopRuntimeComposition {
 
   async batchStop(request: Record<string, unknown>): Promise<{ stopped: string[] }> {
     const pileIds = Array.isArray(request.pileIds) ? request.pileIds.map(String) : []
-    for (const pileId of pileIds) { const runtime = this.runtimes.get(pileId); if (!runtime) continue; this.runtimes.delete(pileId); await runtime.stop() }
+    for (const pileId of pileIds) {
+      const runtime = this.runtimes.get(pileId)
+      if (!runtime) continue
+      this.runtimes.delete(pileId)
+      this.scenarioRuntimes.unregister(runtime)
+      const runner = this.runners.get(pileId)
+      this.runners.delete(pileId)
+      await runtime.stop()
+      await runner?.close()
+    }
     await this.publish()
     return { stopped: pileIds }
+  }
+
+  async scenarioApply(request: Record<string, unknown>): Promise<{ scenarioId: string; appliedTargets: ScenarioTarget[] }> {
+    const pileId = String(request.pileId)
+    const gunId = String(request.gunId)
+    const pileType = request.pileType === 'DC' ? 'DC' : 'AC'
+    const runtime = this.runtimes.get(pileId)
+    if (!runtime) throw new Error(`Pile is not running: ${pileId}`)
+    if (runtime.options.pileType !== pileType) throw new Error('Scenario target pile type does not match the running pile')
+    const scenario = await this.scenarios.load(String(request.scenarioId))
+    if (!scenario) throw new Error(`Scenario template not found: ${String(request.scenarioId)}`)
+    const target: ScenarioTarget = { pileId, gunId, pileType }
+    const entries = request.scope === 'all-same-type'
+      ? [...this.runners.entries()].filter(([candidate]) => this.runtimes.get(candidate)?.options.pileType === pileType)
+      : [[pileId, this.runners.get(pileId)] as const]
+    const appliedTargets: ScenarioTarget[] = []
+    for (const [candidate, runner] of entries) {
+      if (!runner) throw new Error(`Scenario runner is not available: ${candidate}`)
+      const candidateRuntime = this.runtimes.get(candidate)
+      if (!candidateRuntime) continue
+      const candidateTarget: ScenarioTarget = candidate === pileId
+        ? target
+        : { pileId: candidate, gunId: String(candidateRuntime.options.gunCodes[0]), pileType }
+      const scope: ScenarioScope = request.scope === 'all-same-type'
+        ? { kind: 'ALL_SAME_TYPE', target: candidateTarget }
+        : { kind: 'CURRENT_GUN', target: candidateTarget }
+      runner.applyScenario(scenario, scope)
+      for (const affected of runner.resolveScope(scope)) {
+        let shouldStart: boolean
+        try { shouldStart = runner.snapshot(affected).stopped } catch { shouldStart = true }
+        if (shouldStart) await runner.start({ kind: 'CURRENT_GUN', target: affected })
+        appliedTargets.push(affected)
+      }
+    }
+    await this.publish()
+    return { scenarioId: scenario.id, appliedTargets }
   }
 
   platformQuery(request: Record<string, unknown>): Record<string, unknown> {
@@ -81,12 +149,27 @@ export class DesktopRuntimeComposition {
 
   close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight
-    this.closeFlight = Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.stop())).then((results) => { this.runtimes.clear(); const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason); if (failures.length) throw new AggregateError(failures, 'Desktop runtimes failed to close') })
+    for (const runtime of this.runtimes.values()) this.scenarioRuntimes.unregister(runtime)
+    this.closeFlight = Promise.allSettled([
+      ...[...this.runtimes.values()].map((runtime) => runtime.stop()),
+      ...[...this.runners.values()].map((runner) => runner.close()),
+    ]).then((results) => {
+      this.runtimes.clear()
+      this.runners.clear()
+      const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
+      if (failures.length) throw new AggregateError(failures, 'Desktop runtimes failed to close')
+    })
     return this.closeFlight
   }
 
   private createRuntime(config: PileConfig): PileRuntime {
-    return new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes: Array.from({ length: config.gunCount }, (_, index) => createGunCode(String(index + 1).padStart(2, '0'))), billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy })
+    const gunCodes = Array.from({ length: config.gunCount }, (_, index) => createGunCode(String(index + 1).padStart(2, '0')))
+    const targets = gunCodes.map((gunId) => ({ pileId: config.pileCode, gunId, pileType: config.pileType }))
+    const runner = new ScenarioRunner({ targets, mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner })
+    this.runners.set(config.pileCode, runner)
+    this.scenarioRuntimes.register(runtime)
+    return runtime
   }
 
   private async publish(): Promise<void> { await this.options.publish?.(await this.snapshot()) }
