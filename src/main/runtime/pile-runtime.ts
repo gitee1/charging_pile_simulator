@@ -836,19 +836,29 @@ export class PileRuntime {
           })
           return
         }
-        await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
+        const accepted = await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
         const failure = this.takeScenarioStartFailure(request.gunCode)
         if (failure) await gun.dispatch({
           type: 'startupFailed', now: this.now(),
           failure: failure.reason === 'number-mismatch' ? 'other' : (failure.reason ?? 'device-fault'),
         })
+        if (accepted && !failure && gun.gunState.phase === 'starting') {
+          await gun.dispatch({ type: 'enterCharging', now: this.now() })
+        }
         return
       }
       if (frame.type === MessageType.PLATFORM_START_RESPONSE) {
         const response = platformStartResponseCodec.decode(frame.body)
         const gun = this.matchGun(response.pileCode, response.gunCode)
         const attempt = gun.gunState.authAttempt
-        if (attempt) await gun.dispatch({ type: 'authorizationResponse', now: this.now(), generation: attempt.generation, response })
+        if (attempt) {
+          const accepted = await gun.dispatch({
+            type: 'authorizationResponse', now: this.now(), generation: attempt.generation, response,
+          })
+          if (accepted && gun.gunState.phase === 'starting') {
+            await gun.dispatch({ type: 'enterCharging', now: this.now() })
+          }
+        }
         return
       }
       if (frame.type === MessageType.REMOTE_STOP_REQUEST) {

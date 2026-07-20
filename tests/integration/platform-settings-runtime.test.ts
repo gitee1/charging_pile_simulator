@@ -152,6 +152,32 @@ describe('platform setting runtime', () => {
     await runtime.stop()
   })
 
+  it.each(['card', 'vin'] as const)('enters charging after a successful %s authorization response', async (method) => {
+    const transport = new Transport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    await expect(runtime.beginAuthorization(gunCode, method,
+      method === 'card' ? Buffer.alloc(8, 1) : 'SIMULATOR00000001')).resolves.toBe(true)
+
+    transport.emit('frame', {
+      sequence: 32, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+      body: platformStartResponseCodec.encode({
+        transactionId: Buffer.alloc(16, 4), pileCode, gunCode,
+        logicalCard: '0000000000000004' as never, balance: 1_000n, result: 1, failureReason: 1,
+      }),
+    })
+
+    await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+    expect(await runtime.localStop(gunCode)).toBe(true)
+    await runtime.stop()
+  })
+
   it('locks model and combined clock on the active order and applies platform changes to the next order', async () => {
     const transport = new Transport()
     const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now: () => BASE })

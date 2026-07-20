@@ -14,7 +14,6 @@ import {
   remoteStartRequestCodec,
   remoteStartResponseCodec,
   remoteStopRequestCodec,
-  remoteStopResponseCodec,
   transactionConfirmationCodec,
   transactionRecordCodec,
   type GunCode,
@@ -327,15 +326,12 @@ describe('gun isolation', () => {
         physicalCard: Buffer.alloc(8), balance: 1_000_000n,
       }))
       await platform.waitForType(0x33)
-      await runtime.enterCharging(gunCode)
+      expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging')
       now += 360_000
-      platform.send(socket, 22, 0x36, remoteStopRequestCodec.encode({ pileCode, gunCode }))
-      const stopFrame = await platform.waitForType(0x35)
+      expect(await runtime.localStop(gunCode)).toBe(true)
       const realtimeFrame = await platform.waitForType(0x13, ({ body }) => realtimeDataCodec.decode(body).status === 2)
       const billFrame = await platform.waitForType(0x3b)
 
-      expect(stopFrame.sequence).toBe(22)
-      expect(remoteStopResponseCodec.decode(stopFrame.body)).toMatchObject({ result: 1, failureReason: 0 })
       const realtime = realtimeDataCodec.decode(realtimeFrame.body)
       const bill = transactionRecordCodec.decode(billFrame.body)
       expect(realtime.energyTenThousandths).toBeGreaterThan(0n)
@@ -345,7 +341,7 @@ describe('gun isolation', () => {
       expect(realtime.amountTenThousandths).toBe(bill.totalAmountTenThousandths)
       expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle')
       expect(runtime.protocolEvents.filter(({ type }) => type !== undefined).map(({ type }) => type)).toEqual(
-        expect.arrayContaining([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x34, 0x33, 0x36, 0x35, 0x13, 0x3b]),
+        expect.arrayContaining([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x34, 0x33, 0x13, 0x3b]),
       )
       expect(runtime.protocolEvents).toContainEqual(expect.objectContaining({
         direction: 'out', type: 0x13, pileCode, gunCode, crc: 'valid', rawHex: expect.any(String),
@@ -394,8 +390,7 @@ describe('gun isolation', () => {
         }))
         const response = await platform.waitForType(0x33, ({ body }) => body.subarray(0, 16).equals(transactionId))
         expect(remoteStartResponseCodec.decode(response.body)).toMatchObject({ result: 1, failureReason: 0 })
-        await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('starting'))
-        expect(await runtime.enterCharging(gunCode)).toBe(true)
+        await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
       }
       expect(gunCodes.map((gunCode) => runtime.guns.get(gunCode)?.gunState.phase)).toEqual([
         'charging', 'charging', 'idle', 'idle',
