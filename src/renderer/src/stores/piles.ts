@@ -151,8 +151,10 @@ export function createPilesStore(api: PileApi = rendererApi(), globalSelection: 
     loggedInCount: computed(() => state.piles.filter((pile) => pile.loggedIn).length),
     get createDisabledReason() { return state.piles.length >= 10 ? '最多可配置 10 台充电桩' : '' },
     get copyDisabledReason() { return state.piles.length >= 10 ? '最多可配置 10 台充电桩，无法复制' : '' },
-    get batchStartDisabledReason() { const excluded = state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status !== 'STOPPED').length; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : excluded ? `已自动排除 ${excluded} 台非停止状态充电桩` : '' },
-    get batchStopDisabledReason() { const excluded = state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status === 'STOPPED').length; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : excluded ? `已自动排除 ${excluded} 台已停止充电桩` : '' },
+    get batchStartEligibleCount() { return state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status === 'STOPPED').length },
+    get batchStopEligibleCount() { return state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status !== 'STOPPED').length },
+    get batchStartDisabledReason() { const excluded = state.selectedPileCodes.length - this.batchStartEligibleCount; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : this.batchStartEligibleCount === 0 ? '所选充电桩均非停止状态' : excluded ? `已自动排除 ${excluded} 台非停止状态充电桩` : '' },
+    get batchStopDisabledReason() { const excluded = state.selectedPileCodes.length - this.batchStopEligibleCount; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : this.batchStopEligibleCount === 0 ? '所选充电桩均已停止' : excluded ? `已自动排除 ${excluded} 台已停止充电桩` : '' },
     deleteDisabledReason(pile: PileSnapshot) { return pile.status === 'STOPPED' ? '' : '请先停止充电桩再删除' },
     identityDisabledReason(pile: PileSnapshot | null) { return pile && pile.status !== 'STOPPED' ? '运行中的充电桩不可修改桩号、类型、枪数和协议版本' : '' },
     consumeSnapshot,
@@ -168,7 +170,7 @@ export function createPilesStore(api: PileApi = rendererApi(), globalSelection: 
     batchStop(pileCodes: readonly string[]) { return call('batchStop', { pileIds: [...pileCodes] }) },
     batchStartSelected() { return call('batchStart', { pileIds: state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status === 'STOPPED') }) },
     batchStopSelected() { return call('batchStop', { pileIds: state.selectedPileCodes.filter((code) => state.piles.find((pile) => pile.pileCode === code)?.status !== 'STOPPED') }) },
-    importConfiguration(format: 'json' | 'csv') { return call(format === 'json' ? 'configurationImportJson' : 'configurationImportCsv', { kind: 'configuration', format } as never) },
+    importConfiguration(format: 'json' | 'csv', confirm = false) { return call(format === 'json' ? 'configurationImportJson' : 'configurationImportCsv', { kind: 'configuration', format, ...(confirm ? { confirm: true } : {}) } as never) },
     exportConfiguration(redactSensitive = true) { return call('configurationExport', { kind: 'configuration', redactSensitive }, false) },
   }
 }

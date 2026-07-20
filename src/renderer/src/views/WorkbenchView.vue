@@ -17,11 +17,11 @@ const openCreate = () => router?.push('/piles')
 async function importConfiguration(format: 'json' | 'csv') {
   const result = await store.importConfiguration(format)
   if (store.error.includes('桩号已存在')) {
-    try { await ElMessageBox.confirm('检测到重复桩号，确认后使用已选内容覆盖。是否继续？', '重复桩号确认', { confirmButtonText: '继续导入', cancelButtonText: '取消', type: 'warning' }); await store.importConfiguration(format) } catch { feedback.value = '已取消重复桩号确认'; return }
+    try { await ElMessageBox.confirm('检测到重复桩号，确认后使用已选内容覆盖。是否继续？', '重复桩号确认', { confirmButtonText: '继续导入', cancelButtonText: '取消', type: 'warning' }); await store.importConfiguration(format, true) } catch { feedback.value = '已取消重复桩号确认'; return }
   }
   feedback.value = result && typeof result === 'object' && 'canceled' in result && result.canceled ? '已取消导入' : store.error || '配置导入成功，已刷新最新快照'
 }
-async function exportConfiguration() { const result = await store.exportConfiguration(true); feedback.value = result && typeof result === 'object' && 'canceled' in result && result.canceled ? '已取消导出' : store.error || '配置导出成功' }
+async function exportConfiguration() { const result = await store.exportConfiguration(true); const canceled = result === false || (result && typeof result === 'object' && 'canceled' in result && result.canceled); feedback.value = canceled ? '已取消导出' : store.error || '配置导出成功' }
 </script>
 
 <template>

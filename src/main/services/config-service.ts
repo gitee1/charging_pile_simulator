@@ -24,9 +24,9 @@ export class ConfigService {
     private readonly scenarios?: ScenarioTemplateStore,
   ) {}
 
-  async importConfiguration(format: 'json' | 'csv'): Promise<ConfigurationImportResult> {
+  async importConfiguration(format: 'json' | 'csv', confirm = false): Promise<ConfigurationImportResult> {
     if (!this.files) throw new Error('Approved configuration file port is unavailable')
-    if (this.pendingImport?.format === format) {
+    if (confirm && this.pendingImport?.format === format) {
       const pending = this.pendingImport
       this.pendingImport = undefined
       return { canceled: false, piles: await this.applyImport(pending.value) }

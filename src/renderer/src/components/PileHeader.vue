@@ -49,13 +49,13 @@ const emit = defineEmits<{ create: []; import: [format: 'json' | 'csv']; export:
       </ElButtonGroup>
       <ElTooltip :content="store.batchStartDisabledReason || '启动所有已勾选的停止桩'">
         <span><ElButton
-          :disabled="store.selectedPileCodes.length === 0"
+          :disabled="store.batchStartEligibleCount === 0"
           @click="store.batchStartSelected()"
         ><Play :size="16" />批量启动</ElButton></span>
       </ElTooltip>
       <ElTooltip :content="store.batchStopDisabledReason || '停止所有已勾选的运行桩'">
         <span><ElButton
-          :disabled="store.selectedPileCodes.length === 0"
+          :disabled="store.batchStopEligibleCount === 0"
           @click="store.batchStopSelected()"
         ><Square :size="16" />批量停止</ElButton></span>
       </ElTooltip>

@@ -39,6 +39,17 @@ describe('renderer shell', () => {
     expect(wrapper.find('[data-testid="workbench-feedback"]').text()).toContain('已取消导入')
   })
 
+  it('shows canceled feedback when the real configuration export result is false', async () => {
+    resetPilesStoreForTests()
+    window.ykc = {
+      getSnapshot: vi.fn(async () => ({ contractVersion: 'v1', operation: 'getSnapshot', ok: true, value: { revision: 1, piles: [] } })),
+      configurationExport: vi.fn(async () => ({ contractVersion: 'v1', operation: 'configurationExport', ok: true, value: false })),
+    } as never
+    const wrapper = mount(WorkbenchView)
+    await wrapper.find('[aria-label="导出配置"]').trigger('click')
+    expect(wrapper.find('[data-testid="workbench-feedback"]').text()).toContain('已取消导出')
+  })
+
   it('restores the workbench route and declares a minimum desktop width', () => {
     expect(router.getRoutes().some((route) => route.path === '/' && route.redirect === '/workbench')).toBe(true)
     expect(router.resolve('/workbench').meta.label).toBe('工作台')

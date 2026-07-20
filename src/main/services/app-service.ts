@@ -213,8 +213,8 @@ export class AppService {
       case 'pileCopy': return this.configurations.copy(String(request.pileId), request.name as string)
       case 'pileUpdate': return this.configurations.update(String(request.pileId), request.config as Partial<PileInput>)
       case 'pileDelete': return this.configurations.delete(String(request.pileId))
-      case 'configurationImportJson': return this.configService.importConfiguration('json')
-      case 'configurationImportCsv': return this.configService.importConfiguration('csv')
+      case 'configurationImportJson': return this.configService.importConfiguration('json', request.confirm === true)
+      case 'configurationImportCsv': return this.configService.importConfiguration('csv', request.confirm === true)
       case 'configurationExport': return this.configService.exportConfiguration()
       case 'testBundleExport':
       case 'approvedBundleExport':

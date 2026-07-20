@@ -95,14 +95,14 @@ async function importConfiguration(format: 'json' | 'csv') {
   if (store.error.includes('桩号已存在')) {
     try {
       await ElMessageBox.confirm('导入内容包含重复桩号，确认后将由配置服务处理替换。是否继续？', '重复桩号确认', { type: 'warning', confirmButtonText: '继续导入', cancelButtonText: '取消' })
-      await store.importConfiguration(format)
+      await store.importConfiguration(format, true)
     } catch { /* canceled */ }
   }
 }
 
 async function exportConfiguration() {
   const result = await store.exportConfiguration(true)
-  if (result && typeof result === 'object' && 'canceled' in result && result.canceled) ElMessage.info('已取消导出')
+  if (result === false || (result && typeof result === 'object' && 'canceled' in result && result.canceled)) ElMessage.info('已取消导出')
 }
 </script>
 

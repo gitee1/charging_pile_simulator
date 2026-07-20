@@ -3,6 +3,7 @@ import ElementPlus from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 
 import PileSidebar from '../../src/renderer/src/components/PileSidebar.vue'
+import PileHeader from '../../src/renderer/src/components/PileHeader.vue'
 import { createPilesStore } from '../../src/renderer/src/stores/piles'
 
 const success = (operation: string, value: unknown) => ({ contractVersion: 'v1', operation, ok: true as const, value })
@@ -65,5 +66,18 @@ describe('pile management sidebar', () => {
     expect(store.batchStartDisabledReason).toBe('已自动排除 1 台非停止状态充电桩')
     await store.batchStartSelected()
     expect(api.batchStart).toHaveBeenCalledWith({ pileIds: ['10000000000001', '20000000000002'] })
+  })
+
+  it('disables batch actions when none of the selected piles are eligible', async () => {
+    const api = { batchStart: vi.fn(async () => success('batchStart', {})) }
+    const store = createPilesStore(api as never)
+    store.consumeSnapshot({ revision: 1, piles: [{ pileCode: '10000000000001', status: 'RUNNING' }] })
+    store.togglePileSelection('10000000000001', true)
+    const wrapper = mount(PileHeader, { props: { store }, global: { plugins: [ElementPlus] } })
+    const button = wrapper.findAll('button').find((candidate) => candidate.text().includes('批量启动'))
+    expect(button?.attributes('disabled')).toBeDefined()
+    await button?.trigger('click')
+    expect(api.batchStart).not.toHaveBeenCalled()
+    expect(store.batchStartDisabledReason).toBe('所选充电桩均非停止状态')
   })
 })

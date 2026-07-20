@@ -44,8 +44,22 @@ describe('AppService', () => {
     const app = new AppService({ dataRoot, approvedFilePort: { requestContent, requestDestination: async () => null } })
     await app.execute('pileCreate', { config: pile('00000000000008') })
     await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: false, error: { code: 'IMPORT_CONFIRMATION_REQUIRED' } })
-    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: true })
+    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json', confirm: true })).resolves.toMatchObject({ ok: true })
     expect(requestContent).toHaveBeenCalledTimes(1)
+    await app.close()
+  })
+
+  it('opens a fresh picker after duplicate import confirmation is canceled', async () => {
+    const dataRoot = await root()
+    const duplicate = JSON.stringify({ schemaVersion: 1, piles: [pile('00000000000008')], scenarios: [], rateSettings: [] })
+    const fresh = JSON.stringify({ schemaVersion: 1, piles: [pile('00000000000009')], scenarios: [], rateSettings: [] })
+    const requestContent = vi.fn().mockResolvedValueOnce({ content: duplicate }).mockResolvedValueOnce({ content: fresh })
+    const app = new AppService({ dataRoot, approvedFilePort: { requestContent, requestDestination: async () => null } })
+    await app.execute('pileCreate', { config: pile('00000000000008') })
+    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: false, error: { code: 'IMPORT_CONFIRMATION_REQUIRED' } })
+    await expect(app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).resolves.toMatchObject({ ok: true })
+    expect(requestContent).toHaveBeenCalledTimes(2)
+    expect(valueOf(await app.execute('pileList', { pageSize: 10 }))).toEqual([expect.objectContaining({ pileCode: '00000000000009' })])
     await app.close()
   })
 

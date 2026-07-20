@@ -49,6 +49,7 @@ describe('typed IPC contract', () => {
   it('keeps import and export requests path-free', () => {
     expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json', path: 'x.json' })).toMatchObject({ ok: false })
     expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json' })).toMatchObject({ ok: true })
+    expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json', confirm: true })).toMatchObject({ ok: true, value: { confirm: true } })
     expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'csv' })).toMatchObject({ ok: false })
     expect(parseRequest('configurationImportCsv', { kind: 'configuration', format: 'csv' })).toMatchObject({ ok: true })
     expect(parseRequest('billingPresetImport', { kind: 'billing-presets', format: 'json' })).toMatchObject({ ok: true })
