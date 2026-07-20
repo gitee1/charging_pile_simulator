@@ -1,0 +1,94 @@
+import { mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { describe, expect, it, vi } from 'vitest'
+
+import GunGrid from '../../src/renderer/src/components/GunGrid.vue'
+import GunPanel from '../../src/renderer/src/components/GunPanel.vue'
+import { createDrawersStore } from '../../src/renderer/src/stores/drawers'
+import { createGunsStore } from '../../src/renderer/src/stores/guns'
+
+const success = (operation: string, value: unknown) => ({ contractVersion: 'v1', operation, ok: true as const, value })
+const baseGun = {
+  gunCode: '01', phase: 'charging', orderStatus: 'active', atHome: false, pluggedIn: true, startSource: 'remote',
+  transactionId: '12345678901234567890123456789012', voltageV: '750.0', currentA: '120.0', powerKw: '90.000',
+  socPercent: 63, chargedEnergyKwh: '12.3456', lossEnergyKwh: '0.1234', amountYuan: '18.7654',
+  gunTemperatureCelsius: 31, batteryMaxTemperatureCelsius: 36, elapsedMinutes: 42, remainingMinutes: 18,
+  faults: ['模块告警'], reportedAt: '2026-07-20T09:00:00.000Z',
+}
+
+function snapshot(pileType: 'AC' | 'DC' = 'DC', gun: Record<string, unknown> = baseGun) {
+  return { revision: 1, piles: [{ id: '12345678901234', pileCode: '12345678901234', pileType, status: 'RUNNING', guns: [gun] }] }
+}
+
+describe('gun operation panels', () => {
+  it('does not reject when the preload bridge is unavailable during shell mounting', async () => {
+    const original = window.ykc
+    Object.defineProperty(window, 'ykc', { value: undefined, configurable: true, writable: true })
+    try {
+      await expect(createGunsStore().refresh()).resolves.toBe(false)
+    } finally {
+      Object.defineProperty(window, 'ykc', { value: original, configurable: true, writable: true })
+    }
+  })
+
+  it('routes every physical, fault and pile action through named bridge methods without optimistic state', async () => {
+    const operations = ['take', 'return', 'plug', 'unplug', 'localStop', 'emergencyStop', 'reset', 'clearFault', 'deviceFault', 'pileDisconnect', 'pileRecover', 'pileRestart'] as const
+    const api = Object.fromEntries(operations.map((operation) => [operation, vi.fn(async () => success(operation, { accepted: true, status: 'accepted' }))]))
+    Object.assign(api, { getSnapshot: vi.fn(async () => success('getSnapshot', snapshot())) })
+    const store = createGunsStore(api as never)
+    store.consumeSnapshot(snapshot())
+
+    for (const operation of ['take', 'return', 'plug', 'unplug', 'localStop', 'emergencyStop', 'reset', 'clearFault'] as const) await store.runGunAction(operation, '12345678901234', '01')
+    for (const fault of ['device', 'module', 'temperature', 'lock'] as const) await store.injectDeviceFault('12345678901234', '01', fault)
+    for (const operation of ['pileDisconnect', 'pileRecover', 'pileRestart'] as const) await store.runPileAction(operation, '12345678901234')
+
+    const target = { pileId: '12345678901234', gunId: '01' }
+    for (const operation of ['take', 'return', 'plug', 'unplug', 'localStop', 'emergencyStop', 'reset', 'clearFault'] as const) expect(api[operation]).toHaveBeenCalledWith(target)
+    for (const fault of ['device', 'module', 'temperature', 'lock']) expect(api.deviceFault).toHaveBeenCalledWith({ ...target, fault })
+    for (const operation of ['pileDisconnect', 'pileRecover', 'pileRestart'] as const) expect(api[operation]).toHaveBeenCalledWith({ pileId: '12345678901234' })
+    expect(store.gunsForPile('12345678901234')[0]).toMatchObject({ phase: 'charging', atHome: false, pluggedIn: true })
+  })
+
+  it('renders at-home and plugged-in independently, keeps remote start read-only and uses main disabled reasons', () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot('DC', { ...baseGun, atHome: true, pluggedIn: true, actions: { take: { enabled: false, reason: '主进程：充电枪已经取出' }, startByCard: { enabled: false, reason: '主进程：卡启动不可用' } } }))
+    const gun = store.gunsForPile('12345678901234')[0]!
+    const drawers = createDrawersStore()
+    const wrapper = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'DC', gun, store, drawers }, global: { plugins: [ElementPlus] } })
+    expect(wrapper.text()).toContain('已归位')
+    expect(wrapper.text()).toContain('已插车')
+    expect(wrapper.text()).toContain('平台远程启动')
+    expect(wrapper.find('[aria-label="平台远程启动"]').exists()).toBe(false)
+    const take = wrapper.find('[aria-label="取枪"]')
+    expect(take.attributes('disabled')).toBeDefined()
+    expect(take.attributes('title')).toBe('主进程：充电枪已经取出')
+    expect(wrapper.find('[aria-label="在线刷卡启动"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('opens scenario and fault drawers through the shared drawer store', async () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot())
+    const drawers = createDrawersStore()
+    const wrapper = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'DC', gun: store.gunsForPile('12345678901234')[0]!, store, drawers }, global: { plugins: [ElementPlus] } })
+    await wrapper.find('[aria-label="打开场景控制"]').trigger('click')
+    expect(drawers.current).toEqual({ kind: 'scenario', target: '12345678901234:01' })
+    await wrapper.find('[aria-label="打开故障注入"]').trigger('click')
+    expect(drawers.current).toEqual({ kind: 'fault', target: '12345678901234:01' })
+    await wrapper.setProps({ pileCode: '99999999999999' })
+    await wrapper.find('[aria-label="打开场景控制"]').trigger('click')
+    expect(drawers.current).toEqual({ kind: 'scenario', target: '99999999999999:01' })
+  })
+
+  it('renders all stable metrics, AC protocol placeholders and a fixed non-resizing grid', () => {
+    const dcStore = createGunsStore({} as never); dcStore.consumeSnapshot(snapshot())
+    const dc = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'DC', gun: dcStore.gunsForPile('12345678901234')[0]!, store: dcStore }, global: { plugins: [ElementPlus] } })
+    for (const value of ['订单：进行中', '750.0 V', '120.0 A', '90.000 kW', '63 %', '12.3456 kWh', '0.1234 kWh', '18.7654 元', '31 °C', '36 °C', '42 分钟', '18 分钟', '模块告警']) expect(dc.text()).toContain(value)
+    expect(dc.find('[data-testid="transaction-id"]').attributes('title')).toBe(baseGun.transactionId)
+
+    const acStore = createGunsStore({} as never); acStore.consumeSnapshot(snapshot('AC'))
+    const ac = mount(GunGrid, { props: { store: acStore, pileCode: '12345678901234' }, global: { plugins: [ElementPlus] } })
+    expect(ac.find('[data-testid="gun-grid"]').classes()).toContain('stable-gun-grid')
+    for (const metric of ['soc', 'battery-temperature', 'remaining-time']) expect(ac.find(`[data-metric="${metric}"]`).text()).toContain('--（协议置零）')
+    expect(ac.find('[data-metric="gun-temperature"]').text()).toContain('31 °C')
+  })
+})
