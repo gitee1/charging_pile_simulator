@@ -1,8 +1,55 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { startDesktop } from '../../../src/main/desktop-startup'
+import { DesktopStartupCanceledError, startDesktop, stopDesktop } from '../../../src/main/desktop-startup'
 
 describe('desktop staged startup', () => {
+  it('shuts down transferred desktop resources once in ownership order', async () => {
+    const calls: string[] = []
+    const dispose = vi.fn(() => { calls.push('dispose') })
+    const window = { destroy: vi.fn(() => { calls.push('window.destroy') }) }
+    const composition = { close: vi.fn(async () => { calls.push('composition.close') }) }
+    const service = { close: vi.fn(async () => { calls.push('service.close/log') }) }
+    const quit = vi.fn(() => { calls.push('quit') })
+
+    await stopDesktop({ dispose, window, composition, service, quit })
+
+    expect(calls).toEqual(['dispose', 'window.destroy', 'composition.close', 'service.close/log', 'quit'])
+    for (const cleanup of [dispose, window.destroy, composition.close, service.close, quit]) {
+      expect(cleanup).toHaveBeenCalledOnce()
+    }
+  })
+
+  it('cancels and settles a pending window initialization before the final quit', async () => {
+    const calls: string[] = []
+    const controller = new AbortController()
+    let initializationStarted!: () => void
+    const started = new Promise<void>((resolve) => { initializationStarted = resolve })
+    let finishInitialization!: () => void
+    const initializationGate = new Promise<void>((resolve) => { finishInitialization = resolve })
+    const startup = startDesktop({
+      signal: controller.signal,
+      openSessionLog: async () => ({ close: async () => { calls.push('log.close') } }),
+      createComposition: () => ({ close: async () => { calls.push('composition.close') } }),
+      createService: async () => ({ close: async () => { calls.push('service.close/log') } }),
+      initializeService: async () => undefined,
+      createWindow: () => ({ destroy: () => { calls.push('window.destroy') } }),
+      prepareWindow: () => () => { calls.push('dispose') },
+      initializeWindow: async () => { initializationStarted(); await initializationGate },
+      quit: () => { throw new Error('startup must not quit during external cancellation') },
+    })
+    await started
+
+    await stopDesktop({
+      cancelStartup: () => controller.abort(new DesktopStartupCanceledError()),
+      startupFlight: startup,
+      quit: () => { calls.push('quit') },
+    })
+
+    await expect(startup).rejects.toBeInstanceOf(DesktopStartupCanceledError)
+    expect(calls).toEqual(['dispose', 'window.destroy', 'composition.close', 'service.close/log', 'quit'])
+    finishInitialization()
+  })
+
   it.each([
     ['composition', 'createComposition'],
     ['service', 'createService'],

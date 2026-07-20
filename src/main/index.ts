@@ -7,18 +7,22 @@ import { ToolSettingsRepository } from './persistence/tool-settings-repository'
 import { registerIpcHandlers } from './ipc/register-handlers'
 import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
 import { DesktopRuntimeComposition } from './services/desktop-runtime-composition'
-import { startDesktop } from './desktop-startup'
+import { DesktopStartupCanceledError, startDesktop, stopDesktop } from './desktop-startup'
 
 let mainWindow: BrowserWindow | undefined
 let disposeHandlers: (() => void) | undefined
 let appService: Awaited<ReturnType<typeof createAppService>> | undefined
 let runtimeComposition: DesktopRuntimeComposition | undefined
-let quitting = false
+let startupController: AbortController | undefined
+let startupFlight: Promise<void> | undefined
+let shutdownFlight: Promise<void> | undefined
+let allowQuit = false
 
-async function createWindow(): Promise<void> {
+async function createWindow(signal?: AbortSignal): Promise<void> {
   const dataRoot = join(app.getPath('userData'), 'data')
   const holder: { service?: Awaited<ReturnType<typeof createAppService>> } = {}
   const started = await startDesktop({
+    signal,
     openSessionLog: async () => {
       const settings = await new ToolSettingsRepository({ dataRoot }).get()
       return SessionLog.open({ dataRoot, retentionDays: settings.retentionDays })
@@ -78,22 +82,35 @@ async function createWindow(): Promise<void> {
   mainWindow.on('closed', () => { mainWindow = undefined })
 }
 
-void app.whenReady().then(createWindow).catch((error) => console.error('Failed to start desktop service', error))
+void app.whenReady().then(() => {
+  startupController = new AbortController()
+  startupFlight = createWindow(startupController.signal)
+  return startupFlight
+}).catch((error) => {
+  if (!(error instanceof DesktopStartupCanceledError)) console.error('Failed to start desktop service', error)
+})
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('before-quit', (event) => {
-  if (quitting) return
+  if (allowQuit) return
   event.preventDefault()
-  quitting = true
+  if (shutdownFlight) return
   const dispose = disposeHandlers
   disposeHandlers = undefined
-  dispose?.()
-  void (async () => {
-    const failures: unknown[] = []
-    try { await runtimeComposition?.close() } catch (error) { failures.push(error) }
-    try { await appService?.close() } catch (error) { failures.push(error) }
-    for (const failure of failures) console.error('Failed to close desktop service during shutdown', failure)
-    runtimeComposition = undefined; appService = undefined; app.quit()
-  })()
+  const window = mainWindow
+  mainWindow = undefined
+  const composition = runtimeComposition
+  const service = appService
+  runtimeComposition = undefined
+  appService = undefined
+  shutdownFlight = stopDesktop({
+    cancelStartup: () => startupController?.abort(new DesktopStartupCanceledError()),
+    startupFlight,
+    dispose,
+    window,
+    composition,
+    service,
+    quit: () => { allowQuit = true; app.quit() },
+  }).catch((error) => console.error('Failed to close desktop service during shutdown', error))
 })
 
 export { createWindow }
