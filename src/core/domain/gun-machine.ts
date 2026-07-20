@@ -265,7 +265,7 @@ export type GunCommand =
     }
   | ({ type: 'timerFired'; now: number } & TimerRegistration)
   | { type: 'startupFailed'; now: number; failure: StartupFailure }
-  | { type: 'enterCharging'; now: number }
+  | { type: 'enterCharging'; now: number; expectedTransactionId?: Buffer }
   | { type: 'meterSnapshot'; now: number; snapshot: BillingSnapshot }
   | {
       type: 'stopCharging'
@@ -1217,6 +1217,8 @@ function startupFailureForState(state: GunState): RemoteStartFailure | undefined
 }
 
 function physicalStartupFailure(state: GunState): StartupFailure | undefined {
+  if (!state.connected) return 'offline'
+  if (!state.workAllowed) return 'device-fault'
   if (state.emergencyStopped) return 'emergency-stop'
   if (state.fault) return state.fault
   if (!state.pluggedIn) return 'unplugged'
@@ -1498,6 +1500,9 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
     case 'enterCharging': {
       if (!state.startAttempt || state.phase !== 'starting')
         return rejected(state, '当前不在启动流程')
+      if (command.expectedTransactionId &&
+        !state.startAttempt.transactionId.equals(command.expectedTransactionId))
+        return rejected(state, '启动交易已被替换')
       const timing = guardTimedSuccess(
         state,
         state,
@@ -1516,7 +1521,23 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
           'startup-deadline',
         )
       }
-      const next = { ...state, phase: 'charging' as const }
+      const chargingStartTime = protocolDate(
+        command.now,
+        state.startAttempt.clockOffsetMs,
+        'startTime',
+      )
+      const next = {
+        ...state,
+        phase: 'charging' as const,
+        startAttempt: {
+          ...state.startAttempt,
+          snapshot: {
+            ...state.startAttempt.snapshot,
+            startTime: new Date(chargingStartTime),
+            endTime: new Date(chargingStartTime),
+          },
+        },
+      }
       return accepted(state, next, [
         { type: 'cancel', timer: 'startup-deadline' },
         ...(state.pileType === 'DC' ? dcStartMessages(next) : []),

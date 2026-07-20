@@ -265,11 +265,12 @@ function engineSnapshot(
 ): BillingSnapshot {
   const attempt = current.startAttempt
   if (!attempt) throw new Error('missing active attempt')
-  const clock = new ProtocolClock(() => attempt.createdAt)
+  const startSystemTimeMs = attempt.snapshot.startTime.getTime() - attempt.clockOffsetMs
+  const clock = new ProtocolClock(() => startSystemTimeMs)
   clock.enableTestOffset(attempt.clockOffsetMs)
   const engine = new BillingEngine({
     attempt: clock.createStartAttempt(attempt.model),
-    startSystemTimeMs: attempt.createdAt,
+    startSystemTimeMs,
     meterStart4: attempt.snapshot.meterStart4,
     batteryCapacityWh: 100_000n,
     initialSocPercent: current.initialSocPercent,
@@ -1208,7 +1209,7 @@ describe('charging and stop settlement', () => {
 
   it('rounds 0x19 energy half up from four decimals to tenths', () => {
     const current = startCharging(state({ pileType: 'DC' }), 'DC')
-    const now = at(32_000)
+    const now = at(33_000)
     const snapshot = meteredSnapshot(current, now)
     snapshot.totalEnergy4 = 1_500n
     snapshot.totalLossEnergy4 = 1_575n
@@ -2092,7 +2093,7 @@ describe('billing snapshot economic invariants', () => {
 
   it('accepts a BillingEngine half-up boundary with energy4=0 and amount4=1', () => {
     const charging = boundaryCharging(state())
-    const snapshot = engineSnapshot(charging, at(1_001), 142_858n)
+    const snapshot = engineSnapshot(charging, at(1_002), 142_858n)
     expect(snapshot.buckets.sharp).toMatchObject({
       energy4: 0n,
       lossEnergy4: 0n,
@@ -2101,7 +2102,7 @@ describe('billing snapshot economic invariants', () => {
     expect(
       reduceGun(charging, {
         type: 'meterSnapshot',
-        now: at(1_001),
+        now: at(1_002),
         snapshot,
       }).accepted,
     ).toBe(true)
@@ -2117,7 +2118,7 @@ describe('billing snapshot economic invariants', () => {
       const charging = boundaryCharging(state({ billingModel: model }))
       const snapshot = engineSnapshot(
         charging,
-        at(1_001),
+        at(1_002),
         kind === 'loss' ? 360_000n : 142_858n,
       )
       if (kind === 'loss') {
@@ -2130,7 +2131,7 @@ describe('billing snapshot economic invariants', () => {
       expect(
         reduceGun(charging, {
           type: 'meterSnapshot',
-          now: at(1_001),
+          now: at(1_002),
           snapshot,
         }).accepted,
       ).toBe(false)

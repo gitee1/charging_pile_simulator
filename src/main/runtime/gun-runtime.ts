@@ -602,13 +602,13 @@ export class GunRuntime {
     const attempt = this.state.startAttempt
     if (!attempt) return
     protocolDate(now, attempt.clockOffsetMs, 'effectiveTime')
-    const clock = new ProtocolClock(() => attempt.createdAt)
+    const clock = new ProtocolClock(() => now)
     clock.enableTestOffset(attempt.clockOffsetMs)
     const batteryCapacityDeciWh = this.lockedSessionScenario?.batteryCapacityDeciWh ??
       this.scenarioParameters()?.batteryCapacityDeciWh
     this.billingEngine = new BillingEngine({
       attempt: clock.createStartAttempt(attempt.model),
-      startSystemTimeMs: attempt.createdAt,
+      startSystemTimeMs: now,
       meterStart4: attempt.snapshot.meterStart4,
       ...(batteryCapacityDeciWh !== undefined
         ? { batteryCapacityDeciWh }
@@ -616,7 +616,7 @@ export class GunRuntime {
       ),
       initialSocPercent: this.state.initialSocPercent,
     })
-    this.billingAt = attempt.createdAt
+    this.billingAt = now
     this.simulatedElapsedMilliseconds = 0n
     this.updatePowerSnapshot()
     this.advanceBilling(now)

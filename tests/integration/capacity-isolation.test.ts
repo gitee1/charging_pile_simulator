@@ -14,6 +14,7 @@ import {
   remoteStartRequestCodec,
   remoteStartResponseCodec,
   remoteStopRequestCodec,
+  remoteStopResponseCodec,
   transactionConfirmationCodec,
   transactionRecordCodec,
   type GunCode,
@@ -59,11 +60,12 @@ class Transport extends EventEmitter implements PileTransport {
 function meteredSnapshot(state: GunState, now: number): BillingSnapshot {
   const attempt = state.startAttempt
   if (!attempt) throw new Error('missing active attempt')
-  const clock = new ProtocolClock(() => attempt.createdAt)
+  const startSystemTimeMs = attempt.snapshot.startTime.getTime() - attempt.clockOffsetMs
+  const clock = new ProtocolClock(() => startSystemTimeMs)
   clock.enableTestOffset(attempt.clockOffsetMs)
   const engine = new BillingEngine({
     attempt: clock.createStartAttempt(attempt.model),
-    startSystemTimeMs: attempt.createdAt,
+    startSystemTimeMs,
     meterStart4: attempt.snapshot.meterStart4,
     batteryCapacityWh: 100_000n,
     initialSocPercent: state.initialSocPercent,
@@ -297,7 +299,7 @@ describe('gun isolation', () => {
     await runtime.stop()
   })
 
-  it('settles a live remote TCP stop with one nonzero billing snapshot shared by 0x13 and 0x3B', async () => {
+  it('settles a live local stop after remote TCP start with one nonzero snapshot shared by 0x13 and 0x3B', async () => {
     const platform = new FakePlatform()
     let now = Date.parse('2026-01-01T00:00:00.000Z')
     const pileCode = createPileCode('10000000000001')
@@ -400,7 +402,9 @@ describe('gun isolation', () => {
       for (let index = 0; index < 2; index += 1) {
         const gunCode = gunCodes[index]!
         platform.send(socket, 50 + index, 0x36, remoteStopRequestCodec.encode({ pileCode, gunCode }))
-        await platform.waitForType(0x35, ({ sequence }) => sequence === 50 + index)
+        const response = await platform.waitForType(0x35, ({ sequence }) => sequence === 50 + index)
+        expect(response.sequence).toBe(50 + index)
+        expect(remoteStopResponseCodec.decode(response.body)).toMatchObject({ result: 1, failureReason: 0 })
       }
       const bills = await Promise.all(transactionIds.map((transactionId) =>
         platform.waitForType(0x3b, ({ body }) => body.subarray(0, 16).equals(transactionId))))

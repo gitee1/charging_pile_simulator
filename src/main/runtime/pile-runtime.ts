@@ -139,6 +139,7 @@ export class PileRuntime {
   private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
   private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
   private readonly scenarioStopTransactions = new Map<GunCode, string>()
+  private readonly pendingAuthorizations = new Map<GunCode, { readonly sequence: number; readonly generation: number }>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
   private started = false
@@ -274,7 +275,16 @@ export class PileRuntime {
         settlementTimeoutMs: this.shutdownTimeoutMs,
         onStartAttemptChanged: () => this.onStartAttemptChanged(),
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
-        send: (message) => this.send(gunCode, message),
+        send: async (message) => {
+          const authorization = message.type === MessageType.PILE_START_REQUEST
+            ? this.gun(gunCode).gunState.authAttempt
+            : undefined
+          const sequence = await this.send(gunCode, message)
+          if (sequence !== undefined && authorization &&
+            this.gun(gunCode).gunState.authAttempt?.generation === authorization.generation) {
+            this.pendingAuthorizations.set(gunCode, { sequence, generation: authorization.generation })
+          }
+        },
         sendBatch: (messages) => this.sendBatch(gunCode, messages),
         respond: (sequence, message) => this.writeResponse(sequence, message),
         onBill: (bill) => this.persistAndSendBill(gunCode, bill),
@@ -546,7 +556,24 @@ export class PileRuntime {
   }
 
   async plugIn(gunCode: GunCode): Promise<boolean> {
-    return this.gun(gunCode).dispatch({ type: 'plugIn', now: this.now() })
+    const gun = this.gun(gunCode)
+    const deferredTransactionId = gun.gunState.phase === 'waiting-for-plug'
+      ? gun.gunState.startAttempt?.transactionId
+      : undefined
+    const accepted = await gun.dispatch({ type: 'plugIn', now: this.now() })
+    if (accepted && deferredTransactionId) {
+      const current = gun.gunState
+      const response = current.transactionLedger.find(({ transactionId }) =>
+        transactionId.equals(deferredTransactionId))?.remoteResponse
+      if (current.phase === 'starting' &&
+        current.startAttempt?.transactionId.equals(deferredTransactionId) &&
+        response?.result === 1 && response.failureReason === 0) {
+        await gun.dispatch({
+          type: 'enterCharging', now: this.now(), expectedTransactionId: deferredTransactionId,
+        })
+      }
+    }
+    return accepted
   }
 
   async unplug(gunCode: GunCode): Promise<boolean> {
@@ -731,9 +758,8 @@ export class PileRuntime {
       },
       write: async (message, operationSignal) => {
         assertCurrent()
-        const written = await this.writeActiveRaw(message, operationSignal)
+        await this.writeActiveRaw(message, operationSignal)
         assertCurrent()
-        return written
       },
       resumePeriodicTimers: () => whileCurrent(() => {
         for (const gun of this.guns.values()) gun.startPeriodic()
@@ -836,27 +862,37 @@ export class PileRuntime {
           })
           return
         }
-        const accepted = await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
+        await gun.dispatch({ type: 'remoteStart', now: this.now(), request }, frame.sequence)
         const failure = this.takeScenarioStartFailure(request.gunCode)
         if (failure) await gun.dispatch({
           type: 'startupFailed', now: this.now(),
           failure: failure.reason === 'number-mismatch' ? 'other' : (failure.reason ?? 'device-fault'),
         })
-        if (accepted && !failure && gun.gunState.phase === 'starting') {
-          await gun.dispatch({ type: 'enterCharging', now: this.now() })
+        const current = gun.gunState
+        const response = current.transactionLedger.find(({ transactionId }) => transactionId.equals(request.transactionId))?.remoteResponse
+        if (!failure && current.phase === 'starting' &&
+          current.startAttempt?.transactionId.equals(request.transactionId) &&
+          response?.result === 1 && response.failureReason === 0) {
+          await gun.dispatch({
+            type: 'enterCharging', now: this.now(), expectedTransactionId: request.transactionId,
+          })
         }
         return
       }
       if (frame.type === MessageType.PLATFORM_START_RESPONSE) {
         const response = platformStartResponseCodec.decode(frame.body)
         const gun = this.matchGun(response.pileCode, response.gunCode)
+        const pending = this.pendingAuthorizations.get(response.gunCode)
         const attempt = gun.gunState.authAttempt
-        if (attempt) {
+        if (attempt && pending?.sequence === frame.sequence && pending.generation === attempt.generation) {
+          this.pendingAuthorizations.delete(response.gunCode)
           const accepted = await gun.dispatch({
             type: 'authorizationResponse', now: this.now(), generation: attempt.generation, response,
           })
           if (accepted && gun.gunState.phase === 'starting') {
-            await gun.dispatch({ type: 'enterCharging', now: this.now() })
+            await gun.dispatch({
+              type: 'enterCharging', now: this.now(), expectedTransactionId: response.transactionId,
+            })
           }
         }
         return
@@ -1014,13 +1050,12 @@ export class PileRuntime {
   } | {
     readonly type: typeof MessageType.BILLING_MODEL_REQUEST
     readonly body: Parameters<typeof billingModelRequestCodec.encode>[0]
-  }): Promise<void> {
+  }): Promise<number | undefined> {
     const generation = this.lifecycleGeneration
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
     if (message.type !== MessageType.TRANSACTION_RECORD) {
-      await this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage, this.lifecycleController.signal, gunCode)
-      return
+      return this.writeActiveRaw({ type: message.type, body: message.body } as PeriodicMessage, this.lifecycleController.signal, gunCode)
     }
     const transactionKey = message.body.transactionId.toString('hex')
     const prepared = this.preparedScenarioBills.get(transactionKey)
@@ -1245,7 +1280,7 @@ export class PileRuntime {
     throw new Error(`Bill CAS conflict limit reached for ${transactionKey}`)
   }
 
-  private async writeActiveRaw(message: { readonly type: number; readonly body: unknown }, signal?: AbortSignal, explicitGunCode?: GunCode): Promise<void> {
+  private async writeActiveRaw(message: { readonly type: number; readonly body: unknown }, signal?: AbortSignal, explicitGunCode?: GunCode): Promise<number | undefined> {
     const generation = this.lifecycleGeneration
     const codec = (codecMap as Readonly<Record<number, { encode(value: unknown): Buffer }>>)[message.type]
     if (!codec) throw new Error(`Unsupported message type 0x${message.type.toString(16)}`)
@@ -1253,7 +1288,7 @@ export class PileRuntime {
       ? (message.body as { gunCode: GunCode }).gunCode : undefined
     const gunCode = explicitGunCode ?? bodyGunCode
     if (gunCode && [MessageType.BMS_DEMAND, MessageType.BMS_INFORMATION].includes(message.type as never) &&
-      this.options.scenarioController?.shouldOmitBms(this.scenarioTarget(gunCode), this.now())) return
+      this.options.scenarioController?.shouldOmitBms(this.scenarioTarget(gunCode), this.now())) return undefined
     const target = this.scenarioTarget(gunCode ?? this.options.gunCodes[0])
     const context: TransportWriteContext = {
       pileId: target.pileId, gunId: target.gunId, type: message.type, role: 'ACTIVE',
@@ -1262,10 +1297,11 @@ export class PileRuntime {
     const sequence = await this.transport.writeActive(
       message.type, codec.encode(message.body), signal ?? this.lifecycleController.signal, fault, context,
     )
-    if (!this.started || generation !== this.lifecycleGeneration) return
+    if (!this.started || generation !== this.lifecycleGeneration) return undefined
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
+    return sequence
   }
 
   private scenarioTarget(gunCode: GunCode) {
@@ -1326,6 +1362,7 @@ export class PileRuntime {
     for (const gun of this.guns.values()) gun.stop()
     for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()
+    this.pendingAuthorizations.clear()
   }
 
   private logError(error: unknown, frame?: DecodedFrame): void {
