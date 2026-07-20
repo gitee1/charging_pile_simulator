@@ -1,4 +1,5 @@
 import type { PileConfig } from '../../core/domain/models'
+import type { BillRetryState } from '../../core/domain/bill-retry'
 import type { ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
 import { createGunCode, createPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
@@ -6,6 +7,7 @@ import { JsonScenarioTemplateStore } from '../persistence/scenario-template-stor
 import { PileRuntime } from '../runtime/pile-runtime'
 import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
 import { ScenarioRunner } from '../runtime/scenario-runner'
+import { AppServiceError } from './app-service'
 import { RuntimeCommandService, type RuntimeCommandPorts } from './runtime-command-service'
 
 const billingModel = {
@@ -56,8 +58,8 @@ export class DesktopRuntimeComposition {
     scenarioApply: (request: Record<string, unknown>) => this.scenarioApply(request),
     platformQuery: (request: Record<string, unknown>) => this.platformQuery(request),
     effectiveBillingQuery: (request: Record<string, unknown>) => this.effectiveBillingQuery(request),
-    orderQuery: (request: Record<string, unknown>) => ({ orderId: String(request.orderId), status: 'pending', modelCode: '0001', clockOffsetMs: 0, retryCount: 0 }),
-    manualResend: () => ({ accepted: true, status: 'accepted' }),
+    orderQuery: (request: Record<string, unknown>) => this.orderQuery(request),
+    manualResend: (request: Record<string, unknown>) => this.manualResend(request),
   }
 
   async batchStart(request: Record<string, unknown>): Promise<{ started: string[] }> {
@@ -128,6 +130,30 @@ export class DesktopRuntimeComposition {
   effectiveBillingQuery(request: Record<string, unknown>): Record<string, unknown> {
     const pileId = String(request.pileId); const runtime = this.runtimes.get(pileId); const settings = runtime?.platformSettingsSnapshot()
     return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(settings?.billingModel.modelCode ?? '0001') }
+  }
+
+  orderQuery(request: Record<string, unknown>): Record<string, unknown> {
+    const orderId = String(request.orderId)
+    const order = this.findOrder(orderId)
+    if (!order) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
+    const { state } = order
+    return {
+      orderId: state.transactionKey,
+      status: orderStatus(state),
+      modelCode: state.bill.model.modelCode,
+      clockOffsetMs: state.bill.clockOffsetMs,
+      retryCount: state.automaticAttempts + state.manualAttempts,
+    }
+  }
+
+  async manualResend(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
+    const orderId = String(request.orderId)
+    const order = this.findOrder(orderId)
+    if (!order) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
+    if (!await order.runtime.manualResendBill(orderId)) {
+      throw new AppServiceError(`Order is not eligible for manual resend: ${orderId}`, 'ORDER_NOT_RESENDABLE')
+    }
+    return { accepted: true, status: 'accepted' }
   }
 
   async snapshot(): Promise<{ piles: unknown[] }> {
@@ -224,7 +250,22 @@ export class DesktopRuntimeComposition {
     if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
   }
 
+  private findOrder(orderId: string): { runtime: PileRuntime; state: BillRetryState } | undefined {
+    for (const runtime of this.runtimes.values()) {
+      const state = runtime.billRetries.get(orderId)
+      if (state) return { runtime, state }
+    }
+    return undefined
+  }
+
   private async publish(): Promise<void> { await this.options.publish?.(await this.snapshot()) }
+}
+
+function orderStatus(state: BillRetryState): 'pending' | 'confirmed' | 'illegal' | 'exhausted' | 'zero-energy' {
+  if (state.status === 'confirmed') return 'confirmed'
+  if (state.status === 'rejected') return 'illegal'
+  if (state.status === 'exhausted') return 'exhausted'
+  return state.bill.record.totalEnergyTenThousandths === 0n ? 'zero-energy' : 'pending'
 }
 
 class PublishingRuntimeCommandService extends RuntimeCommandService {
