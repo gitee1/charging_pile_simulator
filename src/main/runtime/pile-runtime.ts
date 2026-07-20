@@ -116,7 +116,7 @@ interface LocalSettingsSnapshot {
 }
 
 type BillTimerPolicy = 'transition-effects' | 'preserve-pending'
-const RETIRED_AUTH_SEQUENCE_LIMIT = 64
+const AUTH_SEQUENCE_SPACE = 0x1_0000
 
 export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
@@ -1406,6 +1406,7 @@ export class PileRuntime {
   }
 
   private authorizationSequenceRetired(gunCode: GunCode, sequence: number): boolean {
+    if (!Number.isInteger(sequence) || sequence < 0 || sequence >= AUTH_SEQUENCE_SPACE) return true
     const retired = this.retiredAuthorizationSequences.get(gunCode)
     if (!retired) return false
     const now = this.now()
@@ -1428,11 +1429,6 @@ export class PileRuntime {
       if (expiresAt <= now) retired.delete(sequence)
     }
     retired.set(pending.sequence, now + this.gun(gunCode).gunState.authTimeoutMs)
-    while (retired.size > RETIRED_AUTH_SEQUENCE_LIMIT) {
-      const oldest = retired.keys().next().value
-      if (oldest === undefined) break
-      retired.delete(oldest)
-    }
     this.retiredAuthorizationSequences.set(gunCode, retired)
   }
 

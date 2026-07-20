@@ -79,6 +79,23 @@ class FixedAuthorizationSequenceTransport extends EventEmitter implements PileTr
   }
 }
 
+class CyclingAuthorizationSequenceTransport extends EventEmitter implements PileTransport {
+  private authorizationWrites = 0
+  private nextOtherSequence = 1_000
+
+  async start(): Promise<void> { this.emit('online') }
+  async stop(): Promise<void> {}
+  async writeActive(type: number): Promise<number> {
+    if (type === MessageType.PILE_START_REQUEST) {
+      const sequence = this.authorizationWrites % 65
+      this.authorizationWrites += 1
+      return sequence
+    }
+    return this.nextOtherSequence++
+  }
+  async writeResponse(): Promise<void> {}
+}
+
 function remoteRequest(byte: number) {
   return remoteStartRequestCodec.encode({
     transactionId: Buffer.alloc(16, byte), pileCode, gunCode,
@@ -275,6 +292,38 @@ describe('start transition runtime', () => {
       await runtime.stop()
     },
   )
+
+  it('retains every unexpired authorization sequence through the full ABA window', async () => {
+    const transport = new CyclingAuthorizationSequenceTransport()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport })
+    await runtime.start()
+    transport.emit('frame', {
+      sequence: 6, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+      body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+    })
+    await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+    await runtime.plugIn(gunCode)
+    const gun = runtime.guns.get(gunCode)!
+
+    for (let index = 0; index < 65; index += 1) {
+      expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, index))).toBe(true)
+      expect(await gun.dispatch({
+        type: 'cancelAuthorization', now: Date.now(), reason: `retire-${index}`,
+      })).toBe(true)
+    }
+
+    expect(await runtime.beginAuthorization(gunCode, 'card', Buffer.alloc(8, 0xff))).toBe(false)
+    transport.emit('frame', {
+      sequence: 0, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
+      body: platformStartResponseCodec.encode({
+        transactionId: Buffer.alloc(16, 1), pileCode, gunCode,
+        logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+      }),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(gun.gunState).toMatchObject({ phase: 'idle', startAttempt: undefined })
+    await runtime.stop()
+  })
 
   it.each(['disconnect', 'work-disabled'] as const)(
     'revalidates %s before committing a start whose successful response write was pending',
