@@ -2,6 +2,8 @@ import { app, BrowserWindow, dialog, session, ipcMain } from 'electron'
 import { join } from 'node:path'
 import { createAppService } from './services/app-service'
 import { ExportService } from './persistence/export-service'
+import { SessionLog } from './persistence/session-log'
+import { ToolSettingsRepository } from './persistence/tool-settings-repository'
 import { registerIpcHandlers } from './ipc/register-handlers'
 import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
 import { DesktopRuntimeComposition } from './services/desktop-runtime-composition'
@@ -14,9 +16,12 @@ let quitting = false
 
 async function createWindow(): Promise<void> {
   const dataRoot = join(app.getPath('userData'), 'data')
-  const composition = new DesktopRuntimeComposition({ dataRoot, publish: (snapshot) => appService?.publishSnapshot(snapshot) })
+  const settings = await new ToolSettingsRepository({ dataRoot }).get()
+  const sessionLog = await SessionLog.open({ dataRoot, retentionDays: settings.retentionDays })
+  const composition = new DesktopRuntimeComposition({ dataRoot, sessionLog, publish: (snapshot) => appService?.publishSnapshot(snapshot) })
   const service = await createAppService({
     dataRoot,
+    sessionLog,
     runtimeCommandService: composition.commandService,
     operationPorts: composition.operationPorts,
     approvedFilePort: {
@@ -64,11 +69,13 @@ app.on('before-quit', (event) => {
   const dispose = disposeHandlers
   disposeHandlers = undefined
   dispose?.()
-  const services = [runtimeComposition?.close(), appService?.close()].filter((flight): flight is Promise<void> => Boolean(flight))
-  void Promise.allSettled(services).then((results) => {
-    for (const result of results) if (result.status === 'rejected') console.error('Failed to close desktop service during shutdown', result.reason)
+  void (async () => {
+    const failures: unknown[] = []
+    try { await runtimeComposition?.close() } catch (error) { failures.push(error) }
+    try { await appService?.close() } catch (error) { failures.push(error) }
+    for (const failure of failures) console.error('Failed to close desktop service during shutdown', failure)
     runtimeComposition = undefined; appService = undefined; app.quit()
-  })
+  })()
 })
 
 export { createWindow }

@@ -14,6 +14,7 @@ import { ExportService } from '../persistence/export-service'
 
 export interface AppServiceOptions {
   readonly dataRoot: string
+  readonly sessionLog?: SessionLog
   readonly approvedFilePort?: ApprovedConfigurationFilePort
   readonly runtimeCommandService?: RuntimeCommandService
   readonly snapshotSource?: () => unknown
@@ -78,7 +79,9 @@ export class AppService {
     this.latest = mapSnapshot({ piles: [] }, this.revision)
     this.scenarios = new JsonScenarioTemplateStore(options.dataRoot)
     this.configService = new ConfigService(this.configurations, this.billingModels, options.approvedFilePort, this.scenarios)
-    this.sessionLogPromise = this.toolSettings.get().then((settings) => SessionLog.open({ dataRoot: options.dataRoot, retentionDays: settings.retentionDays }))
+    this.sessionLogPromise = options.sessionLog
+      ? Promise.resolve(options.sessionLog)
+      : this.toolSettings.get().then((settings) => SessionLog.open({ dataRoot: options.dataRoot, retentionDays: settings.retentionDays }))
     this.exportServicePromise = options.exportServiceFactory ? this.sessionLogPromise.then((log) => options.exportServiceFactory?.(log) as ExportService) : undefined
     this.logQueryPromise = this.sessionLogPromise.then((log) => new LogQueryService(log))
     this.ready = this.toolSettings.getSnapshotRevision().then((revision) => { this.revision = Math.max(this.revision, revision) })

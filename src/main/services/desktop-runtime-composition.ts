@@ -7,6 +7,7 @@ import { createGunCode, createPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
 import { JsonBillRetryRepository } from '../persistence/bill-retry-repository'
 import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
+import type { SessionLog } from '../persistence/session-log'
 import { PileRuntime } from '../runtime/pile-runtime'
 import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
 import { ScenarioRunner } from '../runtime/scenario-runner'
@@ -25,6 +26,7 @@ const billingModel = {
 export interface DesktopRuntimeCompositionOptions {
   readonly dataRoot: string
   readonly publish?: (snapshot: { readonly piles: readonly unknown[] }) => unknown
+  readonly sessionLog?: Pick<SessionLog, 'appendFrameEvent' | 'appendBusinessEvent'>
 }
 
 export class DesktopRuntimeComposition {
@@ -187,10 +189,10 @@ export class DesktopRuntimeComposition {
     const targets = gunCodes.map((gunId) => ({ pileId: config.pileCode, gunId, pileType: config.pileType }))
     let runner = this.runnersByType.get(config.pileType)
     if (!runner) {
-      runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes })
+      runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)) })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)

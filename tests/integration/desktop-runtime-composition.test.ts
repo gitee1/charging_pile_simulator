@@ -1,4 +1,4 @@
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
 import { loadBundledDefaultScenarios } from '../../src/main/persistence/default-scenarios'
+import { ExportService } from '../../src/main/persistence/export-service'
+import { SessionLog } from '../../src/main/persistence/session-log'
 import type { PileRuntime } from '../../src/main/runtime/pile-runtime'
 import type { ScenarioRunner } from '../../src/main/runtime/scenario-runner'
 import { DesktopRuntimeComposition } from '../../src/main/services/desktop-runtime-composition'
@@ -19,6 +21,40 @@ type CompositionInternals = {
 }
 
 describe('desktop runtime composition', () => {
+  it('makes real runtime frames queryable and exportable through the desktop app service', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-runtime-log-'))
+    const destination = path.join(root, 'export')
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const sessionLog = await SessionLog.open({ dataRoot: root })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog })
+    const app = new AppService({
+      dataRoot: root,
+      sessionLog,
+      runtimeCommandService: composition.commandService,
+      operationPorts: composition.operationPorts,
+      exportServiceFactory: (log) => new ExportService(log),
+      exportDestinationPort: { requestDestination: async () => ({ destination }) },
+    })
+    try {
+      const config = { pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [config.pileCode] })).ok).toBe(true)
+      await platform.waitForType(0x01)
+
+      let outbound: Record<string, unknown>[] = []
+      await vi.waitFor(async () => {
+        const result = await app.execute('logQuery', { pileId: config.pileCode, type: 0x01, direction: 'out', pageSize: 100 })
+        outbound = ((result as { value?: { items?: Record<string, unknown>[] } }).value?.items ?? [])
+        expect(outbound).toHaveLength(1)
+      })
+      expect(outbound[0]).toMatchObject({ pileId: config.pileCode, direction: 'OUT', type: 0x01, parseResult: 'OK' })
+      expect((await app.execute('logExport', { kind: 'logs', redactSensitive: false })).ok).toBe(true)
+      const exportedFrames = await readFile(path.join(destination, 'frames.txt'), 'utf8')
+      expect(exportedFrames).toContain('type=0x01')
+      expect(exportedFrames).toContain(`hex=${String(outbound[0].hex)}`)
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
   it('starts configured piles over real TCP and routes named runtime commands', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-runtime-'))
     const platform = new FakePlatform(); const port = await platform.listen()
