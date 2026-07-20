@@ -178,6 +178,91 @@ describe('Task11 production runtime integration', () => {
     expect(transport.stops).toBe(1)
   })
 
+  it('observes a delayed frame-log rejection that settles during shutdown', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    let transportStopStarted!: () => void
+    let releaseTransportStop!: () => void
+    const stopStarted = new Promise<void>((resolve) => { transportStopStarted = resolve })
+    const transportStop = new Promise<void>((resolve) => { releaseTransportStop = resolve })
+    class GatedStopTransport extends Transport {
+      override async stop(): Promise<void> { transportStopStarted(); await transportStop }
+    }
+    const transport = new GatedStopTransport()
+    let rejectWrite!: (error: Error) => void
+    const blockedWrite = new Promise<void>((_resolve, reject) => { rejectWrite = reject })
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      frameLog: { appendFrameEvent: () => blockedWrite },
+    })
+    await runtime.start()
+    transport.emit('protocolFrame', {
+      at: 123, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+      sequence: 7, crc: 'valid', pileCode, gunCode,
+    })
+
+    const stopping = runtime.stop()
+    await stopStarted
+    rejectWrite(new Error('delayed frame disk failure'))
+    releaseTransportStop()
+
+    await expect(stopping).rejects.toThrow(/delayed frame disk failure/i)
+  })
+
+  it('bounds blocked frame-log writes and reports coalesced drops on shutdown', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transport = new Transport()
+    const releases: Array<() => void> = []
+    const acceptedSequences: number[] = []
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      frameLogQueueLimit: 2,
+      frameLog: { appendFrameEvent: (event) => {
+        acceptedSequences.push(event.sequence ?? -1)
+        return new Promise<void>((resolve) => releases.push(resolve))
+      } },
+    })
+    await runtime.start()
+    for (let sequence = 1; sequence <= 10; sequence += 1) {
+      transport.emit('protocolFrame', {
+        at: sequence, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+        sequence, crc: 'valid', pileCode, gunCode,
+      })
+    }
+
+    expect(acceptedSequences).toEqual([1, 2])
+    expect(runtime.frameLogStatus).toEqual({ pending: 2, dropped: 8, failures: 0 })
+    expect(runtime.protocolEvents.filter(({ detail }) => detail?.includes('frame-log-dropped'))).toHaveLength(1)
+    const stopping = runtime.stop()
+    releases.forEach((release) => release())
+    await expect(stopping).rejects.toThrow(/dropped 8 frames/i)
+    expect(runtime.frameLogStatus.pending).toBe(0)
+  })
+
+  it('coalesces repeated frame-log write failures into constant runtime state', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transport = new Transport()
+    const runtime = new PileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport,
+      frameLogQueueLimit: 1,
+      frameLog: { appendFrameEvent: async () => { throw new Error('persistent frame writer failure') } },
+    })
+    await runtime.start()
+    for (let sequence = 1; sequence <= 10; sequence += 1) {
+      transport.emit('protocolFrame', {
+        at: sequence, direction: 'tx', rawHex: `68${'00'.repeat(12)}`, type: 0x13,
+        sequence, crc: 'valid', pileCode, gunCode,
+      })
+      await vi.waitFor(() => expect(runtime.frameLogStatus.pending).toBe(0))
+    }
+
+    expect(runtime.frameLogStatus).toEqual({ pending: 0, dropped: 0, failures: 10 })
+    expect(runtime.protocolEvents.filter(({ detail }) => detail?.includes('frame-log-failed'))).toHaveLength(1)
+    await expect(runtime.stop()).rejects.toThrow(/failed 10 time/i)
+  })
+
   it('owns pile construction, scenario wiring, registry binding and teardown through the service API', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-service-factory-'))
     const services = await createTask11Services({ dataRoot: root })

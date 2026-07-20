@@ -83,6 +83,7 @@ export interface PileRuntimeOptions {
   readonly scenarioController?: ScenarioRunner
   readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
   readonly eventLog?: Pick<SessionLog, 'appendBusinessEvent'>
+  readonly frameLogQueueLimit?: number
   readonly shutdownTimeoutMs?: number
   readonly onStarted?: (runtime: PileRuntime) => void
   readonly onStopped?: (runtime: PileRuntime) => void
@@ -130,7 +131,11 @@ export class PileRuntime {
   private readonly settlementPersistenceFlights = new Map<string, Promise<void>>()
   private readonly runtimeOperationFlights = new Set<Promise<unknown>>()
   private readonly frameLogFlights = new Set<Promise<void>>()
-  private readonly frameLogFailures: Error[] = []
+  private readonly frameLogQueueLimit: number
+  private frameLogFirstFailure?: Error
+  private frameLogFailureCount = 0
+  private frameLogDropped = 0
+  private frameLogEpoch = 0
   private readonly preparedScenarioBills = new Map<string, BillRecord[]>()
   private readonly scenarioStartFailures = new Map<GunCode, Extract<ScenarioFault, { type: 'START_FAILURE' }> []>()
   private readonly scenarioStopTransactions = new Map<GunCode, string>()
@@ -181,7 +186,19 @@ export class PileRuntime {
       pileCode: event.pileCode,
       gunCode: event.gunCode,
     })
-    const frameFlight = Promise.resolve(this.options.frameLog?.appendFrameEvent({
+    if (!this.options.frameLog) return
+    if (this.frameLogFlights.size >= this.frameLogQueueLimit) {
+      this.frameLogDropped += 1
+      if (this.frameLogDropped === 1) {
+        this.recordEvent({
+          at: event.at, direction: 'error', pileCode: event.pileCode, gunCode: event.gunCode,
+          detail: `frame-log-dropped: queue capacity ${this.frameLogQueueLimit} exceeded`,
+        })
+      }
+      return
+    }
+    const epoch = this.frameLogEpoch
+    const frameFlight = Promise.resolve(this.options.frameLog.appendFrameEvent({
       timestamp: event.at,
       pileId: event.pileCode ?? this.options.pileCode,
       gunId: event.gunCode ?? this.options.gunCodes[0],
@@ -193,9 +210,13 @@ export class PileRuntime {
       hex: event.rawHex,
       sensitiveRanges: sensitiveRangesForFrame(event.type ?? null, event.rawHex),
     })).then(() => undefined).catch((error: unknown) => {
+      if (epoch !== this.frameLogEpoch) return
       const failure = error instanceof Error ? error : new Error(String(error))
-      this.frameLogFailures.push(failure)
-      this.logError(new Error(`frame-log-failed: ${failure.message}`, { cause: failure }))
+      this.frameLogFailureCount += 1
+      if (!this.frameLogFirstFailure) {
+        this.frameLogFirstFailure = failure
+        this.logError(new Error(`frame-log-failed: ${failure.message}`, { cause: failure }))
+      }
     })
     this.frameLogFlights.add(frameFlight)
     void frameFlight.finally(() => this.frameLogFlights.delete(frameFlight)).catch(() => undefined)
@@ -212,6 +233,10 @@ export class PileRuntime {
     this.protocolEventLimit = options.protocolEventLimit ?? 1_000
     if (!Number.isInteger(this.protocolEventLimit) || this.protocolEventLimit < 1) {
       throw new RangeError('Protocol event limit must be a positive integer')
+    }
+    this.frameLogQueueLimit = options.frameLogQueueLimit ?? 1_000
+    if (!Number.isInteger(this.frameLogQueueLimit) || this.frameLogQueueLimit < 1) {
+      throw new RangeError('Frame log queue limit must be a positive integer')
     }
     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 30_000
     if (!Number.isSafeInteger(this.shutdownTimeoutMs) || this.shutdownTimeoutMs < 1)
@@ -452,11 +477,17 @@ export class PileRuntime {
         observe(Promise.resolve().then(() => this.billRepository.close?.(shutdownController.signal))),
         observe(Promise.resolve().then(() => this.options.onStopped?.(this))),
       ]
-      failures.push(...this.frameLogFailures)
-      this.frameLogFailures.length = 0
       const result = await Promise.race([Promise.all(operations).then(() => 'SETTLED' as const), deadline])
+      if (this.frameLogFailureCount > 0 && this.frameLogFirstFailure) {
+        failures.push(new Error(`Frame log failed ${this.frameLogFailureCount} time(s): ${this.frameLogFirstFailure.message}`, { cause: this.frameLogFirstFailure }))
+      }
+      if (this.frameLogDropped > 0) failures.push(new Error(`Frame log queue dropped ${this.frameLogDropped} frames`))
+      this.frameLogFirstFailure = undefined
+      this.frameLogFailureCount = 0
+      this.frameLogDropped = 0
       if (result === 'TIMEOUT') {
         failures.push(timeoutError)
+        this.frameLogEpoch += 1
         this.settlementPersistenceFlights.clear()
         this.runtimeOperationFlights.clear()
         this.frameLogFlights.clear()
@@ -631,6 +662,10 @@ export class PileRuntime {
     if (now - this.lastSnapshotAt < (this.options.snapshotIntervalMs ?? 250)) return undefined
     this.lastSnapshotAt = now
     return { at: now, guns: [...this.guns.values()].map((gun) => gun.snapshot()) }
+  }
+
+  get frameLogStatus(): { readonly pending: number; readonly dropped: number; readonly failures: number } {
+    return { pending: this.frameLogFlights.size, dropped: this.frameLogDropped, failures: this.frameLogFailureCount }
   }
 
   private async onOnline(transportSignal?: AbortSignal): Promise<void> {

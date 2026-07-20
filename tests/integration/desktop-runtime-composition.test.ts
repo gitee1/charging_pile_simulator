@@ -52,7 +52,11 @@ describe('desktop runtime composition', () => {
       const exportedFrames = await readFile(path.join(destination, 'frames.txt'), 'utf8')
       expect(exportedFrames).toContain('type=0x01')
       expect(exportedFrames).toContain(`hex=${String(outbound[0].hex)}`)
-    } finally { await composition.close(); await app.close(); await platform.close() }
+      expect((await app.execute('logExport', { kind: 'logs', redactSensitive: true })).ok).toBe(true)
+      const maskedFrames = await readFile(path.join(destination, 'frames.txt'), 'utf8')
+      expect(maskedFrames).toContain(`type=0x01`)
+      expect(maskedFrames).toContain(`hex=${String(outbound[0].hex)}`)
+    } finally { await closeInOrder([() => composition.close(), () => app.close(), () => platform.close()]) }
   })
 
   it('starts configured piles over real TCP and routes named runtime commands', async () => {
@@ -318,3 +322,13 @@ describe('desktop runtime composition', () => {
     }
   })
 })
+
+async function closeInOrder(operations: readonly (() => Promise<void>)[]): Promise<void> {
+  const failures: unknown[] = []
+  for (const operation of operations) {
+    const [result] = await Promise.allSettled([Promise.resolve().then(operation)])
+    if (result.status === 'rejected') failures.push(result.reason)
+  }
+  if (failures.length === 1) throw failures[0]
+  if (failures.length > 1) throw new AggregateError(failures, 'Desktop integration cleanup failed')
+}
