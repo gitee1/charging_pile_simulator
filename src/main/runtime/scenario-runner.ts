@@ -153,7 +153,7 @@ export class ScenarioRunner {
   private readonly pendingScenarioKeys = new Set<string>()
   private readonly eventFlights = new Set<Promise<void>>()
   private readonly pendingFaults = new Map<string, ScenarioFault[]>()
-  private readonly targets: readonly ScenarioTarget[]
+  private readonly targets: ScenarioTarget[]
   private readonly templateStore: ScenarioTemplateStore
   private readonly scheduler: ScenarioScheduler
   private timer?: unknown
@@ -175,6 +175,33 @@ export class ScenarioRunner {
   }
 
   get pendingParameters(): Readonly<RunningParameters> { return { ...this.pending } }
+
+  registerTargets(targets: readonly ScenarioTarget[]): void {
+    if (this.closed) throw new Error('Scenario runner is closed')
+    for (const target of targets) {
+      const key = targetKey(target)
+      const existing = this.targets.find((candidate) => targetKey(candidate) === key)
+      if (existing && existing.pileType !== target.pileType) throw new Error(`Scenario target type changed: ${target.pileId}/${target.gunId}`)
+      if (!existing) this.targets.push({ ...target })
+    }
+  }
+
+  unregisterTargets(targets: readonly ScenarioTarget[]): void {
+    const keys = new Set(targets.map(targetKey))
+    for (let index = this.targets.length - 1; index >= 0; index -= 1) {
+      if (keys.has(targetKey(this.targets[index]))) this.targets.splice(index, 1)
+    }
+    for (const key of keys) {
+      this.scopedPending.delete(key)
+      this.states.delete(key)
+      this.scenarios.delete(key)
+      this.pendingScenarioKeys.delete(key)
+      this.pendingFaults.delete(key)
+      this.targetGenerations.delete(key)
+    }
+    this.clearTimer()
+    this.scheduleTick()
+  }
 
   resolveScope(scope: ScenarioScope): ScenarioTarget[] {
     if (scope.kind === 'CURRENT_GUN') return [{ ...scope.target }]

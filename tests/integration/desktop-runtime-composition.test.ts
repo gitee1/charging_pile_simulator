@@ -2,14 +2,21 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
 import { loadBundledDefaultScenarios } from '../../src/main/persistence/default-scenarios'
+import type { PileRuntime } from '../../src/main/runtime/pile-runtime'
+import type { ScenarioRunner } from '../../src/main/runtime/scenario-runner'
 import { DesktopRuntimeComposition } from '../../src/main/services/desktop-runtime-composition'
 import { AppService } from '../../src/main/services/app-service'
 import { serializeDto } from '../../src/shared/ipc-contract'
 import { FakePlatform } from './fake-platform'
+
+type CompositionInternals = {
+  readonly runtimes: Map<string, PileRuntime>
+  readonly runners: Map<string, ScenarioRunner>
+}
 
 describe('desktop runtime composition', () => {
   it('starts configured piles over real TCP and routes named runtime commands', async () => {
@@ -69,5 +76,64 @@ describe('desktop runtime composition', () => {
         powerWatts: 5_000n, voltageTenths: 6_100n, speed: 60,
       })
     } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
+  it('keeps all same-type runtimes unchanged when one preflight rejects the scenario', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-atomic-scenario-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    try {
+      const config = (pileCode: string) => ({ pileCode, pileType: 'AC' as const, ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM' as const, simNumber: '', carrier: 'OTHER' as const, host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING' as const, unpluggedStartPolicy: 'V16_WAIT_60_SECONDS' as const, billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES' as const, defaultScenarioId: 'desktop-ac' })
+      for (const pileCode of ['10000000000001', '10000000000002'])
+        expect((await app.execute('pileCreate', { config: config(pileCode) })).ok).toBe(true)
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+      const initial = { ...baseline, id: 'desktop-ac', voltageV: '610.0' }
+      const pending = { ...initial, id: 'desktop-ac-next', voltageV: '720.0' }
+      expect((await app.execute('scenarioSave', { scenarioId: initial.id, scenario: initial })).ok).toBe(true)
+      expect((await app.execute('scenarioSave', { scenarioId: pending.id, scenario: pending })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: ['10000000000001', '10000000000002'] })).ok).toBe(true)
+      expect((await app.execute('scenarioApply', { pileId: '10000000000001', gunId: '01', pileType: 'AC', scenarioId: initial.id, scope: 'all-same-type' })).ok).toBe(true)
+      const { runtimes } = composition as unknown as CompositionInternals
+      vi.spyOn(runtimes.get('10000000000002')!, 'canApplyScenarioSnapshots').mockReturnValue(false)
+
+      const rejected = await app.execute('scenarioApply', {
+        pileId: '10000000000001', gunId: '01', pileType: 'AC', scenarioId: pending.id, scope: 'all-same-type',
+      })
+
+      expect(rejected).toMatchObject({ ok: false })
+      for (const pileId of ['10000000000001', '10000000000002']) {
+        const gun = [...runtimes.get(pileId)!.guns.values()][0] as unknown as { liveScenario: { voltageTenths: bigint } }
+        expect(gun.liveScenario.voltageTenths).toBe(6_100n)
+      }
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
+  it('closes the scenario runner when stopping its runtime rejects', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-stop-cleanup-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    await repository.create({ pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    let runtime: PileRuntime | undefined
+    let runner: ScenarioRunner | undefined
+    let stop: ReturnType<typeof vi.spyOn> | undefined
+    try {
+      await composition.batchStart({ pileIds: ['10000000000001'] })
+      const internals = composition as unknown as CompositionInternals
+      runtime = internals.runtimes.get('10000000000001')!
+      runner = internals.runners.get('10000000000001')!
+      stop = vi.spyOn(runtime, 'stop').mockRejectedValueOnce(new Error('transport stop failed'))
+      const close = vi.spyOn(runner, 'close')
+
+      await expect(composition.batchStop({ pileIds: ['10000000000001'] })).rejects.toThrow('transport stop failed')
+
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      stop?.mockRestore()
+      await runtime?.stop().catch(() => undefined)
+      await runner?.close().catch(() => undefined)
+      await composition.close(); await platform.close()
+    }
   })
 })
