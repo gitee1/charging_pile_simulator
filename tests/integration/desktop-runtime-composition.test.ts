@@ -5,6 +5,7 @@ import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
+import { createGunCode, createPileCode, workResponseCodec, workSettingCodec } from '../../src/core/protocol/messages'
 import { loadBundledDefaultScenarios } from '../../src/main/persistence/default-scenarios'
 import { ExportService } from '../../src/main/persistence/export-service'
 import { SessionLog } from '../../src/main/persistence/session-log'
@@ -88,6 +89,48 @@ describe('desktop runtime composition', () => {
       expect((await app.execute('pileCreate', { config })).ok).toBe(true)
       const started = await app.execute('batchStart', { pileIds: ['10000000000001'] })
       expect(started, JSON.stringify(started)).toMatchObject({ ok: true })
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
+  it('returns strict platform DTOs after a real work setting with pending local settings only when present', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-platform-query-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    try {
+      const config = { pileCode, pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      await platform.waitForType(0x01)
+      platform.send(platform.socketForPile(pileCode), 52, 0x52,
+        workSettingCodec.encode({ pileCode, permission: 1, powerPercent: 50 }))
+      const response = await platform.waitForType(0x51, ({ sequence }) => sequence === 52)
+      expect(workResponseCodec.decode(response.body).result).toBe(0)
+
+      const effective = await app.execute('platformQuery', { pileId: pileCode })
+      expect(effective, JSON.stringify(effective)).toMatchObject({
+        ok: true,
+        value: {
+          pileCode,
+          workAllowed: true,
+          powerPercent: 50,
+          localSettings: { effective: { ratedPowerWatts: '7000', testClockOffsetMs: 0 } },
+        },
+      })
+      expect((effective as { value: { localSettings: object } }).value.localSettings).not.toHaveProperty('pending')
+
+      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      const gun = runtime.guns.get(gunCode)!
+      await gun.dispatch({ type: 'plugIn', now: Date.now() })
+      await gun.dispatch({ type: 'remoteStart', now: Date.now(), request: { transactionId: Buffer.alloc(16, 1), pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1n } })
+      runtime.updateLocalSettings({ ratedPowerWatts: 6_000n, testClockOffsetMs: 1_000 })
+
+      expect(await app.execute('platformQuery', { pileId: pileCode })).toMatchObject({
+        ok: true,
+        value: { localSettings: { pending: { ratedPowerWatts: '6000', testClockOffsetMs: 1_000 } } },
+      })
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 

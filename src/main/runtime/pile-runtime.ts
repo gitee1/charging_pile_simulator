@@ -364,7 +364,7 @@ export class PileRuntime {
     })
     return Object.freeze({
       effective: serialize(this.effectiveLocalSettings),
-      pending: this.pendingLocalSettings ? serialize(this.pendingLocalSettings) : undefined,
+      ...(this.pendingLocalSettings ? { pending: serialize(this.pendingLocalSettings) } : {}),
     })
   }
 
