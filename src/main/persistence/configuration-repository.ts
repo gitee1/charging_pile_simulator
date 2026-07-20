@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 
 import { z } from 'zod'
@@ -5,7 +6,12 @@ import { z } from 'zod'
 import { pileConfigSchema, pileListSchema, type PileConfig, type PileInput } from '../../core/domain/models'
 import { JsonRepository } from './json-repository'
 
-const documentSchema = z.object({ schemaVersion: z.literal(1), piles: pileListSchema.max(10) }).strict()
+const storageKeySchema = z.string().regex(/^[A-Za-z0-9-]+$/)
+const documentSchema = z.object({
+  schemaVersion: z.literal(1),
+  piles: pileListSchema.max(10),
+  orderStorageKeys: z.record(z.string(), storageKeySchema).optional(),
+}).strict()
 const queues = new Map<string, Promise<unknown>>()
 const identityFields = new Set<keyof PileConfig>(['pileCode', 'pileType', 'gunCount', 'protocolVersion'])
 
@@ -35,18 +41,27 @@ export class ConfigurationRepository {
     return pile ? structuredClone(pile) : null
   }
 
+  async listWithOrderStorageKeys(): Promise<readonly { config: PileConfig; orderStorageKey: string }[]> {
+    const document = await this.load()
+    return document.piles.map((config) => ({
+      config: structuredClone(config),
+      orderStorageKey: document.orderStorageKeys?.[config.pileCode] ?? config.pileCode,
+    }))
+  }
+
   create(input: PileInput): Promise<PileConfig> {
-    return this.mutate(async (piles) => {
+    return this.mutate(async (piles, orderStorageKeys) => {
       const pile = pileConfigSchema.parse(input)
       if (piles.some((candidate) => candidate.pileCode === pile.pileCode)) throw new Error(`Duplicate pile code: ${pile.pileCode}`)
       if (piles.length >= 10) throw new RangeError('Pile configuration capacity is 10')
       piles.push(pile)
+      orderStorageKeys[pile.pileCode] = randomUUID()
       return pile
     })
   }
 
   copy(sourcePileCode: string, input: { readonly pileCode?: string; readonly name?: string } | string): Promise<PileConfig> {
-    return this.mutate(async (piles) => {
+    return this.mutate(async (piles, orderStorageKeys) => {
       const source = piles.find((candidate) => candidate.pileCode === sourcePileCode)
       if (!source) throw new Error(`Pile not found: ${sourcePileCode}`)
       if (piles.length >= 10) throw new RangeError('Pile configuration capacity is 10')
@@ -55,12 +70,13 @@ export class ConfigurationRepository {
       const copy = pileConfigSchema.parse({ ...source, pileCode })
       if (piles.some((candidate) => candidate.pileCode === copy.pileCode)) throw new Error(`Duplicate pile code: ${copy.pileCode}`)
       piles.push(copy)
+      orderStorageKeys[copy.pileCode] = randomUUID()
       return copy
     })
   }
 
   update(pileCode: string, patch: Partial<PileInput>): Promise<PileConfig> {
-    return this.mutate(async (piles) => {
+    return this.mutate(async (piles, orderStorageKeys) => {
       const index = piles.findIndex((candidate) => candidate.pileCode === pileCode)
       if (index < 0) throw new Error(`Pile not found: ${pileCode}`)
       const current = piles[index]
@@ -70,16 +86,21 @@ export class ConfigurationRepository {
       if (next.pileCode !== pileCode && piles.some((candidate, candidateIndex) => candidateIndex !== index && candidate.pileCode === next.pileCode))
         throw new Error(`Duplicate pile code: ${next.pileCode}`)
       piles[index] = next
+      if (next.pileCode !== pileCode) {
+        orderStorageKeys[next.pileCode] = orderStorageKeys[pileCode] ?? pileCode
+        delete orderStorageKeys[pileCode]
+      }
       return next
     })
   }
 
   delete(pileCode: string): Promise<boolean> {
-    return this.mutate(async (piles) => {
+    return this.mutate(async (piles, orderStorageKeys) => {
       const index = piles.findIndex((candidate) => candidate.pileCode === pileCode)
       if (index < 0) return false
       if (!await this.isStopped(pileCode)) throw new Error('Pile may only be deleted while stopped')
       piles.splice(index, 1)
+      delete orderStorageKeys[pileCode]
       return true
     })
   }
@@ -87,21 +108,46 @@ export class ConfigurationRepository {
   replaceAll(input: readonly PileInput[]): Promise<readonly PileConfig[]> {
     return this.enqueue(async () => {
       const validated = pileListSchema.max(10).parse(input)
-      await this.repository.save({ schemaVersion: 1, piles: validated })
+      const current = await this.load()
+      const available = new Map(current.piles.map((pile) => [pile.pileCode, pile]))
+      const storageKeys = Object.fromEntries(current.piles.map((pile) => [
+        pile.pileCode,
+        current.orderStorageKeys?.[pile.pileCode] ?? pile.pileCode,
+      ]))
+      const orderStorageKeys: Record<string, string> = {}
+      for (const pile of validated) {
+        const exact = available.get(pile.pileCode)
+        if (exact) {
+          orderStorageKeys[pile.pileCode] = storageKeys[exact.pileCode]
+          available.delete(exact.pileCode)
+        }
+      }
+      for (const pile of validated) {
+        if (orderStorageKeys[pile.pileCode]) continue
+        const matches = [...available.values()].filter((candidate) => samePileExceptCode(candidate, pile))
+        const previous = matches.length === 1 ? matches[0] : undefined
+        orderStorageKeys[pile.pileCode] = previous ? storageKeys[previous.pileCode] : randomUUID()
+        if (previous) available.delete(previous.pileCode)
+      }
+      await this.repository.save({ schemaVersion: 1, piles: validated, orderStorageKeys })
       return structuredClone(validated)
     })
   }
 
   private async load(): Promise<z.output<typeof documentSchema>> {
-    return await this.repository.load() ?? { schemaVersion: 1, piles: [] }
+    return await this.repository.load() ?? { schemaVersion: 1, piles: [], orderStorageKeys: {} }
   }
 
-  private mutate<T>(operation: (piles: PileConfig[]) => Promise<T>): Promise<T> {
+  private mutate<T>(operation: (piles: PileConfig[], orderStorageKeys: Record<string, string>) => Promise<T>): Promise<T> {
     return this.enqueue(async () => {
       const document = await this.load()
       const piles = [...document.piles]
-      const result = await operation(piles)
-      await this.repository.save({ schemaVersion: 1, piles })
+      const orderStorageKeys = Object.fromEntries(piles.map((pile) => [
+        pile.pileCode,
+        document.orderStorageKeys?.[pile.pileCode] ?? pile.pileCode,
+      ]))
+      const result = await operation(piles, orderStorageKeys)
+      await this.repository.save({ schemaVersion: 1, piles, orderStorageKeys })
       return structuredClone(result)
     })
   }
@@ -113,4 +159,9 @@ export class ConfigurationRepository {
     void current.finally(() => { if (queues.get(this.key) === current) queues.delete(this.key) }).catch(() => undefined)
     return current
   }
+}
+
+function samePileExceptCode(left: PileConfig, right: PileConfig): boolean {
+  const withoutCode = (pile: PileConfig) => Object.entries(pile).filter(([field]) => field !== 'pileCode')
+  return JSON.stringify(withoutCode(left)) === JSON.stringify(withoutCode(right))
 }

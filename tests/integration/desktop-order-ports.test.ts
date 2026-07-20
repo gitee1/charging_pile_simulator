@@ -119,6 +119,58 @@ describe('desktop order operation ports', () => {
     }
   })
 
+  it('retains order ownership when a stopped pile code is changed', async () => {
+    const renamedPileCode = '10000000000009'
+    const fixture = await createFixture()
+    try {
+      await settleZeroEnergyOrder(fixture.runtime)
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.automaticAttempts).toBe(1))
+      await fixture.composition.batchStop({ pileIds: [pileCode] })
+
+      await expect(fixture.app.execute('pileUpdate', {
+        pileId: pileCode,
+        config: { pileCode: renamedPileCode },
+      })).resolves.toMatchObject({ ok: true, value: { pileCode: renamedPileCode } })
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { orderId, status: 'zero-energy', retryCount: 0 },
+      })
+
+      await fixture.composition.batchStart({ pileIds: [renamedPileCode] })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { accepted: true },
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('retains order ownership when configuration import replaces a pile code', async () => {
+    const renamedPileCode = '10000000000008'
+    const fixture = await createFixture()
+    try {
+      await settleZeroEnergyOrder(fixture.runtime)
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.automaticAttempts).toBe(1))
+      await fixture.composition.batchStop({ pileIds: [pileCode] })
+      const previous = await fixture.configurations.get(pileCode)
+      if (!previous) throw new Error('pile configuration disappeared before replacement')
+
+      await fixture.configurations.replaceAll([{ ...previous, pileCode: renamedPileCode }])
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { orderId, status: 'zero-energy', retryCount: 0 },
+      })
+      await fixture.composition.batchStart({ pileIds: [renamedPileCode] })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { accepted: true },
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
+
   it('rejects an order id owned by more than one pile as ambiguous', async () => {
     const secondPileCode = '10000000000002'
     const fixture = await createFixture([pileCode, secondPileCode])
@@ -205,6 +257,7 @@ describe('desktop order operation ports', () => {
 async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise<{
   readonly app: AppService
   readonly composition: DesktopRuntimeComposition
+  readonly configurations: ConfigurationRepository
   readonly platform: FakePlatform
   readonly runtime: PileRuntime
   readonly runtimes: Map<string, PileRuntime>
@@ -256,6 +309,7 @@ async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise
   return {
     app,
     composition,
+    configurations: repository,
     platform,
     runtime,
     runtimes: internals.runtimes,

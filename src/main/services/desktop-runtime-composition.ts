@@ -68,13 +68,13 @@ export class DesktopRuntimeComposition {
 
   async batchStart(request: Record<string, unknown>): Promise<{ started: string[] }> {
     const pileIds = Array.isArray(request.pileIds) ? request.pileIds.map(String) : []
-    const configs = await this.configurations.list()
+    const configs = await this.configurations.listWithOrderStorageKeys()
     for (const pileId of pileIds) {
       if (this.runtimes.has(pileId)) continue
-      const config = configs.find(({ pileCode }) => pileCode === pileId)
-      if (!config) throw new Error(`Pile not found: ${pileId}`)
-      await this.ensureOrderRepository(pileId)
-      const runtime = this.createRuntime(config)
+      const entry = configs.find(({ config }) => config.pileCode === pileId)
+      if (!entry) throw new Error(`Pile not found: ${pileId}`)
+      await this.ensureOrderRepository(entry.orderStorageKey)
+      const runtime = this.createRuntime(entry.config, entry.orderStorageKey)
       this.runtimes.set(pileId, runtime)
       try { await runtime.start() } catch (error) {
         if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
@@ -182,7 +182,7 @@ export class DesktopRuntimeComposition {
     return this.closeFlight
   }
 
-  private createRuntime(config: PileConfig): PileRuntime {
+  private createRuntime(config: PileConfig, orderStorageKey: string): PileRuntime {
     const gunCodes = Array.from({ length: config.gunCount }, (_, index) => createGunCode(String(index + 1).padStart(2, '0')))
     const targets = gunCodes.map((gunId) => ({ pileId: config.pileCode, gunId, pileType: config.pileType }))
     let runner = this.runnersByType.get(config.pileType)
@@ -190,7 +190,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, config.pileCode)) })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)) })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
@@ -268,9 +268,9 @@ export class DesktopRuntimeComposition {
         }
       }
     }
-    const configs = await this.configurations.list()
-    for (const { pileCode } of configs) {
-      const repository = await this.ensureOrderRepository(pileCode)
+    const configs = await this.configurations.listWithOrderStorageKeys()
+    for (const { config: { pileCode }, orderStorageKey } of configs) {
+      const repository = await this.ensureOrderRepository(orderStorageKey)
       const state = repository.read(orderId)
       if (state) candidates.push({ kind: 'settled', pileId: pileCode, runtime: this.runtimes.get(pileCode), state })
     }
@@ -279,11 +279,11 @@ export class DesktopRuntimeComposition {
     return candidates[0]
   }
 
-  private async ensureOrderRepository(pileId: string): Promise<JsonBillRetryRepository> {
-    let repository = this.orderRepositories.get(pileId)
+  private async ensureOrderRepository(orderStorageKey: string): Promise<JsonBillRetryRepository> {
+    let repository = this.orderRepositories.get(orderStorageKey)
     if (!repository) {
-      repository = new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, pileId))
-      this.orderRepositories.set(pileId, repository)
+      repository = new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey))
+      this.orderRepositories.set(orderStorageKey, repository)
     }
     await repository.initialize()
     return repository
