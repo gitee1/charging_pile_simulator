@@ -4,15 +4,21 @@ import { createAppService } from './services/app-service'
 import { ExportService } from './persistence/export-service'
 import { registerIpcHandlers } from './ipc/register-handlers'
 import { WINDOW_OPTIONS, configureWindowSecurity } from './window-options'
+import { DesktopRuntimeComposition } from './services/desktop-runtime-composition'
 
 let mainWindow: BrowserWindow | undefined
 let disposeHandlers: (() => void) | undefined
 let appService: Awaited<ReturnType<typeof createAppService>> | undefined
+let runtimeComposition: DesktopRuntimeComposition | undefined
 let quitting = false
 
 async function createWindow(): Promise<void> {
+  const dataRoot = join(app.getPath('userData'), 'data')
+  const composition = new DesktopRuntimeComposition({ dataRoot, publish: (snapshot) => appService?.publishSnapshot(snapshot) })
   const service = await createAppService({
-    dataRoot: join(app.getPath('userData'), 'data'),
+    dataRoot,
+    runtimeCommandService: composition.commandService,
+    operationPorts: composition.operationPorts,
     approvedFilePort: {
       requestContent: async () => {
         const result = await dialog.showOpenDialog({ properties: ['openFile'] })
@@ -36,7 +42,9 @@ async function createWindow(): Promise<void> {
       },
     },
   })
+  runtimeComposition = composition
   appService = service
+  service.publishSnapshot(await composition.snapshot())
   const preload = join(__dirname, '../preload/index.js')
   mainWindow = new BrowserWindow({ ...WINDOW_OPTIONS, webPreferences: { ...WINDOW_OPTIONS.webPreferences, preload } })
   configureWindowSecurity(mainWindow.webContents, session.defaultSession)
@@ -56,10 +64,11 @@ app.on('before-quit', (event) => {
   const dispose = disposeHandlers
   disposeHandlers = undefined
   dispose?.()
-  void appService?.close().then(
-    () => { appService = undefined; app.quit() },
-    (error) => { console.error('Failed to close AppService during shutdown', error); appService = undefined; app.quit() },
-  )
+  const services = [runtimeComposition?.close(), appService?.close()].filter((flight): flight is Promise<void> => Boolean(flight))
+  void Promise.allSettled(services).then((results) => {
+    for (const result of results) if (result.status === 'rejected') console.error('Failed to close desktop service during shutdown', result.reason)
+    runtimeComposition = undefined; appService = undefined; app.quit()
+  })
 })
 
 export { createWindow }
