@@ -30,8 +30,13 @@ const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toStr
         :class="{ invalid: entry.error }"
       >{{ entry.parseResult }} · {{ entry.crc }}</span><span class="summary">{{ entry.summary }}</span><code v-if="!compact">{{ entry.hex }}</code>
     </div>
+    <span
+      v-if="compact && !store.entries.length"
+      class="compact-empty"
+      data-compact-empty
+    >暂无日志</span>
     <ElEmpty
-      v-if="!store.entries.length"
+      v-else-if="!store.entries.length"
       :image-size="42"
       description="暂无协议日志"
     />
@@ -39,5 +44,5 @@ const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toStr
 </template>
 
 <style scoped>
-.protocol-table{min-width:920px}.log-head,.log-row{display:grid;grid-template-columns:138px 145px 54px 58px 118px minmax(150px,1fr) minmax(190px,1.3fr);align-items:center;gap:8px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--color-border);font-size:10px}.log-head{position:sticky;z-index:2;top:0;background:#f7f9fc;color:var(--color-muted)}.log-row time{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log-row code{overflow:auto;font-family:Consolas,monospace;white-space:nowrap}.summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.invalid{color:var(--color-danger)}.compact{min-width:0;width:100%}.compact .log-row{grid-template-columns:52px 52px minmax(0,1fr);min-height:28px;padding:2px 0;border:0}.compact .log-row:nth-child(n+4){display:none}.compact time{display:none}.compact .summary{font-size:10px}
+.protocol-table{min-width:920px}.log-head,.log-row{display:grid;grid-template-columns:138px 145px 54px 58px 118px minmax(150px,1fr) minmax(190px,1.3fr);align-items:center;gap:8px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--color-border);font-size:10px}.log-head{position:sticky;z-index:2;top:0;background:#f7f9fc;color:var(--color-muted)}.log-row time{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log-row code{overflow:auto;font-family:Consolas,monospace;white-space:nowrap}.summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.invalid{color:var(--color-danger)}.compact{min-width:0;width:100%}.compact .log-row{grid-template-columns:52px 52px minmax(0,1fr);min-height:28px;padding:2px 0;border:0}.compact .log-row:nth-child(n+4){display:none}.compact time{display:none}.compact .summary{font-size:10px}.compact-empty{color:var(--color-muted);font-size:10px}
 </style>

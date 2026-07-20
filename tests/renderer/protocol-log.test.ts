@@ -52,6 +52,8 @@ describe('protocol log views', () => {
     expect(view.find('[data-fullscreen-log]').exists()).toBe(true)
     const dock = mount(ProtocolDock, { props: { store }, global: { plugins: [ElementPlus] } })
     expect(dock.text()).toContain('协议日志')
+    expect(dock.find('.el-empty').exists()).toBe(false)
+    expect(dock.find('[data-compact-empty]').exists()).toBe(true)
     expect(dock.find('[aria-label="暂停日志滚动"]').exists()).toBe(true)
     expect(dock.find('[aria-label="打开完整协议日志"]').exists()).toBe(true)
   })
