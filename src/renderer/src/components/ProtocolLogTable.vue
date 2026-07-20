@@ -1,0 +1,43 @@
+<script setup lang="ts">
+import { ElEmpty, ElTag } from 'element-plus'
+import { getLogsStore, type LogsStore } from '../stores/logs'
+const props = defineProps<{ store?: LogsStore; compact?: boolean }>()
+const store = props.store ?? getLogsStore()
+const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toString(16).padStart(2, '0').toUpperCase()}`
+</script>
+
+<template>
+  <div
+    class="protocol-table"
+    :class="{ compact }"
+  >
+    <div
+      v-if="!compact"
+      class="log-head"
+    >
+      <span>时间</span><span>桩 / 枪</span><span>方向</span><span>类型</span><span>解析 / CRC</span><span>摘要</span><span>完整 HEX</span>
+    </div>
+    <div
+      v-for="entry in store.entries"
+      :key="`${entry.timestamp}:${entry.direction}:${entry.sequence}`"
+      class="log-row"
+      data-log-row
+    >
+      <time>{{ entry.timestamp }}</time><span v-if="!compact">{{ entry.pileId || '--' }} / {{ entry.gunId || '--' }}</span><ElTag :type="entry.direction === 'IN' ? 'primary' : 'info'">
+        {{ entry.direction || '--' }}
+      </ElTag><strong>{{ typeLabel(entry.type) }}</strong><span
+        v-if="!compact"
+        :class="{ invalid: entry.error }"
+      >{{ entry.parseResult }} · {{ entry.crc }}</span><span class="summary">{{ entry.summary }}</span><code v-if="!compact">{{ entry.hex }}</code>
+    </div>
+    <ElEmpty
+      v-if="!store.entries.length"
+      :image-size="42"
+      description="暂无协议日志"
+    />
+  </div>
+</template>
+
+<style scoped>
+.protocol-table{min-width:920px}.log-head,.log-row{display:grid;grid-template-columns:138px 145px 54px 58px 118px minmax(150px,1fr) minmax(190px,1.3fr);align-items:center;gap:8px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--color-border);font-size:10px}.log-head{position:sticky;z-index:2;top:0;background:#f7f9fc;color:var(--color-muted)}.log-row time{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log-row code{overflow:auto;font-family:Consolas,monospace;white-space:nowrap}.summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.invalid{color:var(--color-danger)}.compact{min-width:0;width:100%}.compact .log-row{grid-template-columns:52px 52px minmax(0,1fr);min-height:28px;padding:2px 0;border:0}.compact .log-row:nth-child(n+4){display:none}.compact time{display:none}.compact .summary{font-size:10px}
+</style>

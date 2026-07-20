@@ -1,0 +1,53 @@
+import { reactive } from 'vue'
+
+import type { PreloadApi } from '../../../preload/api'
+import type { OperationResult, RequestOf } from '../../../shared/ipc-contract'
+
+export interface LogFilters { pileId?: string; gunId?: string; type?: number; direction?: 'in' | 'out'; error?: boolean; from?: number; to?: number; keyword?: string }
+export interface LogEntry { timestamp: number; pileId: string; gunId: string; direction: string; sequence?: number; type?: number; parseResult: string; crc: string; hex: string; summary: string; error: boolean }
+type LogsApi = Partial<Pick<PreloadApi, 'logQuery' | 'logExport'>>
+const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+const text = (value: unknown, fallback = '') => value === undefined || value === null ? fallback : String(value)
+const validResult = (operation: string, value: unknown): value is OperationResult<unknown> => { const result = record(value); return result.contractVersion === 'v1' && result.operation === operation && typeof result.ok === 'boolean' }
+const sanitizeSummary = (value: unknown) => text(value)
+  .replace(/\b(card|physicalCard|logicalCard|vin)=\S+/gi, '$1=<masked>')
+  .replace(/\b[0-9A-Fa-f]{16}\b/g, (card) => `${'*'.repeat(12)}${card.slice(-4)}`)
+  .replace(/\b[A-HJ-NPR-Z0-9]{17}\b/gi, (vin) => `${'*'.repeat(13)}${vin.slice(-4)}`)
+function normalizeEntry(value: unknown): LogEntry {
+  const source = record(value); const type = Number(source.type); const sequence = Number(source.sequence)
+  const parseResult = text(source.parseResult ?? source.detail, 'OK'); const direction = text(source.direction).toUpperCase()
+  return { timestamp: Number(source.timestamp ?? source.at ?? 0), pileId: text(source.pileId), gunId: text(source.gunId), direction, ...(Number.isInteger(sequence) ? { sequence } : {}), ...(Number.isInteger(type) ? { type } : {}), parseResult, crc: text(source.crc, 'NOT_CHECKED').toUpperCase(), hex: text(source.hex ?? source.rawHex), summary: sanitizeSummary(source.summary ?? source.message ?? source.kind ?? parseResult), error: source.error === true || /ERROR|INVALID/i.test(`${parseResult}:${source.crc}`) }
+}
+declare global { interface Window { ykc: PreloadApi } }
+const rendererApi = (): LogsApi => typeof window !== 'undefined' && window.ykc ? window.ykc : {}
+
+export function createLogsStore(api: LogsApi = rendererApi(), limit = 500) {
+  const state = reactive({ filters: {} as LogFilters, entries: [] as LogEntry[], nextCursor: '', malformedCount: 0, rolledFileCount: 0, paused: false, backlogCount: 0, busy: false, error: '', notice: '' })
+  const query = async (cursor?: string) => {
+    state.busy = true; state.error = ''
+    try {
+      if (!api.logQuery) throw new Error('当前环境不支持日志查询')
+      const request = { pageSize: 100, ...state.filters, ...(cursor ? { cursor } : {}) } as RequestOf<'logQuery'>
+      const result = await api.logQuery(request)
+      if (!validResult('logQuery', result)) throw new Error('服务返回格式不正确')
+      if (!result.ok) { state.error = result.error.message; return null }
+      return record(result.value)
+    } catch (error) { state.error = error instanceof Error ? error.message : '日志查询失败'; return null } finally { state.busy = false }
+  }
+  const refresh = async () => { const value = await query(); if (!value) return false; const items = Array.isArray(value.items) ? value.items.map(normalizeEntry) : []; state.entries = items.slice(0, limit); state.nextCursor = text(value.nextCursor); state.malformedCount = Array.isArray(value.malformed) ? value.malformed.length : 0; state.rolledFileCount = Number(value.rolledFileCount ?? 0); return true }
+  return {
+    get filters() { return { ...state.filters } }, get entries() { return state.entries as readonly LogEntry[] }, get nextCursor() { return state.nextCursor }, get malformedCount() { return state.malformedCount }, get rolledFileCount() { return state.rolledFileCount }, get paused() { return state.paused }, get backlogCount() { return state.backlogCount }, get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice },
+    setFilters(filters: LogFilters) { state.filters = Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined && value !== '')) as LogFilters },
+    replaceEntries(entries: readonly unknown[]) { state.entries = entries.map(normalizeEntry).slice(0, limit) }, refresh,
+    async loadMore() { if (!state.nextCursor) return false; const value = await query(state.nextCursor); if (!value) return false; const items = Array.isArray(value.items) ? value.items.map(normalizeEntry) : []; state.entries = [...state.entries, ...items].slice(0, limit); state.nextCursor = text(value.nextCursor); state.malformedCount += Array.isArray(value.malformed) ? value.malformed.length : 0; state.rolledFileCount = Number(value.rolledFileCount ?? state.rolledFileCount); return true },
+    pause() { state.paused = true },
+    async resume() { state.paused = false; state.backlogCount = 0; return refresh() },
+    pushLive(entry: unknown) { if (state.paused) { state.backlogCount += 1; return } state.entries = [normalizeEntry(entry), ...state.entries].slice(0, limit) },
+    async exportLogs(redactSensitive: boolean) { state.busy = true; state.error = ''; state.notice = ''; try { if (!api.logExport) throw new Error('当前环境不支持日志导出'); const result = await api.logExport({ kind: 'logs', redactSensitive }); if (!validResult('logExport', result)) throw new Error('服务返回格式不正确'); if (!result.ok) { state.error = result.error.message; return false } const value = record(result.value); if (value.canceled === true) { state.notice = '已取消导出'; return false } state.notice = '日志导出成功'; return true } catch (error) { state.error = error instanceof Error ? error.message : '日志导出失败'; return false } finally { state.busy = false } },
+  }
+}
+
+export type LogsStore = ReturnType<typeof createLogsStore>
+let singleton: LogsStore | undefined
+export function getLogsStore(): LogsStore { singleton ??= createLogsStore(); return singleton }
+export function resetLogsStoreForTests(): void { singleton = undefined }
