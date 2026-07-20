@@ -21,8 +21,11 @@ describe('desktop order operation ports', () => {
   it('queries a real settled order and delegates eligible manual resend to its runtime', async () => {
     const fixture = await createFixture()
     try {
-      const state = await settleZeroEnergyOrder(fixture.runtime)
+      await settleZeroEnergyOrder(fixture.runtime)
       await fixture.platform.waitForType(MessageType.TRANSACTION_RECORD)
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.automaticAttempts).toBe(1))
+      const state = fixture.runtime.billRetries.get(orderId)
+      if (!state) throw new Error('settled bill disappeared before query')
       const queried = await fixture.app.execute('orderQuery', { orderId })
 
       expect(queried).toMatchObject({
@@ -32,7 +35,7 @@ describe('desktop order operation ports', () => {
           status: 'zero-energy',
           modelCode: state.bill.model.modelCode,
           clockOffsetMs: state.bill.clockOffsetMs,
-          retryCount: state.automaticAttempts + state.manualAttempts,
+          retryCount: 0,
         },
       })
 
@@ -44,6 +47,10 @@ describe('desktop order operation ports', () => {
         expect(fixture.platform.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD)).toHaveLength(writesBefore + 1)
       })
       expect(fixture.runtime.billRetries.get(orderId)?.manualAttempts).toBe(1)
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { retryCount: 1 },
+      })
     } finally {
       await fixture.close()
     }
@@ -77,21 +84,138 @@ describe('desktop order operation ports', () => {
       await fixture.close()
     }
   })
+
+  it('retains settled orders across stop and restores resend ownership after restart', async () => {
+    const fixture = await createFixture()
+    try {
+      await settleZeroEnergyOrder(fixture.runtime)
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.automaticAttempts).toBe(1))
+
+      await fixture.composition.batchStop({ pileIds: [pileCode] })
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { orderId, status: 'zero-energy', retryCount: 0 },
+      })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'ORDER_NOT_RESENDABLE' },
+      })
+
+      await fixture.composition.batchStart({ pileIds: [pileCode] })
+      const restarted = fixture.runtimes.get(pileCode)
+      if (!restarted) throw new Error('desktop runtime was not restarted')
+      await vi.waitFor(() => expect(restarted.billRetries.get(orderId)?.automaticAttempts).toBe(1))
+      const writesBefore = fixture.platform.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD).length
+
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { accepted: true },
+      })
+      await vi.waitFor(() => {
+        expect(fixture.platform.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD).length).toBeGreaterThan(writesBefore)
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('rejects an order id owned by more than one pile as ambiguous', async () => {
+    const secondPileCode = '10000000000002'
+    const fixture = await createFixture([pileCode, secondPileCode])
+    try {
+      await settleZeroEnergyOrder(fixture.runtimes.get(pileCode)!, pileCode)
+      await settleZeroEnergyOrder(fixture.runtimes.get(secondPileCode)!, secondPileCode)
+
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'AMBIGUOUS_ORDER' },
+      })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'AMBIGUOUS_ORDER' },
+      })
+      expect(fixture.runtimes.get(pileCode)?.billRetries.get(orderId)?.manualAttempts).toBe(0)
+      expect(fixture.runtimes.get(secondPileCode)?.billRetries.get(orderId)?.manualAttempts).toBe(0)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('queries a real active transaction and keeps it ineligible for manual resend', async () => {
+    const fixture = await createFixture()
+    try {
+      const attempt = await startActiveOrder(fixture.runtime, pileCode)
+
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: {
+          orderId,
+          status: 'active',
+          modelCode: attempt.model.modelCode,
+          clockOffsetMs: attempt.clockOffsetMs,
+          retryCount: 0,
+        },
+      })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'ORDER_NOT_RESENDABLE' },
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('maps a rejected platform confirmation to illegal and keeps it eligible for resend', async () => {
+    const fixture = await createFixture()
+    try {
+      await settleZeroEnergyOrder(fixture.runtime)
+      const socket = fixture.platform.socketForPile(pileCode as never)
+      fixture.platform.send(socket, 41, MessageType.TRANSACTION_CONFIRMATION, transactionConfirmationCodec.encode({ transactionId, result: 1 }))
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.status).toBe('rejected'))
+
+      await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { orderId, status: 'illegal', retryCount: 0 },
+      })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: true,
+        value: { accepted: true },
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('propagates a runtime resend write failure without reporting acceptance', async () => {
+    const fixture = await createFixture()
+    try {
+      await settleZeroEnergyOrder(fixture.runtime)
+      vi.spyOn(fixture.runtime, 'manualResendBill').mockRejectedValueOnce(new Error('manual write failed'))
+
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'INTERNAL_ERROR', message: 'manual write failed' },
+      })
+    } finally {
+      await fixture.close()
+    }
+  })
 })
 
-async function createFixture(): Promise<{
+async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise<{
   readonly app: AppService
   readonly composition: DesktopRuntimeComposition
   readonly platform: FakePlatform
   readonly runtime: PileRuntime
+  readonly runtimes: Map<string, PileRuntime>
   readonly close: () => Promise<void>
 }> {
   const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-orders-'))
   const platform = new FakePlatform()
   const port = await platform.listen()
   const repository = new ConfigurationRepository({ dataRoot: root })
-  await repository.create({
-    pileCode,
+  for (const configuredPileCode of pileCodes) await repository.create({
+    pileCode: configuredPileCode,
     pileType: 'AC',
     ratedPowerKw: '7.000',
     gunCount: 1,
@@ -116,22 +240,25 @@ async function createFixture(): Promise<{
   })
   const composition = new DesktopRuntimeComposition({ dataRoot: root })
   const app = new AppService({ dataRoot: root, operationPorts: composition.operationPorts })
-  await composition.batchStart({ pileIds: [pileCode] })
-  await platform.waitForConnections(1)
+  await composition.batchStart({ pileIds: [...pileCodes] })
+  await platform.waitForConnections(pileCodes.length)
   const internals = composition as unknown as {
     runtimes: Map<string, PileRuntime>
     runners: Map<string, ScenarioRunner>
   }
-  const runtime = internals.runtimes.get(pileCode)
+  const runtime = internals.runtimes.get(pileCodes[0])
   if (!runtime) throw new Error('desktop runtime was not composed')
-  const runner = internals.runners.get(pileCode)
-  if (!runner) throw new Error('desktop scenario runner was not composed')
-  await runner.start({ kind: 'CURRENT_GUN', target: { pileId: pileCode, gunId: gunCode, pileType: 'AC' } })
+  for (const configuredPileCode of pileCodes) {
+    const runner = internals.runners.get(configuredPileCode)
+    if (!runner) throw new Error('desktop scenario runner was not composed')
+    await runner.start({ kind: 'CURRENT_GUN', target: { pileId: configuredPileCode, gunId: gunCode, pileType: 'AC' } })
+  }
   return {
     app,
     composition,
     platform,
     runtime,
+    runtimes: internals.runtimes,
     close: async () => {
       await composition.close()
       await app.close()
@@ -140,7 +267,7 @@ async function createFixture(): Promise<{
   }
 }
 
-async function settleZeroEnergyOrder(runtime: PileRuntime) {
+async function startActiveOrder(runtime: PileRuntime, targetPileCode: string) {
   const now = Date.now()
   const gun = runtime.guns.get(gunCode as never)
   if (!gun) throw new Error('desktop gun runtime was not composed')
@@ -150,7 +277,30 @@ async function settleZeroEnergyOrder(runtime: PileRuntime) {
     now,
     request: {
       transactionId,
-      pileCode: pileCode as never,
+      pileCode: targetPileCode as never,
+      gunCode: gunCode as never,
+      logicalCard: '0000000000000001' as never,
+      physicalCard: Buffer.alloc(8),
+      balance: 1n,
+    },
+  })
+  await gun.dispatch({ type: 'enterCharging', now })
+  const attempt = gun.gunState.startAttempt
+  if (!attempt) throw new Error('active order was not created by the runtime')
+  return attempt
+}
+
+async function settleZeroEnergyOrder(runtime: PileRuntime, targetPileCode = pileCode) {
+  const now = Date.now()
+  const gun = runtime.guns.get(gunCode as never)
+  if (!gun) throw new Error('desktop gun runtime was not composed')
+  await gun.dispatch({ type: 'plugIn', now })
+  await gun.dispatch({
+    type: 'remoteStart',
+    now,
+    request: {
+      transactionId,
+      pileCode: targetPileCode as never,
       gunCode: gunCode as never,
       logicalCard: '0000000000000001' as never,
       physicalCard: Buffer.alloc(8),

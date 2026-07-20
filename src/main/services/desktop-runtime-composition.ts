@@ -1,8 +1,11 @@
+import path from 'node:path'
+
 import type { PileConfig } from '../../core/domain/models'
 import type { BillRetryState } from '../../core/domain/bill-retry'
 import type { ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
 import { createGunCode, createPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
+import { JsonBillRetryRepository } from '../persistence/bill-retry-repository'
 import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
 import { PileRuntime } from '../runtime/pile-runtime'
 import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
@@ -30,6 +33,7 @@ export class DesktopRuntimeComposition {
   private readonly scenarioRuntimes = new ScenarioRuntimeRegistry()
   private readonly runtimes = new Map<string, PileRuntime>()
   private readonly runners = new Map<string, ScenarioRunner>()
+  private readonly orderRepositories = new Map<string, JsonBillRetryRepository>()
   private readonly runnersByType = new Map<'AC' | 'DC', ScenarioRunner>()
   private readonly runnerTargetOwners = new Map<ScenarioRunner, Map<string, { target: ScenarioTarget; owners: Set<PileRuntime> }>>()
   private closeFlight?: Promise<void>
@@ -69,6 +73,7 @@ export class DesktopRuntimeComposition {
       if (this.runtimes.has(pileId)) continue
       const config = configs.find(({ pileCode }) => pileCode === pileId)
       if (!config) throw new Error(`Pile not found: ${pileId}`)
+      await this.ensureOrderRepository(pileId)
       const runtime = this.createRuntime(config)
       this.runtimes.set(pileId, runtime)
       try { await runtime.start() } catch (error) {
@@ -132,25 +137,23 @@ export class DesktopRuntimeComposition {
     return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(settings?.billingModel.modelCode ?? '0001') }
   }
 
-  orderQuery(request: Record<string, unknown>): Record<string, unknown> {
+  async orderQuery(request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const orderId = String(request.orderId)
-    const order = this.findOrder(orderId)
-    if (!order) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
-    const { state } = order
-    return {
-      orderId: state.transactionKey,
-      status: orderStatus(state),
-      modelCode: state.bill.model.modelCode,
-      clockOffsetMs: state.bill.clockOffsetMs,
-      retryCount: state.automaticAttempts + state.manualAttempts,
+    const order = await this.resolveOrder(orderId)
+    if (order.kind === 'active') return {
+      orderId,
+      status: 'active',
+      modelCode: order.modelCode,
+      clockOffsetMs: order.clockOffsetMs,
+      retryCount: 0,
     }
+    return settledOrderDto(order.state)
   }
 
   async manualResend(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
     const orderId = String(request.orderId)
-    const order = this.findOrder(orderId)
-    if (!order) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
-    if (!await order.runtime.manualResendBill(orderId)) {
+    const order = await this.resolveOrder(orderId)
+    if (order.kind === 'active' || !order.runtime || !await order.runtime.manualResendBill(orderId)) {
       throw new AppServiceError(`Order is not eligible for manual resend: ${orderId}`, 'ORDER_NOT_RESENDABLE')
     }
     return { accepted: true, status: 'accepted' }
@@ -167,10 +170,12 @@ export class DesktopRuntimeComposition {
     this.closeFlight = (async () => {
       const results = await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.stop()))
       results.push(...await Promise.allSettled([...this.runnersByType.values()].map((runner) => runner.close())))
+      results.push(...await Promise.allSettled([...this.orderRepositories.values()].map((repository) => repository.close())))
       this.runtimes.clear()
       this.runners.clear()
       this.runnersByType.clear()
       this.runnerTargetOwners.clear()
+      this.orderRepositories.clear()
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
       if (failures.length) throw new AggregateError(failures, 'Desktop runtimes failed to close')
     })()
@@ -185,7 +190,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, config.pileCode)) })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
@@ -250,15 +255,70 @@ export class DesktopRuntimeComposition {
     if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
   }
 
-  private findOrder(orderId: string): { runtime: PileRuntime; state: BillRetryState } | undefined {
-    for (const runtime of this.runtimes.values()) {
-      const state = runtime.billRetries.get(orderId)
-      if (state) return { runtime, state }
+  private async resolveOrder(orderId: string): Promise<ActiveOrder | SettledOrder> {
+    const candidates: (ActiveOrder | SettledOrder)[] = []
+    for (const [pileId, runtime] of this.runtimes) {
+      for (const gun of runtime.guns.values()) {
+        const attempt = gun.gunState.startAttempt
+        if (attempt?.transactionId.toString('hex') === orderId) {
+          candidates.push({
+            kind: 'active', pileId, runtime,
+            modelCode: String(attempt.model.modelCode), clockOffsetMs: attempt.clockOffsetMs,
+          })
+        }
+      }
     }
-    return undefined
+    const configs = await this.configurations.list()
+    for (const { pileCode } of configs) {
+      const repository = await this.ensureOrderRepository(pileCode)
+      const state = repository.read(orderId)
+      if (state) candidates.push({ kind: 'settled', pileId: pileCode, runtime: this.runtimes.get(pileCode), state })
+    }
+    if (candidates.length === 0) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
+    if (candidates.length > 1) throw new AppServiceError(`Order id is ambiguous across piles: ${orderId}`, 'AMBIGUOUS_ORDER')
+    return candidates[0]
+  }
+
+  private async ensureOrderRepository(pileId: string): Promise<JsonBillRetryRepository> {
+    let repository = this.orderRepositories.get(pileId)
+    if (!repository) {
+      repository = new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, pileId))
+      this.orderRepositories.set(pileId, repository)
+    }
+    await repository.initialize()
+    return repository
   }
 
   private async publish(): Promise<void> { await this.options.publish?.(await this.snapshot()) }
+}
+
+interface ActiveOrder {
+  readonly kind: 'active'
+  readonly pileId: string
+  readonly runtime: PileRuntime
+  readonly modelCode: string
+  readonly clockOffsetMs: number
+}
+
+interface SettledOrder {
+  readonly kind: 'settled'
+  readonly pileId: string
+  readonly runtime?: PileRuntime
+  readonly state: BillRetryState
+}
+
+function orderDataRoot(dataRoot: string, pileId: string): string {
+  return path.join(dataRoot, 'orders', pileId)
+}
+
+function settledOrderDto(state: BillRetryState): Record<string, unknown> {
+  return {
+    orderId: state.transactionKey,
+    status: orderStatus(state),
+    modelCode: state.bill.model.modelCode,
+    clockOffsetMs: state.bill.clockOffsetMs,
+    retryCount: Math.max(0, state.automaticAttempts - 1) + state.manualAttempts,
+  }
 }
 
 function orderStatus(state: BillRetryState): 'pending' | 'confirmed' | 'illegal' | 'exhausted' | 'zero-energy' {
