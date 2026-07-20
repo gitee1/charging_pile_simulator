@@ -43,6 +43,12 @@ const FIXED_HANDLERS: Record<Operation, FixedHandler> = {
 }
 
 export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePort): () => void {
+  const boundService = new Proxy(service, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target) as unknown
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
   const registered: string[] = []
   const activeSubscriptions = new Set<string>()
   const subscriptionSenders = new Map<string, { sender?: Sender; destroyed: () => void }>()
@@ -50,7 +56,7 @@ export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePor
   for (const [operation, handler] of Object.entries(FIXED_HANDLERS) as [Operation, FixedHandler][]) {
     const channel = IPC_OPERATION_CHANNELS[operation]
     ipcMain.handle(channel, async (event, input) => {
-      const result = await handler(service, input)
+      const result = await handler(boundService, input)
       if (operation === 'subscribe' && result && typeof result === 'object' && 'ok' in result && result.ok && 'value' in result && result.value && typeof result.value === 'object' && 'subscriptionId' in result.value) {
         const id = String((result.value as { subscriptionId: string }).subscriptionId)
         activeSubscriptions.add(id)

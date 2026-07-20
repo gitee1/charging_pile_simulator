@@ -42,6 +42,17 @@ describe('registerIpcHandlers', () => {
     expect(result).toMatchObject({ ok: false, error: { code: 'GUN_STATE_INVALID', message: '操作失败', details: { diagnostic: '枪口状态不允许', state: 'idle' } } })
   })
 
+  it('preserves the AppService receiver for named instance methods', async () => {
+    const handlers = new Map<string, (event: unknown, request: unknown) => Promise<unknown>>()
+    const ipcMain = { handle: (channel: string, fn: (event: unknown, request: unknown) => Promise<unknown>) => handlers.set(channel, fn), removeHandler: vi.fn() }
+    const service = makeAppServicePort() as AppServicePort & { marker: string }
+    service.marker = 'bound-service'
+    service.takeGun = async function (request: unknown) { return { contractVersion: 'v1', operation: 'take', ok: true, value: { request, marker: this.marker } } }
+    registerIpcHandlers(ipcMain, service)
+    const result = await handlers.get(IPC_OPERATION_CHANNELS.take)?.({}, { pileId: '12345678901234', gunId: '01' })
+    expect(result).toMatchObject({ ok: true, value: { marker: 'bound-service' } })
+  })
+
   it('dispatches every channel to its fixed named service method without execute funnel', async () => {
     const handlers = new Map<string, (event: unknown, request: unknown) => Promise<unknown>>()
     const ipcMain = { handle: (channel: string, fn: (event: unknown, request: unknown) => Promise<unknown>) => handlers.set(channel, fn), removeHandler: vi.fn() }
