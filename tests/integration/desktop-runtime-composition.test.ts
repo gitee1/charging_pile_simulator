@@ -184,7 +184,11 @@ describe('desktop runtime composition', () => {
       const stopping = composition.batchStop({ pileIds: ['10000000000001'] })
       await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce())
       const starting = composition.batchStart({ pileIds: ['10000000000001'] })
-      await vi.waitFor(() => expect((composition as unknown as CompositionInternals).runtimes.get('10000000000001')).not.toBe(oldRuntime))
+      await vi.waitFor(() => {
+        const replacement = (composition as unknown as CompositionInternals).runtimes.get('10000000000001')
+        expect(replacement).toBeDefined()
+        expect(replacement).not.toBe(oldRuntime)
+      })
       releaseStop()
       await stopping
       await starting
@@ -193,6 +197,53 @@ describe('desktop runtime composition', () => {
       expect(internals.runtimes.get('10000000000001')).not.toBe(oldRuntime)
       expect(internals.runners.has('10000000000001')).toBe(true)
       await expect(composition.scenarioApply({ pileId: '10000000000001', gunId: '01', pileType: 'AC', scenarioId: 'desktop-ac', scope: 'current-gun' })).resolves.toMatchObject({ scenarioId: 'desktop-ac' })
+    } finally {
+      stop?.mockRestore()
+      await oldRuntime?.stop().catch(() => undefined)
+      await composition.close(); await app.close(); await platform.close()
+    }
+  })
+
+  it('removes targets owned only by a replaced runtime after its deferred stop', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-runtime-target-replacement-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    await repository.create({ pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 2, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'desktop-ac' })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    let oldRuntime: PileRuntime | undefined
+    let stop: ReturnType<typeof vi.spyOn> | undefined
+    try {
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+      const scenario = { ...baseline, id: 'desktop-ac', voltageV: '610.0' }
+      expect((await app.execute('scenarioSave', { scenarioId: scenario.id, scenario })).ok).toBe(true)
+      await composition.batchStart({ pileIds: ['10000000000001'] })
+      oldRuntime = (composition as unknown as CompositionInternals).runtimes.get('10000000000001')!
+      let releaseStop!: () => void
+      const deferredStop = new Promise<void>((resolve) => { releaseStop = resolve })
+      stop = vi.spyOn(oldRuntime, 'stop').mockReturnValueOnce(deferredStop)
+
+      const stopping = composition.batchStop({ pileIds: ['10000000000001'] })
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce())
+      await repository.update('10000000000001', { gunCount: 1 })
+      const starting = composition.batchStart({ pileIds: ['10000000000001'] })
+      await vi.waitFor(() => {
+        const replacement = (composition as unknown as CompositionInternals).runtimes.get('10000000000001')
+        expect(replacement).toBeDefined()
+        expect(replacement).not.toBe(oldRuntime)
+      })
+      releaseStop()
+      await stopping
+      await starting
+
+      const internals = composition as unknown as CompositionInternals
+      const runner = internals.runners.get('10000000000001')!
+      const target = { pileId: '10000000000001', gunId: '01', pileType: 'AC' as const }
+      expect(runner.resolveScope({ kind: 'ALL_SAME_TYPE', target })).toEqual([target])
+      const applied = await composition.scenarioApply({ pileId: target.pileId, gunId: target.gunId, pileType: target.pileType, scenarioId: scenario.id, scope: 'all-same-type' })
+      expect(applied.appliedTargets).toEqual([target])
+      const gun = [...internals.runtimes.get(target.pileId)!.guns.values()][0] as unknown as { liveScenario: { voltageTenths: bigint } }
+      expect(gun.liveScenario.voltageTenths).toBe(6_100n)
     } finally {
       stop?.mockRestore()
       await oldRuntime?.stop().catch(() => undefined)

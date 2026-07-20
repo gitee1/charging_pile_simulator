@@ -29,6 +29,7 @@ export class DesktopRuntimeComposition {
   private readonly runtimes = new Map<string, PileRuntime>()
   private readonly runners = new Map<string, ScenarioRunner>()
   private readonly runnersByType = new Map<'AC' | 'DC', ScenarioRunner>()
+  private readonly runnerTargetOwners = new Map<ScenarioRunner, Map<string, { target: ScenarioTarget; owners: Set<PileRuntime> }>>()
   private closeFlight?: Promise<void>
   readonly commandService: RuntimeCommandService
 
@@ -143,6 +144,7 @@ export class DesktopRuntimeComposition {
       this.runtimes.clear()
       this.runners.clear()
       this.runnersByType.clear()
+      this.runnerTargetOwners.clear()
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
       if (failures.length) throw new AggregateError(failures, 'Desktop runtimes failed to close')
     })()
@@ -157,8 +159,8 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes })
       this.runnersByType.set(config.pileType, runner)
     }
-    runner.registerTargets(targets)
     const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner })
+    this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
     return runtime
@@ -170,12 +172,44 @@ export class DesktopRuntimeComposition {
     const runner = runtime.options.scenarioController
     if (!runner) return
     const currentRunner = this.runners.get(pileId)
-    if (currentRuntime && currentRuntime !== runtime && currentRunner === runner) return
-    if (currentRunner === runner) this.runners.delete(pileId)
-    runner.unregisterTargets(runtime.options.gunCodes.map((gunId) => ({ pileId, gunId, pileType: runtime.options.pileType })))
+    const replacementOwnsRunner = currentRuntime && currentRuntime !== runtime && currentRunner === runner
+    if (!replacementOwnsRunner && currentRunner === runner) this.runners.delete(pileId)
+    this.unregisterRunnerTargets(runner, runtime)
     if ([...this.runners.values()].includes(runner)) return
     if (this.runnersByType.get(runtime.options.pileType) === runner) this.runnersByType.delete(runtime.options.pileType)
     await runner.close()
+  }
+
+  private registerRunnerTargets(runner: ScenarioRunner, runtime: PileRuntime, targets: readonly ScenarioTarget[]): void {
+    let entries = this.runnerTargetOwners.get(runner)
+    if (!entries) {
+      entries = new Map()
+      this.runnerTargetOwners.set(runner, entries)
+    }
+    for (const target of targets) {
+      const key = `${target.pileId}\u0000${target.gunId}`
+      let entry = entries.get(key)
+      if (!entry) {
+        entry = { target: { ...target }, owners: new Set() }
+        entries.set(key, entry)
+        runner.registerTargets([target])
+      }
+      entry.owners.add(runtime)
+    }
+  }
+
+  private unregisterRunnerTargets(runner: ScenarioRunner, runtime: PileRuntime): void {
+    const entries = this.runnerTargetOwners.get(runner)
+    if (!entries) return
+    const released: ScenarioTarget[] = []
+    for (const [key, entry] of entries) {
+      entry.owners.delete(runtime)
+      if (entry.owners.size > 0) continue
+      entries.delete(key)
+      released.push(entry.target)
+    }
+    if (released.length > 0) runner.unregisterTargets(released)
+    if (entries.size === 0) this.runnerTargetOwners.delete(runner)
   }
 
   private async stopRuntime(pileId: string): Promise<void> {
