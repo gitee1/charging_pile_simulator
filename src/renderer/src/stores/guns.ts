@@ -13,6 +13,7 @@ export interface GunSnapshot {
   readonly orderStatus?: string
   readonly atHome: boolean
   readonly pluggedIn: boolean
+  readonly emergencyStopped: boolean
   readonly startSource?: 'remote' | 'card' | 'vin'
   readonly transactionId?: string
   readonly voltageV?: string
@@ -85,6 +86,7 @@ function normalizeGun(value: unknown, index: number): GunSnapshot {
     ...(text(source.orderStatus) ? { orderStatus: text(source.orderStatus) } : {}),
     atHome: source.atHome === true || source.gunAtHome === 1,
     pluggedIn: source.pluggedIn === true || source.pluggedIn === 1,
+    emergencyStopped: source.emergencyStopped === true || source.emergencyStopped === 1,
     ...(source.startSource === 'remote' || source.startSource === 'card' || source.startSource === 'vin' ? { startSource: source.startSource } : {}),
     ...(text(source.transactionId) ? { transactionId: text(source.transactionId) } : {}),
     ...(text(source.voltageV) ? { voltageV: text(source.voltageV) } : fixed(source.outputVoltageTenths, 10, 1) ? { voltageV: fixed(source.outputVoltageTenths, 10, 1) } : {}),

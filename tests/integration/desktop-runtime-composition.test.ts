@@ -204,6 +204,36 @@ describe('desktop runtime composition', () => {
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
+  it('accepts emergency stop while idle and publishes the emergency-stopped gun state', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-idle-emergency-stop-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const holder: { app?: AppService } = {}
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, publish: (snapshot) => holder.app?.publishSnapshot(snapshot) })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    holder.app = app
+    try {
+      const config = { pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: ['10000000000001'] })).ok).toBe(true)
+
+      const stopped = await app.emergencyStop({ pileId: '10000000000001', gunId: '01' })
+
+      expect(stopped, JSON.stringify(stopped)).toMatchObject({ ok: true, value: { accepted: true } })
+      const snapshot = await app.execute('getSnapshot', {})
+      expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
+        ok: true,
+        value: {
+          piles: {
+            piles: [{
+              pileCode: '10000000000001',
+              guns: [{ gunCode: '01', emergencyStopped: true }],
+            }],
+          },
+        },
+      })
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
   it('publishes charging realtime metrics into desktop gun snapshots', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-charging-metrics-'))
     const platform = new FakePlatform(); const port = await platform.listen()

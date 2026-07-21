@@ -563,6 +563,34 @@ describe('real-time scheduling', () => {
     ])
   })
 
+  it('sends emergency-stop changes immediately in 0x13 hardware faults', async () => {
+    const sent: Array<{ type: number; emergencyStop: boolean; status: number }> = []
+    const runtime = new GunRuntime({
+      pileCode: createPileCode('10000000000001'),
+      gunCode: createGunCode('01'),
+      pileType: 'AC',
+      send: async (message) => {
+        if (message.type === MessageType.REALTIME_DATA) {
+          const realtime = realtimeDataCodec.decode(realtimeDataCodec.encode(message.body))
+          sent.push({
+            type: message.type,
+            emergencyStop: realtime.hardwareFaults.emergencyStop,
+            status: realtime.status,
+          })
+        }
+      },
+    })
+
+    runtime.startPeriodic()
+    await runtime.dispatch({ type: 'emergencyStop', now: Date.now() })
+    await runtime.dispatch({ type: 'resetEmergencyStop', now: Date.now() })
+
+    expect(sent).toEqual([
+      { type: MessageType.REALTIME_DATA, emergencyStop: true, status: 2 },
+      { type: MessageType.REALTIME_DATA, emergencyStop: false, status: 2 },
+    ])
+  })
+
   it('sends DC BMS demand and information only for charging DC guns', async () => {
     vi.useFakeTimers()
     const sent: number[] = []

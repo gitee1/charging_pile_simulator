@@ -64,6 +64,17 @@ describe('RuntimeCommandService', () => {
     expect(pile[method as keyof typeof pile]).toHaveBeenCalledWith('01')
   })
 
+  it('returns the concrete runtime rejection reason instead of a generic state error', async () => {
+    const { service, pile } = harness()
+    pile.emergencyStop.mockRejectedValueOnce(new Error('急停已触发'))
+
+    await expect(service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'emergency-stop' }))).resolves.toEqual({
+      accepted: false,
+      status: 'rejected',
+      reason: '急停已触发',
+    })
+  })
+
   it.each(['device-fault', 'module-fault', 'temperature', 'electronic-lock'])('maps fault %s and clear', async (reason) => {
     const { service, pile } = harness()
     await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'fault', reason }))

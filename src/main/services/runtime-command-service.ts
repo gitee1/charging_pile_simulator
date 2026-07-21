@@ -75,6 +75,8 @@ export class RuntimeCommandService {
         ? { type: 'BMS_TIMEOUT', durationMs: BMS_TIMEOUT_DURATION_MS }
         : { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' })
       return applied(true)
-    } catch { return disabled('当前状态不允许执行该操作') }
+    } catch (error) {
+      return disabled(error instanceof Error && error.message ? error.message : '当前状态不允许执行该操作')
+    }
   }
 }

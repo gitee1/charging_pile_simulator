@@ -51,12 +51,13 @@ describe('gun operation panels', () => {
 
   it('renders at-home and plugged-in independently, keeps remote start read-only and uses main disabled reasons', () => {
     const store = createGunsStore({} as never)
-    store.consumeSnapshot(snapshot('DC', { ...baseGun, atHome: true, pluggedIn: true, actions: { take: { enabled: false, reason: '主进程：充电枪已经取出' }, startByCard: { enabled: false, reason: '主进程：卡启动不可用' } } }))
+    store.consumeSnapshot(snapshot('DC', { ...baseGun, atHome: true, pluggedIn: true, emergencyStopped: true, actions: { take: { enabled: false, reason: '主进程：充电枪已经取出' }, startByCard: { enabled: false, reason: '主进程：卡启动不可用' } } }))
     const gun = store.gunsForPile('12345678901234')[0]!
     const drawers = createDrawersStore()
     const wrapper = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'DC', gun, store, drawers }, global: { plugins: [ElementPlus] } })
     expect(wrapper.text()).toContain('已归位')
     expect(wrapper.text()).toContain('已插车')
+    expect(wrapper.text()).toContain('急停中')
     expect(wrapper.text()).toContain('平台远程启动')
     expect(wrapper.find('[aria-label="平台远程启动"]').exists()).toBe(false)
     const take = wrapper.find('[aria-label="取枪"]')

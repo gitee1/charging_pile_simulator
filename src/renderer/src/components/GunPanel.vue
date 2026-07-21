@@ -36,6 +36,12 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
           :type="gun.pluggedIn ? 'success' : 'info'"
         >
           {{ gun.pluggedIn ? '已插车' : '未插车' }}
+        </ElTag><ElTag
+          v-if="gun.emergencyStopped"
+          size="small"
+          type="danger"
+        >
+          急停中
         </ElTag>
       </div>
     </header>
