@@ -20,6 +20,10 @@ export default defineConfig({
   },
   renderer: {
     root: resolve(__dirname, 'src/renderer'),
+    server: {
+      port: 5183,
+      strictPort: true,
+    },
     plugins: [vue()],
   },
 })
