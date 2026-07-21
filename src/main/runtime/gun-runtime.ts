@@ -445,6 +445,7 @@ export class GunRuntime {
   private async periodicTick(generation: number): Promise<void> {
     if (!this.running || generation !== this.periodicGeneration) return
     try {
+      if (await this.stopIfBalanceExhausted()) return
       if (this.cadenceCharging && this.options.pileType === 'DC' && this.usesSharedBmsCadence() &&
         this.options.sendBatch) {
         await this.options.sendBatch([
@@ -722,6 +723,19 @@ export class GunRuntime {
     }
     this.advanceBilling(now)
     return this.billingEngine?.snapshot()
+  }
+
+  private async stopIfBalanceExhausted(): Promise<boolean> {
+    if (this.state.phase !== 'charging') return false
+    const balance = this.state.startAttempt?.balance
+    if (balance === undefined) return false
+    const now = this.now()
+    const snapshot = this.currentBillingSnapshot(now)
+    if (!snapshot) return false
+    const balanceTenThousandths = balance * 100n
+    if (snapshot.totalAmount4 < balanceTenThousandths) return false
+    await this.dispatch({ type: 'stopCharging', now, cause: 'amount-target', snapshot })
+    return true
   }
 
   private advanceBilling(now: number): void {

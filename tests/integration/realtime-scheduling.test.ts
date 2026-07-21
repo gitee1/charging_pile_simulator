@@ -120,6 +120,90 @@ describe('real-time scheduling', () => {
     await runtime.dispatch({ type: 'clearFault', now: now + 3 })
     expect(runtime.snapshot()).toMatchObject({ charging: false, fault: undefined, phase: 'idle' })
   })
+
+  it('sends an immediate charging realtime report when platform start succeeds', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const sent: number[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC', billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      ratedPowerWatts: 7_000n,
+      send: async (message) => { sent.push(message.type) },
+    })
+    runtime.startPeriodic()
+    const now = Date.now()
+    await runtime.dispatch({ type: 'plugIn', now })
+    sent.length = 0
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x70), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never,
+      physicalCard: Buffer.alloc(8), balance: 1_900n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
+
+    expect(sent).toEqual([MessageType.REMOTE_START_RESPONSE, MessageType.REALTIME_DATA])
+    expect(runtime.snapshot()).toMatchObject({
+      phase: 'charging',
+      transactionId: Buffer.alloc(16, 0x70).toString('hex'),
+      outputVoltageTenths: 2200,
+      outputCurrentTenths: 160,
+      effectivePowerWatts: '7000',
+      status: 3,
+    })
+  })
+
+  it('automatically stops charging when the billed amount reaches the platform balance', async () => {
+    vi.useFakeTimers()
+    let now = Date.parse('2026-07-21T06:00:00Z')
+    vi.setSystemTime(now)
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const sent: number[] = []
+    const bills: BillRecord[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'AC',
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 100_000n as never, sharpServiceRate: 0n as never,
+        peakElectricityRate: 100_000n as never, peakServiceRate: 0n as never,
+        flatElectricityRate: 100_000n as never, flatServiceRate: 0n as never,
+        valleyElectricityRate: 100_000n as never, valleyServiceRate: 0n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      billingSpeed: 3600,
+      chargingRealtimeIntervalSeconds: 1,
+      send: async (message) => { sent.push(message.type) },
+      onBill: (bill) => { bills.push(bill) },
+      now: () => now,
+    })
+    runtime.startPeriodic()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'remoteStart', now, request: {
+      transactionId: Buffer.alloc(16, 0x71), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never,
+      physicalCard: Buffer.alloc(8), balance: 1n,
+    } })
+    await runtime.dispatch({ type: 'enterCharging', now })
+    sent.length = 0
+
+    now += 1_000
+    vi.setSystemTime(now)
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    expect(runtime.gunState.phase).toBe('idle')
+    expect(bills).toHaveLength(1)
+    expect(bills[0]?.record.stopReason).toBe(0x43)
+    expect(bills[0]?.record.totalAmountTenThousandths).toBeGreaterThanOrEqual(100n)
+    expect(sent).toContain(MessageType.REALTIME_DATA)
+    expect(sent).toContain(MessageType.TRANSACTION_RECORD)
+  })
   it('preserves state and diagnostics when local bill persistence itself fails', async () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')

@@ -82,7 +82,7 @@ describe('gun operation panels', () => {
   it('renders all stable metrics, AC protocol placeholders and a fixed non-resizing grid', () => {
     const dcStore = createGunsStore({} as never); dcStore.consumeSnapshot(snapshot())
     const dc = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'DC', gun: dcStore.gunsForPile('12345678901234')[0]!, store: dcStore }, global: { plugins: [ElementPlus] } })
-    for (const value of ['订单：进行中', '750.0 V', '120.0 A', '90.000 kW', '63 %', '12.3456 kWh', '0.1234 kWh', '18.7654 元', '31 °C', '36 °C', '42 分钟', '18 分钟', '模块告警']) expect(dc.text()).toContain(value)
+    for (const value of ['订单：进行中', '750.0 V', '120.0 A', '90.000 kW', '63 %', '12.3456 kWh', '0.1234 kWh', '18.7654 元', '31 °C', '36 °C', '42 分钟', '18 分钟', '模块告警', '最近上报：2026-07-20 17:00:00']) expect(dc.text()).toContain(value)
     expect(dc.find('[data-testid="transaction-id"]').attributes('title')).toBe(baseGun.transactionId)
 
     const acStore = createGunsStore({} as never); acStore.consumeSnapshot(snapshot('AC'))
@@ -90,5 +90,42 @@ describe('gun operation panels', () => {
     expect(ac.find('[data-testid="gun-grid"]').classes()).toContain('stable-gun-grid')
     for (const metric of ['soc', 'battery-temperature', 'remaining-time']) expect(ac.find(`[data-metric="${metric}"]`).text()).toContain('--（协议置零）')
     expect(ac.find('[data-metric="gun-temperature"]').text()).toContain('31 °C')
+  })
+
+  it('consumes live snapshot updates so charging status, transaction and metrics refresh without manual reload', async () => {
+    let live: ((event: unknown) => void) | undefined
+    const api = {
+      getSnapshot: vi.fn(async () => success('getSnapshot', snapshot('AC', { ...baseGun, phase: 'idle', transactionId: '', outputVoltageTenths: 0, outputCurrentTenths: 0, effectivePowerWatts: '0', reportedAt: undefined }))),
+      subscribe: vi.fn(async (_request: unknown, callback?: (event: unknown) => void) => {
+        live = callback
+        return success('subscribe', { subscriptionId: 'guns-live' })
+      }),
+      unsubscribe: vi.fn(async () => success('unsubscribe', {})),
+    }
+    const store = createGunsStore(api as never)
+    const wrapper = mount(GunGrid, { props: { store, pileCode: '12345678901234' }, global: { plugins: [ElementPlus] } })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    live?.({ snapshot: { ...snapshot('AC', {
+      ...baseGun,
+      transactionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      voltageV: undefined,
+      currentA: undefined,
+      powerKw: undefined,
+      outputVoltageTenths: 2200,
+      outputCurrentTenths: 320,
+      effectivePowerWatts: '7040',
+      reportedAt: '2026-07-21T06:13:49.718Z',
+    }), revision: 2 } })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('充电中')
+    expect(wrapper.text()).toContain('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    expect(wrapper.text()).toContain('220.0 V')
+    expect(wrapper.text()).toContain('32.0 A')
+    expect(wrapper.text()).toContain('7.040 kW')
+    expect(wrapper.text()).toContain('最近上报：2026-07-21 14:13:49')
+    await store.stopLive()
+    expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'guns-live' })
   })
 })

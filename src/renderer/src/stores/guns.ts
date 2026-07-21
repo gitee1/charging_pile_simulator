@@ -33,12 +33,32 @@ export interface GunSnapshot {
 export interface GunPileSnapshot { readonly id: string; readonly pileCode: string; readonly pileType: 'AC' | 'DC'; readonly status: string; readonly guns: readonly GunSnapshot[] }
 
 type GunApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
+  & Partial<Pick<PreloadApi, 'subscribe' | 'unsubscribe'>>
 type SnapshotEnvelope = { revision?: unknown }
 
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const text = (value: unknown): string | undefined => value === undefined || value === null || value === '' ? undefined : String(value)
 const number = (value: unknown): number | undefined => { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : undefined }
 const fixed = (value: unknown, divisor: number, digits: number): string | undefined => { const parsed = number(value); return parsed === undefined ? undefined : (parsed / divisor).toFixed(digits) }
+const beijingTime = (value: unknown): string | undefined => {
+  if (value === undefined || value === null || value === '') return undefined
+  const timestamp = typeof value === 'number' || /^\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value))
+  if (!Number.isFinite(timestamp)) return text(value)
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return text(value)
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date)
+  const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? '00'
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}:${part('second')}`
+}
 
 function extractPiles(value: unknown): unknown[] {
   if (Array.isArray(value)) return value
@@ -79,7 +99,7 @@ function normalizeGun(value: unknown, index: number): GunSnapshot {
     ...(number(source.elapsedMinutes) !== undefined ? { elapsedMinutes: number(source.elapsedMinutes) } : elapsedMilliseconds !== undefined ? { elapsedMinutes: Math.floor(elapsedMilliseconds / 60000) } : {}),
     ...(number(source.remainingMinutes) !== undefined ? { remainingMinutes: number(source.remainingMinutes) } : {}),
     faults: Object.freeze(rawFaults),
-    ...(text(source.reportedAt ?? source.at) ? { reportedAt: text(source.reportedAt ?? source.at) } : {}),
+    ...(beijingTime(source.reportedAt ?? source.at) ? { reportedAt: beijingTime(source.reportedAt ?? source.at) } : {}),
     actions: normalizeActions(source.actions),
   })
 }
@@ -101,6 +121,8 @@ const rendererApi = (): GunApi => typeof window !== 'undefined' && window.ykc ? 
 
 export function createGunsStore(api: GunApi = rendererApi()) {
   const state = reactive({ revision: 0, piles: [] as GunPileSnapshot[], busyKey: '', error: '', notice: '' })
+  let liveSubscriptionId = ''
+  let liveFlight: Promise<boolean> | undefined
 
   const consumeSnapshot = (snapshot: unknown): boolean => {
     const revision = Number((record(snapshot) as SnapshotEnvelope).revision)
@@ -138,6 +160,32 @@ export function createGunsStore(api: GunApi = rendererApi()) {
     return validResult('getSnapshot', result) && result.ok ? consumeSnapshot(result.value) : false
   }
 
+  const startLive = async (): Promise<boolean> => {
+    if (liveSubscriptionId) return true
+    if (liveFlight) return liveFlight
+    if (!api.subscribe) return false
+    liveFlight = (async () => {
+      try {
+        const result = await api.subscribe?.({}, (event) => {
+          const snapshot = event && typeof event === 'object' && 'snapshot' in event ? (event as { snapshot: unknown }).snapshot : event
+          if (snapshot && typeof snapshot === 'object' && 'revision' in snapshot) consumeSnapshot(snapshot)
+        })
+        if (!validResult('subscribe', result) || !result.ok) return false
+        liveSubscriptionId = text(record(result.value).subscriptionId) ?? ''
+        return liveSubscriptionId !== ''
+      } finally { liveFlight = undefined }
+    })()
+    return liveFlight
+  }
+
+  const stopLive = async (): Promise<boolean> => {
+    const id = liveSubscriptionId
+    liveSubscriptionId = ''
+    if (!id || !api.unsubscribe) return false
+    await api.unsubscribe({ subscriptionId: id })
+    return true
+  }
+
   return {
     get revision() { return state.revision },
     get hasSnapshot() { return state.revision > 0 },
@@ -147,6 +195,8 @@ export function createGunsStore(api: GunApi = rendererApi()) {
     get busy() { return Boolean(state.busyKey) },
     consumeSnapshot,
     refresh,
+    startLive,
+    stopLive,
     pileFor(pileCode: string) { return state.piles.find((pile) => pile.pileCode === pileCode) ?? null },
     gunsForPile(pileCode: string) { return state.piles.find((pile) => pile.pileCode === pileCode)?.guns ?? [] },
     disabledReason(gun: GunSnapshot, action: string) { const availability = gun.actions[action]; return availability?.enabled === false ? availability.reason ?? '当前状态不允许执行该操作' : '' },

@@ -12,7 +12,7 @@ const piles = getPilesStore()
 const selectedPileCode = computed(() => props.pileCode ?? piles.selectedPileCode ?? '')
 const pile = computed(() => store.pileFor(selectedPileCode.value))
 const guns = computed(() => pile.value?.guns ?? [])
-onMounted(() => { if (!store.hasSnapshot) void store.refresh() })
+onMounted(() => { if (!store.hasSnapshot) void store.refresh(); void store.startLive() })
 
 async function runPileAction(operation: PileOperation) {
   if (!selectedPileCode.value) return
