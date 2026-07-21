@@ -798,7 +798,10 @@ export class PileRuntime {
         assertCurrent()
       },
       resumePeriodicTimers: () => whileCurrent(() => {
-        for (const gun of this.guns.values()) gun.startPeriodic()
+        for (const gun of this.guns.values()) {
+          gun.startPeriodic()
+          void gun.sendRealtime().catch((error: unknown) => this.logError(error))
+        }
       }),
     })
     const result = await coordinator.recover(signal)

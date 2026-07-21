@@ -10,6 +10,7 @@ import {
   createGunCode,
   createPileCode,
   MessageType,
+  realtimeDataCodec,
   remoteStartRequestCodec,
   remoteStartResponseCodec,
   remoteStopRequestCodec,
@@ -19,6 +20,7 @@ import {
 import { GunRuntime } from '../../src/main/runtime/gun-runtime'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
 import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
+import { FakePlatform } from './fake-platform'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -399,6 +401,46 @@ describe('real-time scheduling', () => {
     runtime.stop()
   })
 
+  it('sends one idle realtime report immediately after a successful platform login', async () => {
+    const platform = new FakePlatform()
+    const port = await platform.listen()
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new PileRuntime({
+      pileCode,
+      pileType: 'AC',
+      gunCodes: [gunCode],
+      host: '127.0.0.1',
+      port,
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+      idleRealtimeIntervalSeconds: 300,
+      chargingRealtimeIntervalSeconds: 15,
+    })
+    try {
+      await runtime.start()
+      const realtimeFrame = await platform.waitForType(MessageType.REALTIME_DATA)
+      const realtime = realtimeDataCodec.decode(realtimeFrame.body)
+      expect(realtime).toMatchObject({
+        pileCode,
+        gunCode,
+        status: 2,
+        gunAtHome: 1,
+        pluggedIn: 0,
+      })
+      expect(platform.frames.map(({ type }) => type)).toContain(MessageType.REALTIME_DATA)
+    } finally {
+      await runtime.stop()
+      await platform.close()
+    }
+  })
+
   it('sends realtime data immediately after idle physical state changes', async () => {
     const sent: Array<{ type: number; pluggedIn: number; gunAtHome: number; status: number }> = []
     const runtime = new GunRuntime({
@@ -530,19 +572,20 @@ describe('real-time scheduling', () => {
       },
     })
     await runtime.start()
-    runtime.guns.get(gunCode)?.setCharging(true)
-    await vi.advanceTimersByTimeAsync(15_000)
     const periodic = () => transport.writes.filter((type) => [0x13, 0x23, 0x25].includes(type))
-    expect(periodic()).toEqual([0x13, 0x23, 0x25])
+    runtime.guns.get(gunCode)?.setCharging(true)
+    expect(periodic()).toEqual([0x13])
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(periodic()).toEqual([0x13, 0x13, 0x23, 0x25])
 
     transport.emit('recovering', new Error('socket dropped'))
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(periodic()).toHaveLength(3)
+    expect(periodic()).toHaveLength(4)
 
     transport.emit('online')
     transport.emit('online')
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(periodic()).toEqual([0x13, 0x23, 0x25, 0x13, 0x23, 0x25])
+    expect(periodic()).toEqual([0x13, 0x13, 0x23, 0x25, 0x13, 0x13, 0x13, 0x23, 0x25])
     await runtime.stop()
     expect(vi.getTimerCount()).toBe(0)
   })
@@ -1138,7 +1181,7 @@ describe('real-time scheduling', () => {
     expect(runtime.snapshot()).toBeDefined()
     expect(runtime.snapshot()).toBeUndefined()
     expect(runtime.protocolEvents.filter(({ direction, type }) => direction === 'in' && type === 0x12)).toHaveLength(2)
-    expect(runtime.protocolEvents.filter(({ direction, type }) => direction === 'out' && type === 0x13)).toHaveLength(2)
+    expect(runtime.protocolEvents.filter(({ direction, type }) => direction === 'out' && type === 0x13)).toHaveLength(3)
     await vi.advanceTimersByTimeAsync(250)
     expect(runtime.snapshot()).toBeDefined()
     await runtime.stop()

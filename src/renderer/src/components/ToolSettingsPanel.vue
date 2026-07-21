@@ -2,7 +2,7 @@
 import { onMounted, ref, watch } from 'vue'
 import { Clock3, Database } from '@lucide/vue'
 import { ElButton, ElInputNumber } from 'element-plus'
-import { getDetailsStore, type DetailsStore } from '../stores/details'
+import { getDetailsStore, readableTime, type DetailsStore } from '../stores/details'
 
 const props = defineProps<{ store?: DetailsStore }>()
 const store = props.store ?? getDetailsStore()
@@ -33,7 +33,7 @@ onMounted(() => { if (!store.toolSettings.nextCleanupAt) void store.loadToolSett
       </div>
     </div>
     <div class="setting-row">
-      <div><Database :size="17" /><span><strong>日志保留天数</strong><small>滚动文件 {{ store.toolSettings.rolledFileCount }} 个 · 下次清理 {{ store.toolSettings.nextCleanupAt || '--' }}</small></span></div><div>
+      <div><Database :size="17" /><span><strong>日志保留天数</strong><small>滚动文件 {{ store.toolSettings.rolledFileCount }} 个 · 下次清理 {{ store.toolSettings.nextCleanupAt ? readableTime(store.toolSettings.nextCleanupAt) : '--' }}</small></span></div><div>
         <ElInputNumber
           v-model="retention"
           :min="1"

@@ -39,6 +39,15 @@ const yuan = (cents: unknown) => {
   const negative = raw.startsWith('-'); const digits = negative ? raw.slice(1) : raw
   return `${negative ? '-' : ''}${digits.slice(0, -2) || '0'}.${digits.padStart(2, '0').slice(-2)}`
 }
+const readableTime = (value: unknown): string => {
+  if (value === undefined || value === null || value === '') return ''
+  const timestamp = typeof value === 'number' || /^\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value))
+  if (!Number.isFinite(timestamp)) return text(value)
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return text(value)
+  const pad = (part: number, length = 2) => String(part).padStart(length, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
 
 export function createEmptyBillingPreset(): BillingPresetDraft {
   return { id: 'billing-1', name: '新建计费模型', model: { modelCode: '0001', sharpElectricityRate: '0', sharpServiceRate: '0', peakElectricityRate: '0', peakServiceRate: '0', flatElectricityRate: '0', flatServiceRate: '0', valleyElectricityRate: '0', valleyServiceRate: '0', lossPercent: 0, periods: Array(48).fill(2) } }
@@ -52,8 +61,8 @@ function normalizePreset(value: unknown): BillingPresetDraft {
 function normalizeInspector(value: unknown): InspectorDetails {
   const source = record(value); const order = record(source.activeOrder)
   const balances = Array.isArray(source.balances) ? source.balances.map((entry) => { const item = record(entry); const cents = text(item.balanceCents ?? item.balance); return { card: text(item.card ?? item.physicalCardHex), balanceCents: cents, balanceYuan: yuan(cents) } }) : []
-  const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => { const item = record(entry); return { at: text(item.at ?? item.receivedAt), summary: text(item.summary ?? item.kind) } })
-  return { pileCode: text(source.pileCode), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: text(source.effectiveClock) } : {}), balances, history }
+  const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => { const item = record(entry); return { at: readableTime(item.at ?? item.receivedAt), summary: text(item.summary ?? item.kind) } })
+  return { pileCode: text(source.pileCode), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
 }
 
 function normalizeOrder(value: unknown): OrderDetails {
@@ -97,6 +106,7 @@ export function createDetailsStore(api: DetailsApi = rendererApi()) {
 }
 
 export type DetailsStore = ReturnType<typeof createDetailsStore>
+export { readableTime }
 let singleton: DetailsStore | undefined
 export function getDetailsStore(): DetailsStore { singleton ??= createDetailsStore(); return singleton }
 export function resetDetailsStoreForTests(): void { singleton = undefined }

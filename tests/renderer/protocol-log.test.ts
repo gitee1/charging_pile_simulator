@@ -59,6 +59,8 @@ describe('protocol log views', () => {
     const table = mount(ProtocolLogTable, { props: { store }, global: { plugins: [ElementPlus] } })
     expect(table.findAll('[data-log-row]')).toHaveLength(200)
     for (const text of ['0x31', 'VALID', '6804', '启动鉴权']) expect(table.text()).toContain(text)
+    expect(table.text()).toContain('2026-09-21 22:13:20')
+    expect(table.text()).not.toContain('1790000000000')
     expect(table.text()).not.toContain('0011223344556677')
     expect(table.text()).not.toContain('LSV12345678901234')
   })

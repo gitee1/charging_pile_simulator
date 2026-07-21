@@ -23,7 +23,7 @@ const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toStr
       class="log-row"
       data-log-row
     >
-      <time>{{ entry.timestamp }}</time><span v-if="!compact">{{ entry.pileId || '--' }} / {{ entry.gunId || '--' }}</span><ElTag :type="entry.direction === 'IN' ? 'primary' : 'info'">
+      <time :title="String(entry.timestamp)">{{ entry.displayTime }}</time><span v-if="!compact">{{ entry.pileId || '--' }} / {{ entry.gunId || '--' }}</span><ElTag :type="entry.direction === 'IN' ? 'primary' : 'info'">
         {{ entry.direction || '--' }}
       </ElTag><strong>{{ typeLabel(entry.type) }}</strong><span
         v-if="!compact"
