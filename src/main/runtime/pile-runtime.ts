@@ -87,6 +87,7 @@ export interface PileRuntimeOptions {
   readonly eventLog?: Pick<SessionLog, 'appendBusinessEvent'>
   readonly frameLogQueueLimit?: number
   readonly shutdownTimeoutMs?: number
+  readonly onRealtimeReported?: (runtime: PileRuntime, gunCode: GunCode) => void | Promise<void>
   readonly onStarted?: (runtime: PileRuntime) => void
   readonly onStopped?: (runtime: PileRuntime) => void
 }
@@ -1346,6 +1347,7 @@ export class PileRuntime {
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
+    if (message.type === MessageType.REALTIME_DATA && gunCode) this.notifyRealtimeReported(gunCode)
     return sequence
   }
 
@@ -1510,6 +1512,16 @@ export class PileRuntime {
       at: this.now(), direction: 'error',
       detail: `protocol-event-sink-failed: ${error instanceof Error ? error.message : String(error)}`,
     })
+  }
+
+  private notifyRealtimeReported(gunCode: GunCode): void {
+    this.guns.get(gunCode)?.markRealtimeReported(this.now())
+    try {
+      const result = this.options.onRealtimeReported?.(this, gunCode)
+      if (result) void result.catch((error: unknown) => this.logError(error))
+    } catch (error) {
+      this.logError(error)
+    }
   }
 
   private pushEvent(event: ProtocolRuntimeEvent): void {

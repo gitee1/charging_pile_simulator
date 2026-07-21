@@ -204,6 +204,69 @@ describe('desktop runtime composition', () => {
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
+  it('publishes charging realtime metrics into desktop gun snapshots', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-charging-metrics-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const holder: { app?: AppService } = {}
+    const published: unknown[] = []
+    const composition = new DesktopRuntimeComposition({
+      dataRoot: root,
+      publish: (snapshot) => { published.push(snapshot); return holder.app?.publishSnapshot(snapshot) },
+    })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    holder.app = app
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    try {
+      const config = { pileCode, pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 1, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      const verify = await platform.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST)
+      const verification = billingModelVerifyRequestCodec.decode(verify.body)
+      platform.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        billingModelVerifyResponseCodec.encode({ pileCode, modelCode: verification.modelCode, result: 0 }))
+      expect(await app.plugGun({ pileId: pileCode, gunId: gunCode })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
+      const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
+        ({ body }) => pileStartRequestCodec.decode(body).gunCode === gunCode)
+      platform.send(start.socket, start.sequence, MessageType.PLATFORM_START_RESPONSE,
+        platformStartResponseCodec.encode({
+          transactionId: Buffer.alloc(16, 0x13), pileCode, gunCode,
+          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }))
+
+      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+      await vi.waitFor(async () => {
+        const snapshot = await app.execute('getSnapshot', {})
+        expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
+          ok: true,
+          value: {
+            piles: {
+              piles: [{
+                pileCode,
+                guns: [{
+                  gunCode,
+                  phase: 'charging',
+                  transactionId: Buffer.alloc(16, 0x13).toString('hex'),
+                  outputVoltageTenths: 2200,
+                  outputCurrentTenths: 160,
+                  effectivePowerWatts: '7000',
+                  status: 3,
+                  reportedAt: expect.any(String),
+                }],
+              }],
+            },
+          },
+        })
+      })
+      const publishCountAfterChargingSnapshot = published.length
+      await platform.waitForType(MessageType.REALTIME_DATA,
+        ({ body }) => body.subarray(0, 16).equals(Buffer.alloc(16, 0x13)))
+      await vi.waitFor(() => expect(published.length).toBeGreaterThan(publishCountAfterChargingSnapshot))
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
   it('returns strict platform DTOs after a real work setting with pending local settings only when present', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-platform-query-'))
     const platform = new FakePlatform(); const port = await platform.listen()

@@ -192,7 +192,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) } })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)

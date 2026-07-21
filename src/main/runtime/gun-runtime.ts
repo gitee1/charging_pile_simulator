@@ -102,6 +102,7 @@ export class GunRuntime {
   private settlementEffectsInFlight = 0
   private readonly idleRealtimeIntervalSeconds: number
   private readonly chargingRealtimeIntervalSeconds: number
+  private lastRealtimeAt?: number
   private readonly settlementWaiters = new Map<string, {
     readonly promise: Promise<void>
     readonly resolve: () => void
@@ -351,6 +352,10 @@ export class GunRuntime {
     return { type: MessageType.REALTIME_DATA, body: this.realtime() }
   }
 
+  markRealtimeReported(at: number = this.now()): void {
+    this.lastRealtimeAt = at
+  }
+
   dcDemandMessage(): Extract<PeriodicMessage, { type: typeof MessageType.BMS_DEMAND }> {
     return { type: MessageType.BMS_DEMAND, body: this.bmsDemand() }
   }
@@ -370,9 +375,23 @@ export class GunRuntime {
     readonly pluggedIn: boolean
     readonly workAllowed: boolean
     readonly emergencyStopped: boolean
+    readonly status: RealtimeData['status']
+    readonly outputVoltageTenths: number
+    readonly outputCurrentTenths: number
+    readonly socPercent: number
+    readonly chargedEnergyTenThousandths: string
+    readonly energyTenThousandths: string
+    readonly lossEnergyTenThousandths: string
+    readonly amountTenThousandths: string
+    readonly gunTemperatureCelsius: number
+    readonly batteryMaxTemperatureCelsius: number
+    readonly elapsedMinutes: number
+    readonly remainingMinutes: number
+    readonly reportedAt?: string
     readonly requestedPowerWatts: string
     readonly effectivePowerWatts: string
   } {
+    const realtime = this.realtime()
     return {
       gunCode: this.options.gunCode,
       charging: this.state.phase === 'charging',
@@ -384,6 +403,19 @@ export class GunRuntime {
       pluggedIn: this.state.pluggedIn,
       workAllowed: this.state.workAllowed,
       emergencyStopped: this.state.emergencyStopped,
+      status: realtime.status,
+      outputVoltageTenths: realtime.outputVoltageTenths,
+      outputCurrentTenths: realtime.outputCurrentTenths,
+      socPercent: realtime.socPercent,
+      chargedEnergyTenThousandths: String(realtime.energyTenThousandths),
+      energyTenThousandths: String(realtime.energyTenThousandths),
+      lossEnergyTenThousandths: String(realtime.lossEnergyTenThousandths),
+      amountTenThousandths: String(realtime.amountTenThousandths),
+      gunTemperatureCelsius: realtime.gunTemperatureCelsius,
+      batteryMaxTemperatureCelsius: realtime.batteryMaxTemperatureCelsius,
+      elapsedMinutes: realtime.chargedMinutes,
+      remainingMinutes: realtime.remainingMinutes,
+      ...(this.lastRealtimeAt !== undefined ? { reportedAt: new Date(this.lastRealtimeAt).toISOString() } : {}),
       requestedPowerWatts: String(this.requestedPowerWatts),
       effectivePowerWatts: String(this.effectivePowerWatts),
     }
