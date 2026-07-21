@@ -7,7 +7,7 @@ type Result = { readonly accepted: boolean; readonly status: 'accepted' | 'rejec
 type Pile = {
   takeGun(gun: string): Promise<boolean>; returnGun(gun: string): Promise<boolean>
   plugIn(gun: string): Promise<boolean>; unplug(gun: string): Promise<boolean>
-  beginAuthorization(gun: string, method: 'card' | 'vin', credential: string): Promise<boolean>
+  beginAuthorization(gun: string, method: 'card' | 'vin', credential: Buffer | string): Promise<boolean>
   localStop(gun: string): Promise<boolean>; emergencyStop(gun: string): Promise<boolean>
   resetEmergencyStop(gun: string): Promise<boolean>; setFault(gun: string, fault: string): Promise<boolean>
   clearFault(gun: string): Promise<boolean>; start(): Promise<void>; stop(): Promise<void>
@@ -48,7 +48,12 @@ export class RuntimeCommandService {
       if (command.command === 'return') return applied(await pile.returnGun(gun))
       if (command.command === 'plug') return applied(await pile.plugIn(gun))
       if (command.command === 'unplug') return applied(await pile.unplug(gun))
-      if (command.command === 'start') return applied(await pile.beginAuthorization(gun, command.method, command.credential))
+      if (command.command === 'start') {
+        const credential = command.method === 'card'
+          ? Buffer.from(command.credential, 'hex')
+          : command.credential
+        return applied(await pile.beginAuthorization(gun, command.method, credential))
+      }
       if (command.command === 'local-stop') return applied(await pile.localStop(gun))
       if (command.command === 'emergency-stop') return applied(await pile.emergencyStop(gun))
       if (command.command === 'reset') return applied(await pile.resetEmergencyStop(gun))

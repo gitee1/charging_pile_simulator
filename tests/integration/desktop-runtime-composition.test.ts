@@ -5,7 +5,18 @@ import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
-import { createGunCode, createPileCode, workResponseCodec, workSettingCodec } from '../../src/core/protocol/messages'
+import {
+  billingModelVerifyRequestCodec,
+  billingModelVerifyResponseCodec,
+  createGunCode,
+  createPileCode,
+  MessageType,
+  pileStartRequestCodec,
+  platformStartResponseCodec,
+  transactionRecordCodec,
+  workResponseCodec,
+  workSettingCodec,
+} from '../../src/core/protocol/messages'
 import { loadBundledDefaultScenarios } from '../../src/main/persistence/default-scenarios'
 import { ExportService } from '../../src/main/persistence/export-service'
 import { SessionLog } from '../../src/main/persistence/session-log'
@@ -75,6 +86,78 @@ describe('desktop runtime composition', () => {
       expect(snapshots.length).toBeGreaterThan(0)
       expect(serializeDto(await composition.snapshot())).toBeDefined()
     } finally { await composition.close(); await platform.close() }
+  })
+
+  it('preserves card and VIN credential kinds from AppService through real TCP authorization', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-local-auth-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const sessionLog = {
+      appendFrameEvent: vi.fn().mockResolvedValue(undefined),
+      appendBusinessEvent: vi.fn().mockResolvedValue(undefined),
+    }
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    const pileCode = createPileCode('10000000000001')
+    const card = '0011223344556677'
+    const vin = 'LSV12345678901234'
+    try {
+      const config = { pileCode, pileType: 'AC', ratedPowerKw: '7.000', gunCount: 2, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'desktop-local-auth' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'AC')!
+      expect((await app.execute('scenarioSave', {
+        scenarioId: 'desktop-local-auth', scenario: { ...baseline, id: 'desktop-local-auth' },
+      })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      expect((await app.execute('scenarioApply', {
+        pileId: pileCode, gunId: '01', pileType: 'AC', scenarioId: 'desktop-local-auth', scope: 'current-gun',
+      })).ok).toBe(true)
+      const verify = await platform.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST)
+      const verification = billingModelVerifyRequestCodec.decode(verify.body)
+      platform.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        billingModelVerifyResponseCodec.encode({ pileCode, modelCode: verification.modelCode, result: 0 }))
+      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+
+      expect(await app.plugGun({ pileId: pileCode, gunId: '01' })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.startByCard({ pileId: pileCode, gunId: '01', card })).toMatchObject({ ok: true, value: { accepted: true } })
+      const cardFrame = await platform.waitForType(MessageType.PILE_START_REQUEST,
+        ({ body }) => pileStartRequestCodec.decode(body).gunCode === '01')
+      expect(pileStartRequestCodec.decode(cardFrame.body)).toMatchObject({
+        pileCode, gunCode: '01', startMethod: 1, physicalCard: Buffer.from(card, 'hex'), vin: '',
+      })
+      await vi.waitFor(() => expect(sessionLog.appendFrameEvent).toHaveBeenCalledWith(expect.objectContaining({
+        direction: 'OUT', type: MessageType.PILE_START_REQUEST,
+        sensitiveRanges: [{ offset: 16, length: 8, kind: 'CARD' }, { offset: 40, length: 17, kind: 'VIN' }],
+      })))
+      platform.send(cardFrame.socket, cardFrame.sequence, MessageType.PLATFORM_START_RESPONSE,
+        platformStartResponseCodec.encode({
+          transactionId: Buffer.alloc(16, 1), pileCode, gunCode: createGunCode('01'),
+          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }))
+
+      expect(await app.plugGun({ pileId: pileCode, gunId: '02' })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.startByVin({ pileId: pileCode, gunId: '02', vin })).toMatchObject({ ok: true, value: { accepted: true } })
+      const vinFrame = await platform.waitForType(MessageType.PILE_START_REQUEST,
+        ({ body }) => pileStartRequestCodec.decode(body).gunCode === '02')
+      expect(pileStartRequestCodec.decode(vinFrame.body)).toMatchObject({
+        pileCode, gunCode: '02', startMethod: 3, physicalCard: Buffer.alloc(8), vin,
+      })
+      platform.send(vinFrame.socket, vinFrame.sequence, MessageType.PLATFORM_START_RESPONSE,
+        platformStartResponseCodec.encode({
+          transactionId: Buffer.alloc(16, 2), pileCode, gunCode: createGunCode('02'),
+          logicalCard: '0000000000000002' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }))
+
+      await vi.waitFor(() => {
+        expect(runtime.guns.get(createGunCode('01'))?.gunState.phase).toBe('charging')
+        expect(runtime.guns.get(createGunCode('02'))?.gunState.phase).toBe('charging')
+      })
+      const localStop = await app.localStop({ pileId: pileCode, gunId: '01' })
+      expect(localStop, JSON.stringify(localStop)).toMatchObject({ ok: true, value: { accepted: true } })
+      await platform.waitForType(MessageType.TRANSACTION_RECORD,
+        ({ body }) => transactionRecordCodec.decode(body).gunCode === '01')
+      expect(runtime.guns.get(createGunCode('01'))?.gunState.phase).toBe('idle')
+    } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
   it('publishes serializable snapshots through the real AppService operation chain', async () => {

@@ -36,11 +36,24 @@ describe('RuntimeCommandService', () => {
   })
 
   it.each([
-    ['card', 'CARD-1'], ['vin', 'VIN-1'],
-  ])('maps %s start through beginAuthorization', async (method, credential) => {
+    ['card', '0011223344556677', Buffer.from('0011223344556677', 'hex')],
+    ['vin', 'LSV12345678901234', 'LSV12345678901234'],
+  ] as const)('maps %s start through beginAuthorization', async (method, credential, expected) => {
     const { service, pile } = harness()
     await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'start', method, credential }))
-    expect(pile.beginAuthorization).toHaveBeenCalledWith('01', method, credential)
+    expect(pile.beginAuthorization).toHaveBeenCalledWith('01', method, expected)
+  })
+
+  it.each([
+    ['card', '001122334455667'],
+    ['card', '00112233445566GG'],
+    ['vin', '0011223344556677'],
+    ['vin', 'LSV1234567890123\n'],
+  ])('rejects invalid %s credentials before calling the runtime', async (method, credential) => {
+    const { service, pile } = harness()
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'start', method, credential }))
+    expect(result).toMatchObject({ accepted: false, reason: '命令格式无效' })
+    expect(pile.beginAuthorization).not.toHaveBeenCalled()
   })
 
   it.each([
