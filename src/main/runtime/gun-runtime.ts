@@ -628,7 +628,7 @@ export class GunRuntime {
       transactionId: this.transactionId(),
       pileCode: this.options.pileCode,
       gunCode: this.options.gunCode,
-      status: active ? 3 : this.state.fault ? 1 : 2,
+      status: active ? 3 : (this.state.fault || this.state.emergencyStopped) ? 1 : 2,
       gunAtHome: this.state.atHome ? 1 : 0,
       pluggedIn: this.state.pluggedIn ? 1 : 0,
       outputVoltageTenths: active ? voltage : 0,

@@ -586,7 +586,7 @@ describe('real-time scheduling', () => {
     await runtime.dispatch({ type: 'resetEmergencyStop', now: Date.now() })
 
     expect(sent).toEqual([
-      { type: MessageType.REALTIME_DATA, emergencyStop: true, status: 2 },
+      { type: MessageType.REALTIME_DATA, emergencyStop: true, status: 1 },
       { type: MessageType.REALTIME_DATA, emergencyStop: false, status: 2 },
     ])
   })
