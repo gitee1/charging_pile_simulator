@@ -67,5 +67,5 @@ async function exportConfiguration() { const result = await store.exportConfigur
 </template>
 
 <style scoped>
-.workbench{display:flex;height:100%;min-height:0;flex-direction:column}.workbench-body{display:grid;min-height:0;flex:1;grid-template-columns:250px minmax(0,1fr);background:#f7f9fc}.gun-workspace{min-width:0;overflow:auto;padding:16px}.drawer-host{position:absolute;right:0;bottom:0}
+.workbench{display:flex;height:100%;min-height:0;flex-direction:column}.workbench-body{display:grid;min-height:0;flex:1;grid-template-columns:250px minmax(0,1fr);background:#f7f9fc}.gun-workspace{min-width:0;overflow:auto;padding:16px}.drawer-host{position:absolute;right:0;bottom:var(--protocol-dock-height)}
 </style>
