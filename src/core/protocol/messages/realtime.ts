@@ -163,7 +163,7 @@ function assertReserved(value: number, mask: number, field: string): void {
 }
 
 function decodeHardwareFaults(value: number): HardwareFaults {
-  assertReserved(value, 0xe000, 'hardwareFaults.reserved')
+  assertReserved(value, 0xc001, 'hardwareFaults.reserved')
   const names = [
     'emergencyStop',
     'noRectifierModule',
@@ -180,7 +180,7 @@ function decodeHardwareFaults(value: number): HardwareFaults {
     'doorOpen',
   ] as const
   return Object.fromEntries(
-    names.map((name, index) => [name, (value & (1 << index)) !== 0]),
+    names.map((name, index) => [name, (value & (1 << (index + 1))) !== 0]),
   ) as unknown as HardwareFaults
 }
 
@@ -208,7 +208,7 @@ function encodeHardwareFaults(faults: HardwareFaults): Buffer {
     if (typeof faults[name] !== 'boolean') {
       invalidField(`hardwareFaults.${name}`, faults[name])
     }
-    if (faults[name]) value |= 1 << index
+    if (faults[name]) value |= 1 << (index + 1)
   })
   return uintBytes(value, 2, 'hardwareFaults')
 }

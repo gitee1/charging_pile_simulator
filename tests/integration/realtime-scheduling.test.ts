@@ -564,7 +564,7 @@ describe('real-time scheduling', () => {
   })
 
   it('sends emergency-stop changes immediately in 0x13 hardware faults', async () => {
-    const sent: Array<{ type: number; emergencyStop: boolean; status: number }> = []
+    const sent: Array<{ type: number; emergencyStop: boolean; status: number; hardwareFaultHex: string }> = []
     const runtime = new GunRuntime({
       pileCode: createPileCode('10000000000001'),
       gunCode: createGunCode('01'),
@@ -576,6 +576,7 @@ describe('real-time scheduling', () => {
             type: message.type,
             emergencyStop: realtime.hardwareFaults.emergencyStop,
             status: realtime.status,
+            hardwareFaultHex: realtimeDataCodec.encode(message.body).subarray(58, 60).toString('hex'),
           })
         }
       },
@@ -586,8 +587,8 @@ describe('real-time scheduling', () => {
     await runtime.dispatch({ type: 'resetEmergencyStop', now: Date.now() })
 
     expect(sent).toEqual([
-      { type: MessageType.REALTIME_DATA, emergencyStop: true, status: 1 },
-      { type: MessageType.REALTIME_DATA, emergencyStop: false, status: 2 },
+      { type: MessageType.REALTIME_DATA, emergencyStop: true, status: 1, hardwareFaultHex: '0200' },
+      { type: MessageType.REALTIME_DATA, emergencyStop: false, status: 2, hardwareFaultHex: '0000' },
     ])
   })
 

@@ -7,6 +7,7 @@ import {
   createGunCode,
   createPileCode,
   decodeMessage,
+  type HardwareFaults,
   MessageValidationError,
   type MessageCodec,
   type MessageErrorCode,
@@ -134,8 +135,8 @@ describe('realtime and DC BMS codecs', () => {
         fc08Communication: false,
         meterCommunication: false,
         cardReaderCommunication: false,
-        rc10Communication: false,
-        fanControlBoard: true,
+        rc10Communication: true,
+        fanControlBoard: false,
         dcFuse: false,
         highVoltageContactor: false,
         doorOpen: false,
@@ -160,6 +161,33 @@ describe('realtime and DC BMS codecs', () => {
       gunTemperatureCelsius: -50,
     })
     expect(codec.encode(decoded)).toEqual(acBody)
+  })
+
+  it('encodes hardware faults with protocol Bit1 as emergency stop and Bit2 as no rectifier module', () => {
+    const codec = codecFor(0x13)
+    const base = codec.decode(FIXTURES.realtimeData)
+    const normalFaults: HardwareFaults = {
+      emergencyStop: false,
+      noRectifierModule: false,
+      outletOvertemperature: false,
+      acSurgeProtection: false,
+      dc20Communication: false,
+      fc08Communication: false,
+      meterCommunication: false,
+      cardReaderCommunication: false,
+      rc10Communication: false,
+      fanControlBoard: false,
+      dcFuse: false,
+      highVoltageContactor: false,
+      doorOpen: false,
+    }
+
+    expect(codec.encode({ ...base, hardwareFaults: { ...normalFaults, emergencyStop: true } }).subarray(58, 60)).toEqual(Buffer.from('0200', 'hex'))
+    expect(codec.encode({ ...base, hardwareFaults: { ...normalFaults, noRectifierModule: true } }).subarray(58, 60)).toEqual(Buffer.from('0400', 'hex'))
+    expect(codec.decode(Buffer.concat([codec.encode({ ...base, hardwareFaults: normalFaults }).subarray(0, 58), Buffer.from('0200', 'hex')])).hardwareFaults).toMatchObject({
+      emergencyStop: true,
+      noRectifierModule: false,
+    })
   })
 
   it('decodes the 0x15 handshake including a 17-byte VIN and owned buffers', () => {
