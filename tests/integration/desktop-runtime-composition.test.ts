@@ -175,6 +175,35 @@ describe('desktop runtime composition', () => {
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
+  it('returns a live main-process gun snapshot immediately after plugging in', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-immediate-plug-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const holder: { app?: AppService } = {}
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, publish: (snapshot) => holder.app?.publishSnapshot(snapshot) })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    holder.app = app
+    try {
+      const config = { pileCode: '10000000000001', pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: ['10000000000001'] })).ok).toBe(true)
+
+      const plugged = await app.execute('plug', { pileId: '10000000000001', gunId: '01' })
+      expect(plugged, JSON.stringify(plugged)).toMatchObject({ ok: true, value: { accepted: true } })
+      const snapshot = await app.execute('getSnapshot', {})
+      expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
+        ok: true,
+        value: {
+          piles: {
+            piles: [{
+              pileCode: '10000000000001',
+              guns: [{ gunCode: '01', pluggedIn: true }],
+            }],
+          },
+        },
+      })
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
   it('returns strict platform DTOs after a real work setting with pending local settings only when present', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-platform-query-'))
     const platform = new FakePlatform(); const port = await platform.listen()

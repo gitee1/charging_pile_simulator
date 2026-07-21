@@ -163,7 +163,7 @@ export class DesktopRuntimeComposition {
 
   async snapshot(): Promise<{ piles: unknown[] }> {
     const configs = await this.configurations.list()
-    return { piles: configs.map((config) => { const runtime = this.runtimes.get(config.pileCode); const live = runtime?.snapshot(); return { ...config, id: config.pileCode, status: runtime ? 'RUNNING' : 'STOPPED', connected: Boolean(runtime), loggedIn: Boolean(runtime), guns: live ? cleanJson(live.guns) : Array.from({ length: config.gunCount }, (_, index) => ({ gunCode: String(index + 1).padStart(2, '0'), phase: 'idle', atHome: true, pluggedIn: false, faults: [], actions: {} })) } }) }
+    return { piles: configs.map((config) => { const runtime = this.runtimes.get(config.pileCode); const live = runtime?.snapshot({ force: true }); return { ...config, id: config.pileCode, status: runtime ? 'RUNNING' : 'STOPPED', connected: Boolean(runtime), loggedIn: Boolean(runtime), guns: live ? cleanJson(live.guns) : Array.from({ length: config.gunCount }, (_, index) => ({ gunCode: String(index + 1).padStart(2, '0'), phase: 'idle', atHome: true, pluggedIn: false, faults: [], actions: {} })) } }) }
   }
 
   close(): Promise<void> {
@@ -192,7 +192,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)

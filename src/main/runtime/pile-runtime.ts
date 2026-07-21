@@ -73,6 +73,8 @@ export interface PileRuntimeOptions {
   readonly now?: () => number
   readonly chargingPowerWatts?: bigint
   readonly ratedPowerWatts?: bigint
+  readonly idleRealtimeIntervalSeconds?: number
+  readonly chargingRealtimeIntervalSeconds?: number
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
   readonly scheduler?: RuntimeScheduler
@@ -279,6 +281,8 @@ export class PileRuntime {
         now: options.now,
         chargingPowerWatts: options.chargingPowerWatts,
         ratedPowerWatts: options.ratedPowerWatts,
+        idleRealtimeIntervalSeconds: options.idleRealtimeIntervalSeconds,
+        chargingRealtimeIntervalSeconds: options.chargingRealtimeIntervalSeconds,
         billingSpeed: options.billingSpeed,
         batteryCapacityWh: options.batteryCapacityWh,
         scheduler: this.scheduler,
@@ -715,9 +719,9 @@ export class PileRuntime {
     }
   }
 
-  snapshot(): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {
+  snapshot(options: { readonly force?: boolean } = {}): { readonly at: number; readonly guns: readonly ReturnType<GunRuntime['snapshot']>[] } | undefined {
     const now = this.now()
-    if (now - this.lastSnapshotAt < (this.options.snapshotIntervalMs ?? 250)) return undefined
+    if (!options.force && now - this.lastSnapshotAt < (this.options.snapshotIntervalMs ?? 250)) return undefined
     this.lastSnapshotAt = now
     return { at: now, guns: [...this.guns.values()].map((gun) => gun.snapshot()) }
   }

@@ -328,7 +328,11 @@ describe('gun isolation', () => {
       expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging')
       now += 360_000
       expect(await runtime.localStop(gunCode)).toBe(true)
-      const realtimeFrame = await platform.waitForType(0x13, ({ body }) => realtimeDataCodec.decode(body).status === 2)
+      const realtimeFrame = await platform.waitForType(0x13, ({ body }) => {
+        const realtime = realtimeDataCodec.decode(body)
+        return realtime.status === 2 && realtime.transactionId.equals(transactionId) &&
+          realtime.energyTenThousandths > 0n
+      })
       const billFrame = await platform.waitForType(0x3b)
 
       const realtime = realtimeDataCodec.decode(realtimeFrame.body)

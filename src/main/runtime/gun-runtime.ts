@@ -54,6 +54,8 @@ export interface GunRuntimeOptions {
   readonly ratedPowerWatts?: bigint
   readonly billingSpeed?: number
   readonly batteryCapacityWh?: bigint
+  readonly idleRealtimeIntervalSeconds?: number
+  readonly chargingRealtimeIntervalSeconds?: number
   readonly scheduler?: RuntimeScheduler
   readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
   readonly settlementTimeoutMs?: number
@@ -98,6 +100,8 @@ export class GunRuntime {
   private requestedPowerWatts = 0n
   private effectivePowerWatts = 0n
   private settlementEffectsInFlight = 0
+  private readonly idleRealtimeIntervalSeconds: number
+  private readonly chargingRealtimeIntervalSeconds: number
   private readonly settlementWaiters = new Map<string, {
     readonly promise: Promise<void>
     readonly resolve: () => void
@@ -112,6 +116,8 @@ export class GunRuntime {
       clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     }
     this.settlementTimeoutMs = options.settlementTimeoutMs ?? 30_000
+    this.idleRealtimeIntervalSeconds = validateRealtimeInterval(options.idleRealtimeIntervalSeconds ?? 300, 'idleRealtimeIntervalSeconds', 1, 3600)
+    this.chargingRealtimeIntervalSeconds = validateRealtimeInterval(options.chargingRealtimeIntervalSeconds ?? 15, 'chargingRealtimeIntervalSeconds', 1, 300)
     this.effectiveLocalSettings = { ratedPowerWatts: options.ratedPowerWatts ?? options.chargingPowerWatts ?? 10_000n, testClockOffsetMs: 0 }
     if (!Number.isSafeInteger(this.settlementTimeoutMs) || this.settlementTimeoutMs < 1)
       throw new RangeError('Settlement timeout must be a positive safe integer')
@@ -265,6 +271,9 @@ export class GunRuntime {
     }
     try {
       await this.applyEffects(transition.effects, responseSequence)
+      if (this.shouldSendImmediateRealtime(command, previousState, transition.effects)) {
+        await this.sendRealtime()
+      }
       if (transactionKey && this.state.phase === 'idle') this.settleWaiter(transactionKey)
     } catch (error) {
       if (transactionKey && this.state.phase === 'idle') this.settleWaiter(transactionKey, asError(error))
@@ -351,18 +360,30 @@ export class GunRuntime {
   }
 
   snapshot(): {
+    readonly gunCode: GunCode
     readonly charging: boolean
     readonly transactionId?: string
     readonly fault?: GunFault
+    readonly faults: readonly GunFault[]
     readonly phase: GunState['phase']
+    readonly atHome: boolean
+    readonly pluggedIn: boolean
+    readonly workAllowed: boolean
+    readonly emergencyStopped: boolean
     readonly requestedPowerWatts: string
     readonly effectivePowerWatts: string
   } {
     return {
+      gunCode: this.options.gunCode,
       charging: this.state.phase === 'charging',
       transactionId: this.state.startAttempt?.transactionId.toString('hex'),
       fault: this.state.fault,
+      faults: this.state.fault ? [this.state.fault] : [],
       phase: this.state.phase,
+      atHome: this.state.atHome,
+      pluggedIn: this.state.pluggedIn,
+      workAllowed: this.state.workAllowed,
+      emergencyStopped: this.state.emergencyStopped,
       requestedPowerWatts: String(this.requestedPowerWatts),
       effectivePowerWatts: String(this.effectivePowerWatts),
     }
@@ -373,8 +394,8 @@ export class GunRuntime {
     this.periodicGeneration += 1
     if (!this.running) return
     const delay = this.cadenceCharging
-      ? (this.scenarioParameters()?.realtimeReportIntervalSeconds ?? 15) * 1_000
-      : 300_000
+      ? (this.scenarioParameters()?.realtimeReportIntervalSeconds ?? this.chargingRealtimeIntervalSeconds) * 1_000
+      : this.idleRealtimeIntervalSeconds * 1_000
     const generation = this.periodicGeneration
     const timer = this.scheduler.set(() => {
       if (this.periodicTimer !== timer || generation !== this.periodicGeneration) return
@@ -420,6 +441,31 @@ export class GunRuntime {
     } finally {
       if (this.running && generation === this.periodicGeneration) this.schedulePeriodic()
     }
+  }
+
+  private shouldSendImmediateRealtime(
+    command: GunCommand,
+    previousState: GunState,
+    effects: readonly GunEffect[],
+  ): boolean {
+    if (!this.running) return false
+    if (effects.some((effect) => effect.type === 'send' && effect.message.type === MessageType.REALTIME_DATA)) return false
+    if (![
+      'takeGun',
+      'returnGun',
+      'plugIn',
+      'unplug',
+      'setFault',
+      'clearFault',
+      'emergencyStop',
+      'resetEmergencyStop',
+      'setWorkAllowed',
+    ].includes(command.type)) return false
+    return previousState.atHome !== this.state.atHome ||
+      previousState.pluggedIn !== this.state.pluggedIn ||
+      previousState.fault !== this.state.fault ||
+      previousState.emergencyStopped !== this.state.emergencyStopped ||
+      previousState.workAllowed !== this.state.workAllowed
   }
 
   private scheduleBms(): void {
@@ -778,6 +824,13 @@ function safeScenarioParameters(
   read?: () => ScenarioRuntimeParameters | undefined,
 ): ScenarioRuntimeParameters | undefined {
   try { return read?.() } catch { return undefined }
+}
+
+function validateRealtimeInterval(value: number, field: string, min: number, max: number): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${field} must be an integer between ${min} and ${max}`)
+  }
+  return value
 }
 
 function defaultDcProfile(): DcProtocolProfile {

@@ -373,6 +373,70 @@ describe('real-time scheduling', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('uses configured realtime cadences for idle and charging periodic reports', async () => {
+    vi.useFakeTimers()
+    const sent: number[] = []
+    const runtime = new GunRuntime({
+      pileCode: createPileCode('10000000000001'),
+      gunCode: createGunCode('01'),
+      pileType: 'AC',
+      idleRealtimeIntervalSeconds: 2,
+      chargingRealtimeIntervalSeconds: 3,
+      send: async (message) => void sent.push(message.type),
+    })
+
+    runtime.startPeriodic()
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(sent).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sent).toEqual([MessageType.REALTIME_DATA])
+
+    runtime.setCharging(true)
+    await vi.advanceTimersByTimeAsync(2_999)
+    expect(sent).toEqual([MessageType.REALTIME_DATA])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sent).toEqual([MessageType.REALTIME_DATA, MessageType.REALTIME_DATA])
+    runtime.stop()
+  })
+
+  it('sends realtime data immediately after idle physical state changes', async () => {
+    const sent: Array<{ type: number; pluggedIn: number; gunAtHome: number; status: number }> = []
+    const runtime = new GunRuntime({
+      pileCode: createPileCode('10000000000001'),
+      gunCode: createGunCode('01'),
+      pileType: 'AC',
+      send: async (message) => {
+        if (message.type === MessageType.REALTIME_DATA) {
+          sent.push({
+            type: message.type,
+            pluggedIn: message.body.pluggedIn,
+            gunAtHome: message.body.gunAtHome,
+            status: message.body.status,
+          })
+        }
+      },
+    })
+
+    runtime.startPeriodic()
+    await runtime.dispatch({ type: 'takeGun', now: Date.now() })
+    await runtime.dispatch({ type: 'plugIn', now: Date.now() })
+    await runtime.dispatch({ type: 'unplug', now: Date.now() })
+    await runtime.dispatch({ type: 'returnGun', now: Date.now() })
+
+    expect(sent.map(({ type }) => type)).toEqual([
+      MessageType.REALTIME_DATA,
+      MessageType.REALTIME_DATA,
+      MessageType.REALTIME_DATA,
+      MessageType.REALTIME_DATA,
+    ])
+    expect(sent.map(({ pluggedIn, gunAtHome }) => ({ pluggedIn, gunAtHome }))).toEqual([
+      { pluggedIn: 0, gunAtHome: 0 },
+      { pluggedIn: 1, gunAtHome: 0 },
+      { pluggedIn: 0, gunAtHome: 0 },
+      { pluggedIn: 0, gunAtHome: 1 },
+    ])
+  })
+
   it('sends DC BMS demand and information only for charging DC guns', async () => {
     vi.useFakeTimers()
     const sent: number[] = []
