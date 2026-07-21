@@ -3,16 +3,19 @@ import type { Operation, RequestOf, OperationResult } from '../shared/ipc-contra
 
 export type IpcInvoker = { invoke(channel: string, request: unknown): Promise<unknown>; on?(channel: string, listener: (...args: unknown[]) => void): void; removeListener?(channel: string, listener: (...args: unknown[]) => void): void }
 type Method<O extends Operation> = (request: RequestOf<O>) => Promise<OperationResult<unknown>>
-export type PreloadApi = { [O in Operation]: Method<O> } & { subscribe(request: RequestOf<'subscribe'>, callback?: (snapshot: unknown) => void): Promise<OperationResult<unknown>> }
+export type PreloadApi = { [O in Operation]: Method<O> } & { subscribe(request: RequestOf<'subscribe'>, callback?: (event: unknown) => void): Promise<OperationResult<unknown>> }
 
 export function createPreloadApi(ipc: IpcInvoker): PreloadApi {
   const invoke = <O extends Operation>(operation: O, request: RequestOf<O>) => ipc.invoke(IPC_OPERATION_CHANNELS[operation], request) as Promise<OperationResult<unknown>>
   const listeners = new Map<string, (...args: unknown[]) => void>()
-  const subscribe = async (request: RequestOf<'subscribe'>, callback?: (snapshot: unknown) => void) => {
+  const subscribe = async (request: RequestOf<'subscribe'>, callback?: (event: unknown) => void) => {
     const result = await invoke('subscribe', request)
     if (callback && result.ok && typeof result.value === 'object' && result.value && 'subscriptionId' in result.value) {
       const id = String((result.value as { subscriptionId: string }).subscriptionId)
-      const listener = (...args: unknown[]) => { const payload = args[1] as { subscriptionId?: string; snapshot?: unknown } | undefined; if (payload?.subscriptionId === id && payload.snapshot !== undefined) callback(payload.snapshot) }
+      const listener = (...args: unknown[]) => {
+        const payload = args[1] as { subscriptionId?: string; snapshot?: unknown; log?: unknown } | undefined
+        if (payload?.subscriptionId === id && (payload.snapshot !== undefined || payload.log !== undefined)) callback({ ...(payload.snapshot !== undefined ? { snapshot: payload.snapshot } : {}), ...(payload.log !== undefined ? { log: payload.log } : {}) })
+      }
       listeners.set(id, listener); ipc.on?.(SNAPSHOT_EVENTS_CHANNEL, listener)
     }
     return result

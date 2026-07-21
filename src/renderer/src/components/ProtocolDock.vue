@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onBeforeUnmount, onMounted } from 'vue'
 import { Pause, Play, Maximize2 } from '@lucide/vue'
 import { ElButton, ElBadge } from 'element-plus'
 import ProtocolLogTable from './ProtocolLogTable.vue'
@@ -7,7 +7,8 @@ import { getLogsStore, type LogsStore } from '../stores/logs'
 const props = defineProps<{ store?: LogsStore }>()
 const store = props.store ?? getLogsStore()
 const toggle = () => store.paused ? store.resume() : (store.pause(), Promise.resolve(true))
-onMounted(() => { if (!store.entries.length) void store.refresh() })
+onMounted(() => { void store.startLive(); if (!store.entries.length) void store.refresh() })
+onBeforeUnmount(() => { void store.stopLive() })
 </script>
 
 <template>

@@ -3,7 +3,7 @@ import { computed, reactive } from 'vue'
 export interface Snapshot { readonly revision: number; readonly piles: readonly { readonly id: string }[] }
 type Result<T> = { ok: true; value: T } | { ok: false; error: { message: string } }
 type EmptyRequest = Record<string, never>
-type RendererApi = { bootstrap(request: EmptyRequest): Promise<Result<unknown>>; getSnapshot(request: EmptyRequest): Promise<Result<unknown>>; subscribe(request: EmptyRequest, callback?: (snapshot: unknown) => void): Promise<Result<{ subscriptionId: string }>>; unsubscribe(request: { subscriptionId: string }): Promise<unknown> }
+type RendererApi = { bootstrap(request: EmptyRequest): Promise<Result<unknown>>; getSnapshot(request: EmptyRequest): Promise<Result<unknown>>; subscribe(request: EmptyRequest, callback?: (event: unknown) => void): Promise<Result<{ subscriptionId: string }>>; unsubscribe(request: { subscriptionId: string }): Promise<unknown> }
 
 export function createAppStore(api: RendererApi = window.ykc as unknown as RendererApi) {
   const state = reactive<{ snapshot: Snapshot; selectedPileId: string | null; subscriptionId: string | null }>({ snapshot: { revision: 0, piles: [] }, selectedPileId: null, subscriptionId: null })
@@ -15,6 +15,10 @@ export function createAppStore(api: RendererApi = window.ykc as unknown as Rende
     state.snapshot = { revision: snapshot.revision, piles: snapshot.piles.map((pile) => ({ ...pile })) }
     state.selectedPileId = selected && snapshot.piles.some((pile) => pile.id === selected) ? selected : snapshot.piles[0]?.id ?? null
     return true
+  }
+  const handleSubscriptionEvent = (event: unknown) => {
+    const snapshot = event && typeof event === 'object' && 'snapshot' in event ? (event as { snapshot: unknown }).snapshot : event
+    if (snapshot && typeof snapshot === 'object' && 'revision' in snapshot) mergeSnapshot(snapshot as Snapshot)
   }
   return {
     get revision() { return state.snapshot.revision },
@@ -29,7 +33,7 @@ export function createAppStore(api: RendererApi = window.ykc as unknown as Rende
       const promise = (async () => {
         const bootstrap = await api.bootstrap({}); if (generation === currentGeneration && bootstrap.ok) { const value = bootstrap.value as { snapshot?: Snapshot }; mergeSnapshot(value.snapshot ?? value as unknown as Snapshot) }
         const initial = await api.getSnapshot({}); if (generation === currentGeneration && initial.ok) mergeSnapshot(initial.value as Snapshot)
-        const result = await api.subscribe({}, (snapshot) => { if (generation === currentGeneration) mergeSnapshot(snapshot as Snapshot) })
+        const result = await api.subscribe({}, (event) => { if (generation === currentGeneration) handleSubscriptionEvent(event) })
         if (!result.ok) return null
         const id = result.value.subscriptionId
         if (generation !== currentGeneration) { await api.unsubscribe({ subscriptionId: id }); return null }

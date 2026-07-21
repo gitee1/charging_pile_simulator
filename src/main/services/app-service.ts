@@ -25,6 +25,7 @@ export interface AppServiceOptions {
 }
 
 export interface ExportDestinationPort { requestDestination(kind: 'test-bundle' | 'approved-bundle' | 'logs'): Promise<{ destination: string } | null> }
+export type AppSubscriptionEvent = { readonly snapshot: SnapshotDto } | { readonly log: Record<string, unknown> }
 
 export interface AppServiceOperationPorts {
   readonly configurationExport?: OperationPort
@@ -62,10 +63,12 @@ export class AppService {
   private snapshotWriteTail = Promise.resolve()
   private snapshotPersistenceError?: unknown
   private closeFlight?: Promise<void>
+  private closing = false
   readonly ready: Promise<void>
   private latest: SnapshotDto = mapSnapshot({ piles: [] }, 0)
-  private readonly subscribers = new Map<string, (snapshot: SnapshotDto) => unknown>()
-  private readonly pendingSubscribers = new Map<string, (snapshot: SnapshotDto) => unknown>()
+  private readonly subscribers = new Map<string, (event: AppSubscriptionEvent) => unknown>()
+  private readonly pendingSubscribers = new Map<string, (event: AppSubscriptionEvent) => unknown>()
+  private logAppendUnsubscribe?: () => void
 
   constructor(private readonly options: AppServiceOptions) {
     for (const operation of options.requiredOperations ?? []) {
@@ -84,6 +87,10 @@ export class AppService {
       : this.toolSettings.get().then((settings) => SessionLog.open({ dataRoot: options.dataRoot, retentionDays: settings.retentionDays }))
     this.exportServicePromise = options.exportServiceFactory ? this.sessionLogPromise.then((log) => options.exportServiceFactory?.(log) as ExportService) : undefined
     this.logQueryPromise = this.sessionLogPromise.then((log) => new LogQueryService(log))
+    void this.sessionLogPromise.then((log) => {
+      if (this.closing) return
+      this.logAppendUnsubscribe = log.subscribeAppend(({ entry }) => this.publishSubscription({ log: entry }))
+    }).catch(() => undefined)
     this.ready = this.toolSettings.getSnapshotRevision().then((revision) => { this.revision = Math.max(this.revision, revision) })
   }
 
@@ -171,7 +178,7 @@ export class AppService {
   testClockOffsetUpdate(request: unknown) { return this.execute('testClockOffsetUpdate', request) }
 
   getSnapshot(): SnapshotDto { return this.latest }
-  subscribe(id: string, observer: (snapshot: SnapshotDto) => unknown): void {
+  subscribe(id: string, observer: (event: AppSubscriptionEvent) => unknown): void {
     this.pendingSubscribers.set(id, observer)
     void this.ready.then(() => {
       const pending = this.pendingSubscribers.get(id)
@@ -184,13 +191,16 @@ export class AppService {
     this.latest = snapshot
     const revision = snapshot.revision
     this.snapshotWriteTail = this.snapshotWriteTail.then(() => this.toolSettings.updateSnapshotRevision(revision)).then(() => undefined, (error) => { this.snapshotPersistenceError ??= error })
-    for (const observer of this.subscribers.values()) { try { void Promise.resolve(observer(snapshot)).catch(() => undefined) } catch { /* observers isolated */ } }
+    this.publishSubscription({ snapshot })
     return snapshot
   }
 
   async close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight
     const flight = (async () => {
+      this.closing = true
+      this.logAppendUnsubscribe?.()
+      this.logAppendUnsubscribe = undefined
       const failures: unknown[] = []
       try { await this.snapshotWriteTail } catch (error) { failures.push(error) }
       if (this.snapshotPersistenceError) failures.push(this.snapshotPersistenceError)
@@ -200,6 +210,10 @@ export class AppService {
     })()
     this.closeFlight = flight
     return flight
+  }
+
+  private publishSubscription(event: AppSubscriptionEvent): void {
+    for (const observer of this.subscribers.values()) { try { void Promise.resolve(observer(event)).catch(() => undefined) } catch { /* observers isolated */ } }
   }
 
   private async dispatch(operation: Operation, request: Record<string, unknown>): Promise<unknown> {

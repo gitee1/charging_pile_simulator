@@ -5,7 +5,7 @@ import type { OperationResult, RequestOf } from '../../../shared/ipc-contract'
 
 export interface LogFilters { pileId?: string; gunId?: string; type?: number; direction?: 'in' | 'out'; error?: boolean; from?: number; to?: number; keyword?: string }
 export interface LogEntry { timestamp: number; pileId: string; gunId: string; direction: string; sequence?: number; type?: number; parseResult: string; crc: string; hex: string; summary: string; error: boolean }
-type LogsApi = Partial<Pick<PreloadApi, 'logQuery' | 'logExport'>>
+type LogsApi = Partial<Pick<PreloadApi, 'logQuery' | 'logExport' | 'subscribe' | 'unsubscribe'>>
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const text = (value: unknown, fallback = '') => value === undefined || value === null ? fallback : String(value)
 const validResult = (operation: string, value: unknown): value is OperationResult<unknown> => { const result = record(value); return result.contractVersion === 'v1' && result.operation === operation && typeof result.ok === 'boolean' }
@@ -23,6 +23,8 @@ const rendererApi = (): LogsApi => typeof window !== 'undefined' && window.ykc ?
 
 export function createLogsStore(api: LogsApi = rendererApi(), limit = 500) {
   const state = reactive({ filters: {} as LogFilters, entries: [] as LogEntry[], nextCursor: '', malformedCount: 0, rolledFileCount: 0, paused: false, backlogCount: 0, busy: false, error: '', notice: '' })
+  let liveSubscriptionId = ''
+  let liveFlight: Promise<boolean> | undefined
   const query = async (cursor?: string) => {
     state.busy = true; state.error = ''
     try {
@@ -35,7 +37,31 @@ export function createLogsStore(api: LogsApi = rendererApi(), limit = 500) {
     } catch (error) { state.error = error instanceof Error ? error.message : '日志查询失败'; return null } finally { state.busy = false }
   }
   const refresh = async () => { const value = await query(); if (!value) return false; const items = Array.isArray(value.items) ? value.items.map(normalizeEntry) : []; state.entries = items.slice(0, limit); state.nextCursor = text(value.nextCursor); state.malformedCount = Array.isArray(value.malformed) ? value.malformed.length : 0; state.rolledFileCount = Number(value.rolledFileCount ?? 0); return true }
-  return {
+  const startLive = async () => {
+    if (liveSubscriptionId) return true
+    if (liveFlight) return liveFlight
+    if (!api.subscribe) return false
+    liveFlight = (async () => {
+      try {
+        const result = await api.subscribe?.({}, (event) => {
+          if (event && typeof event === 'object' && 'log' in event) store.pushLive((event as { log: unknown }).log)
+        })
+        if (!validResult('subscribe', result)) return false
+        if (!result.ok) return false
+        liveSubscriptionId = text(record(result.value).subscriptionId)
+        return liveSubscriptionId !== ''
+      } finally { liveFlight = undefined }
+    })()
+    return liveFlight
+  }
+  const stopLive = async () => {
+    const id = liveSubscriptionId
+    liveSubscriptionId = ''
+    if (!id || !api.unsubscribe) return false
+    await api.unsubscribe({ subscriptionId: id })
+    return true
+  }
+  const store = {
     get filters() { return { ...state.filters } }, get entries() { return state.entries as readonly LogEntry[] }, get nextCursor() { return state.nextCursor }, get malformedCount() { return state.malformedCount }, get rolledFileCount() { return state.rolledFileCount }, get paused() { return state.paused }, get backlogCount() { return state.backlogCount }, get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice },
     setFilters(filters: LogFilters) { state.filters = Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined && value !== '')) as LogFilters },
     replaceEntries(entries: readonly unknown[]) { state.entries = entries.map(normalizeEntry).slice(0, limit) }, refresh,
@@ -43,8 +69,11 @@ export function createLogsStore(api: LogsApi = rendererApi(), limit = 500) {
     pause() { state.paused = true },
     async resume() { state.paused = false; state.backlogCount = 0; return refresh() },
     pushLive(entry: unknown) { if (state.paused) { state.backlogCount += 1; return } state.entries = [normalizeEntry(entry), ...state.entries].slice(0, limit) },
+    startLive,
+    stopLive,
     async exportLogs(redactSensitive: boolean) { state.busy = true; state.error = ''; state.notice = ''; try { if (!api.logExport) throw new Error('当前环境不支持日志导出'); const result = await api.logExport({ kind: 'logs', redactSensitive }); if (!validResult('logExport', result)) throw new Error('服务返回格式不正确'); if (!result.ok) { state.error = result.error.message; return false } const value = record(result.value); if (value.canceled === true) { state.notice = '已取消导出'; return false } state.notice = '日志导出成功'; return true } catch (error) { state.error = error instanceof Error ? error.message : '日志导出失败'; return false } finally { state.busy = false } },
   }
+  return store
 }
 
 export type LogsStore = ReturnType<typeof createLogsStore>

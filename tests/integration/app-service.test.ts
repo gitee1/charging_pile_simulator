@@ -222,6 +222,26 @@ describe('AppService', () => {
     await app.close()
   })
 
+  it('publishes appended log entries through active subscriptions', async () => {
+    const dataRoot = await root()
+    const app = new AppService({ dataRoot })
+    await app.ready
+    const log = await app.sessionLogPromise
+    const observer = vi.fn()
+    app.subscribe('logs', observer)
+    await Promise.resolve()
+
+    await log.appendFrameEvent({
+      timestamp: 2, pileId: '00000000000001', gunId: '01', direction: 'OUT', sequence: 7, type: 0x12,
+      parseResult: 'OK', crc: 'VALID', hex: '6804',
+    })
+
+    await vi.waitFor(() => expect(observer).toHaveBeenCalledWith(expect.objectContaining({
+      log: expect.objectContaining({ pileId: '00000000000001', gunId: '01', type: 0x12 }),
+    })))
+    await app.close()
+  })
+
   it('surfaces snapshot persistence failures during close', async () => {
     const dataRoot = await root()
     const app = new AppService({ dataRoot })

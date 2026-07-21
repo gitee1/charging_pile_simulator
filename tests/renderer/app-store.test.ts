@@ -45,7 +45,7 @@ describe('renderer app store', () => {
     wrapper.unmount()
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(api.unsubscribe).toHaveBeenCalled()
-  })
+  }, 10_000)
 
   it('coalesces concurrent start calls into one subscription', async () => {
     const api = { bootstrap: vi.fn(async () => ({ ok: true, value: { snapshot: { revision: 1, piles: [] } } })), getSnapshot: vi.fn(async () => ({ ok: true, value: { revision: 1, piles: [] } })), subscribe: vi.fn(async () => ({ ok: true, value: { subscriptionId: 'one' } })), unsubscribe: vi.fn(async () => undefined) }

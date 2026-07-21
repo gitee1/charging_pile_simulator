@@ -5,6 +5,8 @@ import { test, expect } from './fixtures/electron-app'
 import {
   billingModelVerifyResponseCodec,
   billingModelVerifyRequestCodec,
+  bmsHandshakeCodec,
+  bmsParametersCodec,
   createGunCode,
   createModelCode,
   createPileCode,
@@ -91,7 +93,17 @@ test('runs and settles AC card and DC VIN starts through the real Electron bridg
     const realtime = realtimeDataCodec.decode(frame.body)
     return realtime.status === 3 && realtime.gunCode === '01'
   }, 5_000)))
-  await platform.server.waitForType(MessageType.BMS_HANDSHAKE, (frame) => frame.socket === platform.server.socketForPile(createPileCode(configs.dc.pileCode)), 5_000)
+  const dcSocket = platform.server.socketForPile(createPileCode(configs.dc.pileCode))
+  await platform.server.waitForType(MessageType.BMS_HANDSHAKE, (frame) => {
+    if (frame.socket !== dcSocket) return false
+    const bms = bmsHandshakeCodec.decode(frame.body)
+    return bms.pileCode === configs.dc.pileCode && bms.gunCode === '01' && bms.vin === 'LSV12345678901234'
+  }, 5_000)
+  await platform.server.waitForType(MessageType.BMS_PARAMETERS, (frame) => {
+    if (frame.socket !== dcSocket) return false
+    const bms = bmsParametersCodec.decode(frame.body)
+    return bms.pileCode === configs.dc.pileCode && bms.gunCode === '01'
+  }, 5_000)
   for (const config of [configs.ac, configs.dc]) {
     await expect.poll(async () => appPage.evaluate(async ({ pileId, gunId }) => {
       const result = await window.ykc.localStop({ pileId, gunId })
@@ -259,6 +271,17 @@ test('settles, confirms, filters and exports a non-zero remotely started order',
     const frame = await wait(`realtime response ${sequence}`, platform.server.waitForType(MessageType.REALTIME_DATA, (candidate) => candidate.sequence === sequence, 2_000))
     return Number(realtimeDataCodec.decode(frame.body).energyTenThousandths)
   }, { timeout: 10_000, intervals: [100, 200, 500] }).toBeGreaterThan(0)
+
+  await appPage.getByLabel('暂停日志滚动').click()
+  await expect(appPage.getByLabel('继续日志滚动')).toBeVisible()
+  const backlogSequence = realtimeSequence++
+  platform.server.send(socket, backlogSequence, MessageType.REALTIME_REQUEST, realtimeRequestCodec.encode({ pileCode, gunCode }))
+  await wait(`paused realtime response ${backlogSequence}`, platform.server.waitForType(MessageType.REALTIME_DATA, (candidate) => candidate.sequence === backlogSequence, 2_000))
+  const backlogBadge = appPage.locator('[data-slot="protocol-dock"] .el-badge__content')
+  await expect(backlogBadge).toHaveText(/[1-9]\d*/, { timeout: 5_000 })
+  await appPage.getByLabel('继续日志滚动').click()
+  await expect(appPage.getByLabel('暂停日志滚动')).toBeVisible()
+  await expect(backlogBadge).toBeHidden()
 
   platform.server.send(socket, 701, MessageType.REMOTE_STOP_REQUEST, remoteStopRequestCodec.encode({ pileCode, gunCode }))
   const stopResponse = await wait('remote stop response', platform.server.waitForType(MessageType.REMOTE_STOP_RESPONSE, (frame) => frame.sequence === 701, 5_000))

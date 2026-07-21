@@ -9,7 +9,7 @@ type Sender = { send(channel: string, payload: unknown): void; isDestroyed?(): b
 type ServiceMethod = (request: unknown) => unknown | Promise<unknown>
 export interface AppServicePort {
   bootstrap: ServiceMethod; getSnapshotOperation: ServiceMethod; subscribeOperation: ServiceMethod; unsubscribeOperation: ServiceMethod
-  subscribe?: (id: string, observer: (snapshot: unknown) => unknown) => void; unsubscribe?: (id: string) => void
+  subscribe?: (id: string, observer: (event: unknown) => unknown) => void; unsubscribe?: (id: string) => void
   pileList: ServiceMethod; pileGet: ServiceMethod; pileCreate: ServiceMethod; pileCopy: ServiceMethod; pileUpdate: ServiceMethod; pileDelete: ServiceMethod
   configurationImportJson: ServiceMethod; configurationImportCsv: ServiceMethod; exportConfiguration: ServiceMethod
   batchStart: ServiceMethod; batchStop: ServiceMethod; pileDisconnect: ServiceMethod; pileRecover: ServiceMethod; pileRestart: ServiceMethod
@@ -64,7 +64,11 @@ export function registerIpcHandlers(ipcMain: IpcMainLike, service: AppServicePor
         const destroyed = () => removeSubscription(id)
         subscriptionSenders.set(id, { sender, destroyed }); sender?.once?.('destroyed', destroyed)
         if (sender?.isDestroyed?.()) removeSubscription(id)
-        else service.subscribe?.(id, (snapshot) => { if (!activeSubscriptions.has(id) || sender?.isDestroyed?.()) { removeSubscription(id); return }; try { sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, snapshot }) } catch { removeSubscription(id) } })
+        else service.subscribe?.(id, (event) => {
+          if (!activeSubscriptions.has(id) || sender?.isDestroyed?.()) { removeSubscription(id); return }
+          const payload = event && typeof event === 'object' && ('snapshot' in event || 'log' in event) ? event as Record<string, unknown> : { snapshot: event }
+          try { sender?.send(SNAPSHOT_EVENTS_CHANNEL, { subscriptionId: id, ...payload }) } catch { removeSubscription(id) }
+        })
       }
       if (operation === 'unsubscribe' && input && typeof input === 'object' && 'subscriptionId' in input) removeSubscription(String((input as { subscriptionId: string }).subscriptionId))
       return result

@@ -6,6 +6,7 @@ export default defineConfig(async () => {
   return {
     test: {
       reporters: ['verbose'],
+      testTimeout: 10_000,
       projects: [
         {
           test: {

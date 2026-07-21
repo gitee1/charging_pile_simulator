@@ -35,6 +35,11 @@ export interface SessionLogScheduler {
   set(callback: () => void, delayMs: number): unknown
   clear(handle: unknown): void
 }
+export interface SessionLogAppendEvent {
+  readonly stream: LogStream
+  readonly entry: Record<string, unknown>
+}
+export type SessionLogAppendObserver = (event: SessionLogAppendEvent) => unknown
 
 const sensitiveRangeSchema = z.object({
   offset: z.number().int().min(0), length: z.number().int().min(1), kind: z.enum(['CARD', 'VIN']),
@@ -77,6 +82,7 @@ export class SessionLog {
   private dailyTimer?: unknown
   private dailyTask?: Promise<void>
   private _nextCleanupAt?: number
+  private readonly appendObservers = new Set<SessionLogAppendObserver>()
 
   private constructor(options: SessionLogOptions) {
     this.directory = path.join(options.dataRoot, 'logs')
@@ -116,6 +122,11 @@ export class SessionLog {
     const parsed = frameLogEventSchema.safeParse(event)
     if (!parsed.success) return Promise.reject(new TypeError(`Invalid frame log event: ${parsed.error.message}`))
     return this.append('frames', parsed.data)
+  }
+
+  subscribeAppend(observer: SessionLogAppendObserver): () => void {
+    this.appendObservers.add(observer)
+    return () => { this.appendObservers.delete(observer) }
   }
 
   currentFile(stream: LogStream): string | undefined { return this.current[stream] }
@@ -256,9 +267,16 @@ export class SessionLog {
       if (size > 0 && size + bytes > this.maxBytes) filePath = this.current[stream] = this.nextFile(stream)
       await appendFile(filePath, line, 'utf8')
       await this.enforceFileLimit(stream)
+      this.notifyAppend({ stream, entry: sequenced })
     })
     this.tails[stream] = operation.catch(() => undefined)
     return operation
+  }
+
+  private notifyAppend(event: SessionLogAppendEvent): void {
+    for (const observer of this.appendObservers) {
+      try { void Promise.resolve(observer(event)).catch(() => undefined) } catch { /* append observers are diagnostic */ }
+    }
   }
 
   private async recoverAppendSequence(): Promise<void> {

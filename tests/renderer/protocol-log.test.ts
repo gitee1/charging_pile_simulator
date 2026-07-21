@@ -36,6 +36,24 @@ describe('protocol log views', () => {
     expect(logQuery).toHaveBeenCalledTimes(2)
   })
 
+  it('subscribes to live log payloads for dock backlog rendering', async () => {
+    let callback: ((event: unknown) => void) | undefined
+    const api = {
+      logQuery: vi.fn(async () => success('logQuery', { items: [frame(1)], malformed: [], rolledFileCount: 1 })),
+      subscribe: vi.fn(async (_request: unknown, live?: (event: unknown) => void) => { callback = live; return success('subscribe', { subscriptionId: 'logs-live' }) }),
+      unsubscribe: vi.fn(async () => success('unsubscribe', {})),
+    }
+    const store = createLogsStore(api as never)
+    await store.startLive()
+    store.pause()
+    callback?.({ log: frame(2) })
+    expect(store.backlogCount).toBe(1)
+    await store.resume()
+    expect(store.backlogCount).toBe(0)
+    await store.stopLive()
+    expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'logs-live' })
+  })
+
   it('renders parsed fields, full HEX and CRC while masking normal summaries', () => {
     const store = createLogsStore({} as never, 200); store.replaceEntries(Array.from({ length: 230 }, (_, index) => frame(index)))
     const table = mount(ProtocolLogTable, { props: { store }, global: { plugins: [ElementPlus] } })

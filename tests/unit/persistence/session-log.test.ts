@@ -39,6 +39,25 @@ describe('SessionLog', () => {
     expect(frameLine.s).toBe(2)
   })
 
+  it('notifies append subscribers after persisted writes and isolates observer failures', async () => {
+    const root = await temporaryRoot()
+    const log = await SessionLog.open({ dataRoot: root })
+    const observed: unknown[] = []
+    log.subscribeAppend((event) => observed.push(event))
+    log.subscribeAppend(() => { throw new Error('observer failed') })
+
+    await log.appendFrameEvent({
+      timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 7, type: 0x12,
+      parseResult: 'OK', crc: 'VALID', hex: '6804',
+    })
+
+    expect(observed).toEqual([expect.objectContaining({
+      stream: 'frames',
+      entry: expect.objectContaining({ pileId: 'p1', gunId: '01', type: 0x12, s: 1 }),
+    })])
+    await log.close()
+  })
+
   it('rejects invalid frame events at the append boundary', async () => {
     const root = await temporaryRoot()
     const log = await SessionLog.open({ dataRoot: root })
