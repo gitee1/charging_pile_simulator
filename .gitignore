@@ -8,4 +8,6 @@ release/
 coverage/
 test-results/
 playwright-report/
+docs/reference/fly_hd_comm_record.csv
+docs/reference/ykc-platform-protocol-v1.6.pdf
 *.log
