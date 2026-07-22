@@ -88,6 +88,7 @@ export interface PileRuntimeOptions {
   readonly frameLogQueueLimit?: number
   readonly shutdownTimeoutMs?: number
   readonly onRealtimeReported?: (runtime: PileRuntime, gunCode: GunCode) => void | Promise<void>
+  readonly onPlatformSettingsChanged?: (runtime: PileRuntime) => void | Promise<void>
   readonly onStarted?: (runtime: PileRuntime) => void
   readonly onStopped?: (runtime: PileRuntime) => void
 }
@@ -269,7 +270,10 @@ export class PileRuntime {
       pileCode: options.pileCode,
       pileType: options.pileType,
       gunCodes: options.gunCodes,
-      gunStatus: (gunCode) => this.guns.get(gunCode)?.gunState.phase === 'charging' ? 1 : 0,
+      gunStatus: (gunCode) => {
+        const state = this.guns.get(gunCode)?.gunState
+        return state?.fault || state?.emergencyStopped ? 1 : 0
+      },
     })
     this.usesPostLoginRecovery = this.transport.setPostLoginRecovery !== undefined
     this.transport.setPostLoginRecovery?.((signal) => this.trackRuntimeOperation(this.onOnline(signal)))
@@ -975,16 +979,19 @@ export class PileRuntime {
   private async onPlatformSettingFrame(frame: DecodedFrame): Promise<void> {
     const receivedAt = this.now()
     let response: { readonly type: number; readonly body: object }
+    let settingsChanged = false
     try {
       if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
         const request = platformBalanceUpdateCodec.decode(frame.body)
         const applied = this.platformSettings.applyBalance(request, receivedAt, frame.body)
+        settingsChanged = applied
         response = { type: MessageType.PILE_BALANCE_RESPONSE, body: {
           pileCode: this.options.pileCode, physicalCard: request.physicalCard, result: applied ? 0 : 1,
         } }
       } else if (frame.type === MessageType.WORK_SETTING) {
         const request = workSettingCodec.decode(frame.body)
         const applied = this.platformSettings.applyWork(request, receivedAt, frame.body)
+        settingsChanged = applied
         if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
           workAllowed: request.permission === 1, powerPercent: request.powerPercent,
         }, receivedAt)
@@ -996,6 +1003,7 @@ export class PileRuntime {
         const offset = request.time.getTime() - receivedAt
         validateCombinedClockOffset(receivedAt, offset, this.effectiveLocalSettings.testClockOffsetMs)
         const applied = this.platformSettings.applyTime(request, receivedAt, frame.body, offset)
+        settingsChanged = applied
         if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({ platformClockOffsetMs: offset }, receivedAt)
         response = { type: MessageType.TIME_RESPONSE, body: {
           pileCode: this.options.pileCode, time: request.time,
@@ -1003,6 +1011,7 @@ export class PileRuntime {
       } else {
         const request = billingModelSettingCodec.decode(frame.body)
         const applied = this.platformSettings.applyBillingModel(request, receivedAt, frame.body)
+        settingsChanged = applied
         if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
           billingModel: this.platformSettings.effectiveBillingModel,
         }, receivedAt)
@@ -1025,6 +1034,7 @@ export class PileRuntime {
         response = { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       }
     }
+    if (settingsChanged) this.notifyPlatformSettingsChanged()
     await this.writeResponse(frame.sequence, response)
   }
 
@@ -1063,6 +1073,8 @@ export class PileRuntime {
       periods: response.periods,
     }
     for (const gun of this.guns.values()) gun.updateBillingModel(model)
+    this.platformSettings.applyBillingModel({ pileCode: this.options.pileCode, ...model, periods: [...model.periods] }, Date.now(), frame.body, 0x0a)
+    this.notifyPlatformSettingsChanged()
     this._billingModelValid = true
     this.modelRequestOutstanding = false
   }
@@ -1188,9 +1200,16 @@ export class PileRuntime {
     const generation = this.lifecycleGeneration
     const signal = this.lifecycleController.signal
     const originalKey = bill.record.transactionId.toString('hex')
-    const prepared = this.options.scenarioController
-      ? await this.options.scenarioController.prepareBillRecords(this.scenarioTarget(gunCode), bill)
-      : [bill]
+    const target = this.scenarioTarget(gunCode)
+    let prepared = [bill]
+    if (this.options.scenarioController) {
+      try {
+        this.options.scenarioController.snapshot(target)
+        prepared = await this.options.scenarioController.prepareBillRecords(target, bill)
+      } catch (error) {
+        if (!/not running/i.test(error instanceof Error ? error.message : String(error))) throw error
+      }
+    }
     this.preparedScenarioBills.set(originalKey, prepared)
     const unique = new Map(prepared.map((candidate) => [candidate.record.transactionId.toString('hex'), candidate]))
     for (const candidate of unique.values()) {
@@ -1521,6 +1540,15 @@ export class PileRuntime {
     this.guns.get(gunCode)?.markRealtimeReported(this.now())
     try {
       const result = this.options.onRealtimeReported?.(this, gunCode)
+      if (result) void result.catch((error: unknown) => this.logError(error))
+    } catch (error) {
+      this.logError(error)
+    }
+  }
+
+  private notifyPlatformSettingsChanged(): void {
+    try {
+      const result = this.options.onPlatformSettingsChanged?.(this)
       if (result) void result.catch((error: unknown) => this.logError(error))
     } catch (error) {
       this.logError(error)

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BillRecord } from '../../src/core/domain/gun-machine'
 import type { BillingSnapshot } from '../../src/core/billing/engine'
 import {
+  billingModelRequestCodec,
+  billingModelVerifyRequestCodec,
   billingModelVerifyResponseCodec,
   billingModelResponseCodec,
   createGunCode,
@@ -16,6 +18,7 @@ import {
   remoteStopRequestCodec,
   remoteStopResponseCodec,
   realtimeRequestCodec,
+  type GunCode,
 } from '../../src/core/protocol/messages'
 import { GunRuntime } from '../../src/main/runtime/gun-runtime'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
@@ -125,6 +128,7 @@ describe('real-time scheduling', () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')
     const sent: number[] = []
+    const realtimeReports: ReturnType<typeof realtimeDataCodec.decode>[] = []
     const runtime = new GunRuntime({
       pileCode, gunCode, pileType: 'AC', billingModel: {
         modelCode: '0001' as never,
@@ -135,7 +139,10 @@ describe('real-time scheduling', () => {
         lossPercent: 0 as never, periods: Array(48).fill(0) as never,
       },
       ratedPowerWatts: 7_000n,
-      send: async (message) => { sent.push(message.type) },
+      send: async (message) => {
+        sent.push(message.type)
+        if (message.type === MessageType.REALTIME_DATA) realtimeReports.push(message.body)
+      },
     })
     runtime.startPeriodic()
     const now = Date.now()
@@ -149,8 +156,11 @@ describe('real-time scheduling', () => {
     await runtime.dispatch({ type: 'enterCharging', now: now + 1 })
 
     expect(sent).toEqual([MessageType.REMOTE_START_RESPONSE, MessageType.REALTIME_DATA])
+    expect(realtimeReports.at(-1)).toMatchObject({ status: 3, gunAtHome: 0, pluggedIn: 1 })
     expect(runtime.snapshot()).toMatchObject({
       phase: 'charging',
+      atHome: false,
+      pluggedIn: true,
       transactionId: Buffer.alloc(16, 0x70).toString('hex'),
       outputVoltageTenths: 2200,
       outputCurrentTenths: 160,
@@ -523,6 +533,41 @@ describe('real-time scheduling', () => {
       await runtime.stop()
       await platform.close()
     }
+  })
+
+  it('keeps 0x03 heartbeat gun status normal while charging and reports fault only for real faults', async () => {
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const runtime = new PileRuntime({
+      pileCode,
+      pileType: 'AC',
+      gunCodes: [gunCode],
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 1n as never, sharpServiceRate: 1n as never,
+        peakElectricityRate: 1n as never, peakServiceRate: 1n as never,
+        flatElectricityRate: 1n as never, flatServiceRate: 1n as never,
+        valleyElectricityRate: 1n as never, valleyServiceRate: 1n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(0) as never,
+      },
+    })
+    const internals = runtime as unknown as {
+      readonly transport: { readonly options: { readonly gunStatus?: (gunCode: GunCode) => 0 | 1 } }
+      gun(gunCode: GunCode): GunRuntime
+    }
+    const gunStatus = internals.transport.options.gunStatus
+    expect(gunStatus).toBeDefined()
+
+    const gun = internals.gun(gunCode) as unknown as { state: GunRuntime['gunState']; readonly gunState: GunRuntime['gunState'] }
+    gun.state = { ...gun.gunState, phase: 'charging', fault: undefined, emergencyStopped: false }
+
+    expect(gun.gunState).toMatchObject({ phase: 'charging', fault: undefined })
+    expect(gunStatus?.(gunCode)).toBe(0)
+
+    gun.state = { ...gun.gunState, phase: 'idle', fault: 'device-fault' }
+
+    expect(gun.gunState).toMatchObject({ phase: 'idle', fault: 'device-fault' })
+    expect(gunStatus?.(gunCode)).toBe(1)
   })
 
   it('sends realtime data immediately after idle physical state changes', async () => {
@@ -1143,6 +1188,11 @@ describe('real-time scheduling', () => {
     }
     const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], transport, billingModel: model })
     await runtime.start()
+    await vi.waitFor(() => expect(transport.writes.some((entry) => entry.type === 0x05)).toBe(true))
+    const verifyRequest = transport.writes.find((entry) => entry.type === 0x05)
+    expect(verifyRequest).toBeDefined()
+    expect(billingModelVerifyRequestCodec.decode(verifyRequest!.body)).toEqual({ pileCode, modelCode: model.modelCode })
+
     const inconsistent = billingModelVerifyResponseCodec.encode({
       pileCode, modelCode: '0002' as never, result: 1,
     })
@@ -1150,18 +1200,32 @@ describe('real-time scheduling', () => {
     transport.emit('frame', { sequence: 2, encryption: 0, type: 0x06, body: inconsistent })
     await Promise.resolve()
     expect(transport.writes.filter((entry) => entry.type === 0x09)).toHaveLength(1)
+    const modelRequest = transport.writes.find((entry) => entry.type === 0x09)
+    expect(modelRequest).toBeDefined()
+    expect(billingModelRequestCodec.decode(modelRequest!.body)).toEqual({ pileCode })
 
     transport.emit('frame', { sequence: 3, encryption: 0, type: 0x06, body: Buffer.alloc(1) })
     await Promise.resolve()
     expect(runtime.billingModelValid).toBe(false)
     expect(runtime.protocolEvents.some((entry) => entry.direction === 'error')).toBe(true)
 
+    const downloadedModel = {
+      ...model,
+      modelCode: '0002' as never,
+      sharpElectricityRate: 12345n as never,
+      periods: Array.from({ length: 48 }, (_, index) => index % 4) as never,
+    }
     transport.emit('frame', {
       sequence: 4, encryption: 0, type: 0x0a,
-      body: billingModelResponseCodec.encode({ pileCode, ...model }),
+      body: billingModelResponseCodec.encode({ pileCode, ...downloadedModel }),
     })
     await Promise.resolve()
     expect(runtime.billingModelValid).toBe(true)
+    expect(runtime.platformSettingsSnapshot().billingModel).toMatchObject({
+      modelCode: downloadedModel.modelCode,
+      sharpElectricityRate: String(downloadedModel.sharpElectricityRate),
+      periods: downloadedModel.periods,
+    })
 
     transport.emit('frame', {
       sequence: 555, encryption: 0, type: 0x12,

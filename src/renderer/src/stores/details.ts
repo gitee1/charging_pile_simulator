@@ -17,6 +17,7 @@ export interface BillingModelDraft {
 export interface BillingPresetDraft { id: string; name: string; model: BillingModelDraft }
 export interface InspectorDetails {
   pileCode: string; gunCode?: string; localModelCode?: string; effectiveModelCode?: string
+  billingModel?: BillingModelDraft
   activeOrder?: { orderId: string; modelCode?: string; clockOffsetMs?: number; ratedPowerKw?: string }
   workAllowed?: boolean; ratedPowerPercent?: number; effectivePowerCapKw?: string; effectiveClock?: string
   balances: readonly { card: string; balanceCents: string; balanceYuan: string }[]
@@ -58,11 +59,18 @@ function normalizePreset(value: unknown): BillingPresetDraft {
   return { id: text(source.id), name: text(source.name), model: { modelCode: text(model.modelCode), sharpElectricityRate: text(model.sharpElectricityRate), sharpServiceRate: text(model.sharpServiceRate), peakElectricityRate: text(model.peakElectricityRate), peakServiceRate: text(model.peakServiceRate), flatElectricityRate: text(model.flatElectricityRate), flatServiceRate: text(model.flatServiceRate), valleyElectricityRate: text(model.valleyElectricityRate), valleyServiceRate: text(model.valleyServiceRate), lossPercent: finite(model.lossPercent), periods: Array.isArray(model.periods) && model.periods.length === 48 ? model.periods.map((period) => finite(period)) : Array(48).fill(2) } }
 }
 
+function normalizeBillingModel(value: unknown): BillingModelDraft | undefined {
+  const model = record(value)
+  if (!Object.keys(model).length) return undefined
+  return { modelCode: text(model.modelCode), sharpElectricityRate: text(model.sharpElectricityRate), sharpServiceRate: text(model.sharpServiceRate), peakElectricityRate: text(model.peakElectricityRate), peakServiceRate: text(model.peakServiceRate), flatElectricityRate: text(model.flatElectricityRate), flatServiceRate: text(model.flatServiceRate), valleyElectricityRate: text(model.valleyElectricityRate), valleyServiceRate: text(model.valleyServiceRate), lossPercent: finite(model.lossPercent), periods: Array.isArray(model.periods) && model.periods.length === 48 ? model.periods.map((period) => finite(period)) : Array(48).fill(2) }
+}
+
 function normalizeInspector(value: unknown): InspectorDetails {
   const source = record(value); const order = record(source.activeOrder)
+  const billingModel = normalizeBillingModel(source.billingModel ?? source.effectiveBillingModel)
   const balances = Array.isArray(source.balances) ? source.balances.map((entry) => { const item = record(entry); const cents = text(item.balanceCents ?? item.balance); return { card: text(item.card ?? item.physicalCardHex), balanceCents: cents, balanceYuan: yuan(cents) } }) : []
   const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => { const item = record(entry); return { at: readableTime(item.at ?? item.receivedAt), summary: text(item.summary ?? item.kind) } })
-  return { pileCode: text(source.pileCode), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
+  return { pileCode: text(source.pileCode), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}), ...(billingModel ? { billingModel } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
 }
 
 function normalizeOrder(value: unknown): OrderDetails {
@@ -76,6 +84,7 @@ const rendererApi = (): DetailsApi => typeof window !== 'undefined' && window.yk
 
 export function createDetailsStore(api: DetailsApi = rendererApi()) {
   const state = reactive({ presets: [] as BillingPresetDraft[], inspector: null as InspectorDetails | null, orders: [] as OrderDetails[], toolSettings: { testClockOffsetMs: 0, retentionDays: 30, rolledFileCount: 0, nextCleanupAt: 0 } as ToolSettings, busy: false, error: '', notice: '' })
+  let inspectorLoadGeneration = 0
   const call = async <O extends Operation>(operation: O, request: RequestOf<O>): Promise<unknown | null> => {
     state.busy = true; state.error = ''; state.notice = ''
     try {
@@ -95,7 +104,8 @@ export function createDetailsStore(api: DetailsApi = rendererApi()) {
     async updatePreset(presetId: string, preset: BillingPresetDraft) { const payload = normalizePreset(preset); const value = await call('billingPresetUpdate', { presetId, preset: payload as unknown as Record<string, unknown> }); if (value !== null) state.presets = state.presets.map((item) => item.id === presetId ? normalizePreset(value) : item); return value !== null },
     async deletePreset(presetId: string) { const value = await call('billingPresetDelete', { presetId }); if (value !== null) state.presets = state.presets.filter(({ id }) => id !== presetId); return value !== null },
     async importPresets(format: 'json' | 'csv') { const value = await call('billingPresetImport', { kind: 'billing-presets', format }); if (value !== null) state.presets = list(value).map(normalizePreset); return value !== null },
-    async loadInspector(pileId: string) { const [billing, platform] = await Promise.all([call('effectiveBillingQuery', { pileId }), call('platformQuery', { pileId })]); state.inspector = normalizeInspector({ pileCode: pileId, ...record(billing), ...record(platform) }); return billing !== null && platform !== null },
+    async loadInspector(pileId: string) { const generation = ++inspectorLoadGeneration; const [billing, platform] = await Promise.all([call('effectiveBillingQuery', { pileId }), call('platformQuery', { pileId })]); if (generation === inspectorLoadGeneration) state.inspector = normalizeInspector({ pileCode: pileId, ...record(billing), ...record(platform) }); return billing !== null && platform !== null },
+    async loadOrders() { const value = await call('orderList', { pageSize: 100 }); if (value !== null) state.orders = list(value).map(normalizeOrder); return value !== null },
     async loadOrder(orderId: string) { const value = await call('orderQuery', { orderId }); if (value !== null) { const order = normalizeOrder(value); state.orders = [order, ...state.orders.filter((item) => item.orderId !== order.orderId)] } return value !== null },
     canResend(order: OrderDetails) { return order.status !== 'active' && order.status !== 'confirmed' },
     async resend(orderId: string) { const value = await call('manualResend', { orderId }); if (value !== null) state.notice = '补传命令已接受'; return value !== null },

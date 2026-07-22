@@ -190,13 +190,13 @@ describe('AppService', () => {
   it('routes lifecycle, scenario, order, resend and billing import operations through explicit ports', async () => {
     const dataRoot = await root()
     const calls: string[] = []
-    const operations = ['batchStart', 'batchStop', 'scenarioApply', 'pauseScenario', 'resumeScenario', 'nextStage', 'injectFault', 'manualResend', 'orderQuery', 'effectiveBillingQuery', 'platformQuery', 'billingPresetImport'] as const
+    const operations = ['batchStart', 'batchStop', 'pileDisconnect', 'pileRecover', 'pileRestart', 'scenarioApply', 'pauseScenario', 'resumeScenario', 'nextStage', 'injectFault', 'manualResend', 'orderList', 'orderQuery', 'effectiveBillingQuery', 'platformQuery', 'billingPresetImport'] as const
     const operationPorts = Object.fromEntries(operations.map((operation) => [operation, async () => { calls.push(operation); return { operation } }]))
     const app = new AppService({ dataRoot, operationPorts })
     const inputs: Record<string, unknown> = {
-      batchStart: { pileIds: ['00000000000001'] }, batchStop: { pileIds: ['00000000000001'] }, scenarioApply: { pileId: '00000000000001', gunId: '01', pileType: 'DC', scenarioId: 'scenario', scope: 'current-gun' },
+      batchStart: { pileIds: ['00000000000001'] }, batchStop: { pileIds: ['00000000000001'] }, pileDisconnect: { pileId: '00000000000001' }, pileRecover: { pileId: '00000000000001' }, pileRestart: { pileId: '00000000000001' }, scenarioApply: { pileId: '00000000000001', gunId: '01', pileType: 'DC', scenarioId: 'scenario', scope: 'current-gun' },
       pauseScenario: { pileId: '00000000000001' }, resumeScenario: { pileId: '00000000000001' }, nextStage: { pileId: '00000000000001', gunId: '01' },
-      injectFault: { scope: { kind: 'CURRENT_GUN', target: { pileId: '00000000000001', gunId: '01', pileType: 'DC' } }, fault: { type: 'CRC_CORRUPTION' } }, manualResend: { orderId: 'order' }, orderQuery: { orderId: 'order' },
+      injectFault: { scope: { kind: 'CURRENT_GUN', target: { pileId: '00000000000001', gunId: '01', pileType: 'DC' } }, fault: { type: 'CRC_CORRUPTION' } }, manualResend: { orderId: 'order' }, orderList: { pageSize: 100 }, orderQuery: { orderId: 'order' },
       effectiveBillingQuery: { pileId: '00000000000001' }, platformQuery: { pileId: '00000000000001' }, billingPresetImport: { kind: 'billing-presets', format: 'json' },
     }
     for (const operation of operations) expect((await app.execute(operation, inputs[operation])).ok).toBe(true)

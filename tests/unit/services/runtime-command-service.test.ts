@@ -75,6 +75,17 @@ describe('RuntimeCommandService', () => {
     })
   })
 
+  it('keeps user-facing runtime rejection reasons in Chinese', async () => {
+    const { service, pile } = harness()
+    pile.start.mockRejectedValueOnce(new Error('Bill retry repository is closed'))
+
+    await expect(service.execute(command({ pileCode: '12345678901234', command: 'recover' }))).resolves.toEqual({
+      accepted: false,
+      status: 'rejected',
+      reason: '运行控制失败，请稍后重试',
+    })
+  })
+
   it.each(['device-fault', 'module-fault', 'temperature', 'electronic-lock'])('maps fault %s and clear', async (reason) => {
     const { service, pile } = harness()
     await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'fault', reason }))

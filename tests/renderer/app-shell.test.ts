@@ -17,6 +17,12 @@ describe('renderer shell', () => {
     expect(app.find('[data-slot="protocol-dock"]').exists()).toBe(true)
   })
 
+  it('does not show the stale pile list placeholder in the global navigation', () => {
+    const app = mount(App)
+    expect(app.find('.pile-area').exists()).toBe(false)
+    expect(app.find('[data-slot="left-navigation"]').text()).not.toContain('桩列表')
+  })
+
   it('keeps gun grid and scenario drawer host as sibling extension slots', () => {
     const wrapper = mount(WorkbenchView)
     const root = wrapper.find('[data-view="workbench"]')

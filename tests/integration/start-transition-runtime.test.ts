@@ -154,6 +154,13 @@ describe('start transition runtime', () => {
     const stop = transport.responses.find(({ sequence }) => sequence === 102)!
     expect(remoteStopResponseCodec.decode(stop.body)).toMatchObject({ result: 1, failureReason: 0 })
     await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('idle'))
+    const recordFrame = transport.active.find(({ type }) => type === MessageType.TRANSACTION_RECORD)
+    expect(recordFrame).toBeDefined()
+    expect(transactionRecordCodec.decode(recordFrame!.body)).toMatchObject({
+      pileCode,
+      gunCode,
+      stopReason: 0x40,
+    })
     await runtime.stop()
   })
 

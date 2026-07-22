@@ -301,15 +301,17 @@ describe('physical gun state', () => {
     expect(initial.fault).toBeUndefined()
   })
 
-  it('keeps take/return and plug/unplug as independent physical dimensions', () => {
+  it('keeps plugged vehicle and returned gun mutually exclusive', () => {
     const taken = reduceGun(state(), { type: 'takeGun', now: at(1) }).state
     expect(taken).toMatchObject({ atHome: false, pluggedIn: false })
     const plugged = reduceGun(taken, { type: 'plugIn', now: at(2) }).state
     expect(plugged).toMatchObject({ atHome: false, pluggedIn: true })
     const returned = reduceGun(plugged, { type: 'returnGun', now: at(3) }).state
-    expect(returned).toMatchObject({ atHome: true, pluggedIn: true })
-    expect(reduceGun(returned, { type: 'unplug', now: at(4) }).state).toMatchObject({
-      atHome: true,
+    expect(returned).toMatchObject({ atHome: true, pluggedIn: false })
+    const pluggedFromHome = reduceGun(state(), { type: 'plugIn', now: at(4) }).state
+    expect(pluggedFromHome).toMatchObject({ atHome: false, pluggedIn: true })
+    expect(reduceGun(pluggedFromHome, { type: 'unplug', now: at(5) }).state).toMatchObject({
+      atHome: false,
       pluggedIn: false,
     })
   })

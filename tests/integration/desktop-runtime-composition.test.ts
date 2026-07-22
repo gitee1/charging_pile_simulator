@@ -13,6 +13,8 @@ import {
   MessageType,
   pileStartRequestCodec,
   platformStartResponseCodec,
+  remoteStopRequestCodec,
+  remoteStopResponseCodec,
   transactionRecordCodec,
   workResponseCodec,
   workSettingCodec,
@@ -86,6 +88,26 @@ describe('desktop runtime composition', () => {
       expect(snapshots.length).toBeGreaterThan(0)
       expect(serializeDto(await composition.snapshot())).toBeDefined()
     } finally { await composition.close(); await platform.close() }
+  })
+
+  it('recovers a manually disconnected pile with a fresh runtime instead of reusing a closed bill repository', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-recover-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const repository = new ConfigurationRepository({ dataRoot: root })
+    const pileCode = '10000000000001'
+    await repository.create({ pileCode, pileType: 'AC', ratedPowerKw: '7.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 15, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' })
+    const composition = new DesktopRuntimeComposition({ dataRoot: root })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    try {
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      await platform.waitForConnections(1)
+      expect(await app.execute('pileDisconnect', { pileId: pileCode })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.execute('pileRecover', { pileId: pileCode })).toMatchObject({ ok: true, value: { accepted: true } })
+      await platform.waitForConnections(1)
+      expect(await composition.snapshot()).toMatchObject({
+        piles: [expect.objectContaining({ pileCode, status: 'RUNNING', connected: true })],
+      })
+    } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
   it('preserves card and VIN credential kinds from AppService through real TCP authorization', async () => {
@@ -255,6 +277,8 @@ describe('desktop runtime composition', () => {
       const verification = billingModelVerifyRequestCodec.decode(verify.body)
       platform.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE,
         billingModelVerifyResponseCodec.encode({ pileCode, modelCode: verification.modelCode, result: 0 }))
+      const startedRuntime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      await vi.waitFor(() => expect(startedRuntime.billingModelValid).toBe(true))
       expect(await app.plugGun({ pileId: pileCode, gunId: gunCode })).toMatchObject({ ok: true, value: { accepted: true } })
       expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
       const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
@@ -295,6 +319,115 @@ describe('desktop runtime composition', () => {
         ({ body }) => body.subarray(0, 16).equals(Buffer.alloc(16, 0x13)))
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
+
+  it('keeps DC charging snapshots serializable when applying a scenario during an active order', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-dc-active-scenario-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const holder: { app?: AppService } = {}
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, publish: (snapshot) => holder.app?.publishSnapshot(snapshot) })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    holder.app = app
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    try {
+      const config = { pileCode, pileType: 'DC', ratedPowerKw: '120.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 1, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      const baseline = (await loadBundledDefaultScenarios()).find(({ pileType }) => pileType === 'DC')!
+      const scenario = { ...baseline, id: 'dc-active-scenario', name: '750V/16A直流场景', powerKw: '12.000', currentA: '16.0' }
+      expect((await app.execute('scenarioSave', { scenarioId: scenario.id, scenario })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      const verify = await platform.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST)
+      const verification = billingModelVerifyRequestCodec.decode(verify.body)
+      platform.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        billingModelVerifyResponseCodec.encode({ pileCode, modelCode: verification.modelCode, result: 0 }))
+      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+      expect(await app.plugGun({ pileId: pileCode, gunId: gunCode })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
+      const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
+        ({ body }) => pileStartRequestCodec.decode(body).gunCode === gunCode)
+      platform.send(start.socket, start.sequence, MessageType.PLATFORM_START_RESPONSE,
+        platformStartResponseCodec.encode({
+          transactionId: Buffer.alloc(16, 0x14), pileCode, gunCode,
+          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }))
+      await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+
+      const applied = await app.execute('scenarioApply', {
+        pileId: pileCode, gunId: gunCode, pileType: 'DC', scenarioId: scenario.id, scope: 'current-gun',
+      })
+
+      expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true })
+      const snapshot = await app.execute('getSnapshot', {})
+      expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
+        ok: true,
+        value: {
+          piles: {
+            piles: [{
+              pileCode,
+              guns: [{
+                gunCode,
+                phase: 'charging',
+                transactionId: Buffer.alloc(16, 0x14).toString('hex'),
+                outputVoltageTenths: 7500,
+                outputCurrentTenths: 160,
+                effectivePowerWatts: '12000',
+                status: 3,
+              }],
+            }],
+          },
+        },
+      })
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  })
+
+  it('sends a transaction record after platform remote stop for a locally started charging order', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-local-start-remote-stop-'))
+    const platform = new FakePlatform(); const port = await platform.listen()
+    const holder: { app?: AppService } = {}
+    const composition = new DesktopRuntimeComposition({ dataRoot: root, publish: (snapshot) => holder.app?.publishSnapshot(snapshot) })
+    const app = new AppService({ dataRoot: root, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
+    holder.app = app
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const transactionId = Buffer.alloc(16, 0x35)
+    try {
+      const config = { pileCode, pileType: 'DC', ratedPowerKw: '120.000', gunCount: 1, protocolVersion: 16, programVersion: 'V1.0', networkType: 'SIM', simNumber: '', carrier: 'OTHER', host: '127.0.0.1', port, loginTimeout: 10, authTimeout: 30, heartbeatInterval: 10, idleRealtimeInterval: 300, chargingRealtimeInterval: 1, bmsInterval: 15, reconnectDelays: [1, 2, 5], disconnectPolicy: 'CONTINUE_LOCAL_CHARGING', unpluggedStartPolicy: 'V16_WAIT_60_SECONDS', billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES', defaultScenarioId: 'normal' }
+      expect((await app.execute('pileCreate', { config })).ok).toBe(true)
+      expect((await app.execute('batchStart', { pileIds: [pileCode] })).ok).toBe(true)
+      const verify = await platform.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST)
+      const verification = billingModelVerifyRequestCodec.decode(verify.body)
+      platform.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        billingModelVerifyResponseCodec.encode({ pileCode, modelCode: verification.modelCode, result: 0 }))
+      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+      expect(await app.plugGun({ pileId: pileCode, gunId: gunCode })).toMatchObject({ ok: true, value: { accepted: true } })
+      expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
+      const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
+        ({ body }) => pileStartRequestCodec.decode(body).gunCode === gunCode)
+      platform.send(start.socket, start.sequence, MessageType.PLATFORM_START_RESPONSE,
+        platformStartResponseCodec.encode({
+          transactionId, pileCode, gunCode,
+          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
+        }))
+      await vi.waitFor(async () => {
+        const snapshot = await app.execute('getSnapshot', {})
+        expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
+          ok: true,
+          value: { piles: { piles: [{ pileCode, guns: [{ gunCode, phase: 'charging' }] }] } },
+        })
+      })
+
+      platform.send(start.socket, 701, MessageType.REMOTE_STOP_REQUEST,
+        remoteStopRequestCodec.encode({ pileCode, gunCode }))
+
+      const response = await platform.waitForType(MessageType.REMOTE_STOP_RESPONSE, ({ sequence }) => sequence === 701, 5_000)
+      expect(remoteStopResponseCodec.decode(response.body)).toMatchObject({ pileCode, gunCode, result: 1, failureReason: 0 })
+      const bill = await platform.waitForType(MessageType.TRANSACTION_RECORD,
+        ({ body }) => transactionRecordCodec.decode(body).transactionId.equals(transactionId), 5_000)
+      expect(transactionRecordCodec.decode(bill.body)).toMatchObject({ pileCode, gunCode, stopReason: 0x40 })
+    } finally { await composition.close(); await app.close(); await platform.close() }
+  }, 15_000)
 
   it('returns strict platform DTOs after a real work setting with pending local settings only when present', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-platform-query-'))

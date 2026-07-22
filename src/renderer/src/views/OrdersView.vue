@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { RefreshCw, Search } from '@lucide/vue'
 import { ElButton, ElEmpty, ElInput, ElMessageBox, ElTag } from 'element-plus'
 import { getDetailsStore, type DetailsStore, type OrderDetails, type OrderStatus } from '../stores/details'
@@ -10,6 +10,7 @@ const tags: Record<OrderStatus, 'primary' | 'warning' | 'success' | 'danger' | '
 const queryId = ref('')
 async function resend(order: OrderDetails) { const confirmed = props.confirmResend ? await props.confirmResend(order) : await ElMessageBox.confirm(`确认补传订单 ${order.orderId}？`, '账单补传确认', { type: 'warning' }).then(() => true, () => false); if (confirmed) await store.resend(order.orderId) }
 const queryOrder = () => queryId.value.trim() ? store.loadOrder(queryId.value.trim()) : Promise.resolve(false)
+onMounted(() => { void store.loadOrders() })
 </script>
 
 <template>

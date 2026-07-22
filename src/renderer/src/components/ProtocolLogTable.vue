@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { ElEmpty, ElTag } from 'element-plus'
 import { getLogsStore, type LogsStore } from '../stores/logs'
 const props = defineProps<{ store?: LogsStore; compact?: boolean }>()
 const store = props.store ?? getLogsStore()
+const visibleEntries = computed(() => props.compact ? store.entries.slice(0, 1) : store.entries)
 const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toString(16).padStart(2, '0').toUpperCase()}`
 </script>
 
@@ -18,7 +20,7 @@ const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toStr
       <span>时间</span><span>桩 / 枪</span><span>方向</span><span>类型</span><span>解析 / CRC</span><span>摘要</span><span>完整 HEX</span>
     </div>
     <div
-      v-for="entry in store.entries"
+      v-for="entry in visibleEntries"
       :key="`${entry.timestamp}:${entry.direction}:${entry.sequence}`"
       class="log-row"
       data-log-row
@@ -44,5 +46,5 @@ const typeLabel = (type?: number) => type === undefined ? '--' : `0x${type.toStr
 </template>
 
 <style scoped>
-.protocol-table{min-width:920px}.log-head,.log-row{display:grid;grid-template-columns:138px 145px 54px 58px 118px minmax(150px,1fr) minmax(190px,1.3fr);align-items:center;gap:8px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--color-border);font-size:10px}.log-head{position:sticky;z-index:2;top:0;background:#f7f9fc;color:var(--color-muted)}.log-row time{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log-row code{overflow:auto;font-family:Consolas,monospace;white-space:nowrap}.summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.invalid{color:var(--color-danger)}.compact{min-width:0;width:100%}.compact .log-row{grid-template-columns:52px 52px minmax(0,1fr);min-height:28px;padding:2px 0;border:0}.compact .log-row:nth-child(n+4){display:none}.compact time{display:none}.compact .summary{font-size:10px}.compact-empty{color:var(--color-muted);font-size:10px}
+.protocol-table{min-width:920px}.log-head,.log-row{display:grid;grid-template-columns:138px 145px 54px 58px 118px minmax(150px,1fr) minmax(190px,1.3fr);align-items:center;gap:8px;min-height:34px;padding:5px 8px;border-bottom:1px solid var(--color-border);font-size:10px}.log-head{position:sticky;z-index:2;top:0;background:#f7f9fc;color:var(--color-muted)}.log-row time{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.log-row code{overflow:auto;font-family:Consolas,monospace;white-space:nowrap}.summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.invalid{color:var(--color-danger)}.compact{min-width:0;width:100%}.compact .log-row{grid-template-columns:52px 52px minmax(0,1fr);min-height:28px;padding:2px 0;border:0}.compact time{display:none}.compact .summary{font-size:10px}.compact-empty{color:var(--color-muted);font-size:10px}
 </style>

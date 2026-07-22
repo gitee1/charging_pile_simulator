@@ -61,31 +61,20 @@ export class DesktopRuntimeComposition {
   readonly operationPorts = {
     batchStart: (request: Record<string, unknown>) => this.batchStart(request),
     batchStop: (request: Record<string, unknown>) => this.batchStop(request),
+    pileDisconnect: (request: Record<string, unknown>) => this.pileDisconnect(request),
+    pileRecover: (request: Record<string, unknown>) => this.pileRecover(request),
+    pileRestart: (request: Record<string, unknown>) => this.pileRestart(request),
     scenarioApply: (request: Record<string, unknown>) => this.scenarioApply(request),
     platformQuery: (request: Record<string, unknown>) => this.platformQuery(request),
     effectiveBillingQuery: (request: Record<string, unknown>) => this.effectiveBillingQuery(request),
+    orderList: (request: Record<string, unknown>) => this.orderList(request),
     orderQuery: (request: Record<string, unknown>) => this.orderQuery(request),
     manualResend: (request: Record<string, unknown>) => this.manualResend(request),
   }
 
   async batchStart(request: Record<string, unknown>): Promise<{ started: string[] }> {
     const pileIds = Array.isArray(request.pileIds) ? request.pileIds.map(String) : []
-    const configs = await this.configurations.listWithOrderStorageKeys()
-    for (const pileId of pileIds) {
-      if (this.runtimes.has(pileId)) continue
-      const entry = configs.find(({ config }) => config.pileCode === pileId)
-      if (!entry) throw new Error(`Pile not found: ${pileId}`)
-      await this.ensureOrderRepository(entry.orderStorageKey)
-      const runtime = this.createRuntime(entry.config, entry.orderStorageKey)
-      this.runtimes.set(pileId, runtime)
-      try { await runtime.start() } catch (error) {
-        if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
-        this.scenarioRuntimes.unregister(runtime)
-        await Promise.allSettled([runtime.stop()])
-        await Promise.allSettled([this.releaseRunner(runtime)])
-        throw error
-      }
-    }
+    for (const pileId of pileIds) await this.startRuntime(pileId)
     await this.publish()
     return { started: pileIds }
   }
@@ -98,6 +87,26 @@ export class DesktopRuntimeComposition {
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'Desktop runtimes failed to stop cleanly')
     return { stopped: pileIds }
+  }
+
+  async pileDisconnect(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
+    await this.stopRuntime(String(request.pileId))
+    await this.publish()
+    return { accepted: true, status: 'accepted' }
+  }
+
+  async pileRecover(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
+    await this.startRuntime(String(request.pileId))
+    await this.publish()
+    return { accepted: true, status: 'accepted' }
+  }
+
+  async pileRestart(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
+    const pileId = String(request.pileId)
+    await this.stopRuntime(pileId)
+    await this.startRuntime(pileId)
+    await this.publish()
+    return { accepted: true, status: 'accepted' }
   }
 
   async scenarioApply(request: Record<string, unknown>): Promise<{ scenarioId: string; appliedTargets: ScenarioTarget[] }> {
@@ -136,7 +145,8 @@ export class DesktopRuntimeComposition {
 
   effectiveBillingQuery(request: Record<string, unknown>): Record<string, unknown> {
     const pileId = String(request.pileId); const runtime = this.runtimes.get(pileId); const settings = runtime?.platformSettingsSnapshot()
-    return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(settings?.billingModel.modelCode ?? '0001') }
+    const model = settings?.billingModel ?? cleanJson(billingModel)
+    return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(settings?.billingModel.modelCode ?? '0001'), billingModel: model }
   }
 
   async orderQuery(request: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -150,6 +160,38 @@ export class DesktopRuntimeComposition {
       retryCount: 0,
     }
     return settledOrderDto(order.state)
+  }
+
+  async orderList(request: Record<string, unknown>): Promise<{ items: Record<string, unknown>[] }> {
+    const pageSize = Number.isFinite(Number(request.pageSize)) ? Math.max(1, Math.min(500, Number(request.pageSize))) : 100
+    const active = new Map<string, Record<string, unknown>>()
+    for (const runtime of this.runtimes.values()) {
+      for (const gun of runtime.guns.values()) {
+        const attempt = gun.gunState.startAttempt
+        if (!attempt) continue
+        const orderId = attempt.transactionId.toString('hex')
+        active.set(orderId, {
+          orderId,
+          status: 'active',
+          modelCode: String(attempt.model.modelCode),
+          clockOffsetMs: attempt.clockOffsetMs,
+          retryCount: 0,
+          createdAt: attempt.createdAt,
+        })
+      }
+    }
+
+    const settled: Record<string, unknown>[] = []
+    const configs = await this.configurations.listWithOrderStorageKeys()
+    for (const { orderStorageKey } of configs) {
+      const repository = await this.ensureOrderRepository(orderStorageKey)
+      for (const state of repository.list()) {
+        if (active.has(state.transactionKey)) continue
+        settled.push(settledOrderDto(state))
+      }
+    }
+    settled.sort((left, right) => Number(right.createdAt ?? 0) - Number(left.createdAt ?? 0))
+    return { items: [...active.values(), ...settled].slice(0, pageSize) }
   }
 
   async manualResend(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
@@ -192,7 +234,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) } })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) }, onPlatformSettingsChanged: () => { void this.publish().catch(() => undefined) } })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
@@ -255,6 +297,22 @@ export class DesktopRuntimeComposition {
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
+  }
+
+  private async startRuntime(pileId: string): Promise<void> {
+    if (this.runtimes.has(pileId)) return
+    const entry = (await this.configurations.listWithOrderStorageKeys()).find(({ config }) => config.pileCode === pileId)
+    if (!entry) throw new Error(`Pile not found: ${pileId}`)
+    await this.ensureOrderRepository(entry.orderStorageKey)
+    const runtime = this.createRuntime(entry.config, entry.orderStorageKey)
+    this.runtimes.set(pileId, runtime)
+    try { await runtime.start() } catch (error) {
+      if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
+      this.scenarioRuntimes.unregister(runtime)
+      await Promise.allSettled([runtime.stop()])
+      await Promise.allSettled([this.releaseRunner(runtime)])
+      throw error
+    }
   }
 
   private async resolveOrder(orderId: string): Promise<ActiveOrder | SettledOrder> {
@@ -320,6 +378,7 @@ function settledOrderDto(state: BillRetryState): Record<string, unknown> {
     modelCode: state.bill.model.modelCode,
     clockOffsetMs: state.bill.clockOffsetMs,
     retryCount: Math.max(0, state.automaticAttempts - 1) + state.manualAttempts,
+    createdAt: state.bill.createdAt,
   }
 }
 

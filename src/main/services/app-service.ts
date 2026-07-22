@@ -34,12 +34,16 @@ export interface AppServiceOperationPorts {
   readonly logExport?: OperationPort
   readonly batchStart?: OperationPort
   readonly batchStop?: OperationPort
+  readonly pileDisconnect?: OperationPort
+  readonly pileRecover?: OperationPort
+  readonly pileRestart?: OperationPort
   readonly scenarioApply?: OperationPort
   readonly pauseScenario?: OperationPort
   readonly resumeScenario?: OperationPort
   readonly nextStage?: OperationPort
   readonly injectFault?: OperationPort
   readonly manualResend?: OperationPort
+  readonly orderList?: OperationPort
   readonly orderQuery?: OperationPort
   readonly effectiveBillingQuery?: OperationPort
   readonly platformQuery?: OperationPort
@@ -112,7 +116,7 @@ export class AppService {
       const typed = error instanceof AppServiceError ? error : undefined
       const code = typed?.code ?? (typeof error === 'object' && error && 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : 'INTERNAL_ERROR')
       const details = typed?.details ?? (typeof error === 'object' && error && 'details' in error ? (error as { details?: unknown }).details : undefined)
-      return errorResult(operation, code, source.message, details === undefined ? { diagnostic: source.message } : { diagnostic: source.message, ...(details && typeof details === 'object' ? details : {}) })
+      return errorResult(operation, code, userFacingErrorMessage(code, source.message), details === undefined ? { diagnostic: source.message } : { diagnostic: source.message, ...(details && typeof details === 'object' ? details : {}) })
     }
   }
 
@@ -169,6 +173,7 @@ export class AppService {
   billingPresetImport(request: unknown) { return this.execute('billingPresetImport', request) }
   effectiveBillingQuery(request: unknown) { return this.execute('effectiveBillingQuery', request) }
   platformQuery(request: unknown) { return this.execute('platformQuery', request) }
+  orderList(request: unknown) { return this.execute('orderList', request) }
   orderQuery(request: unknown) { return this.execute('orderQuery', request) }
   manualResend(request: unknown) { return this.execute('manualResend', request) }
   logQuery(request: unknown) { return this.execute('logQuery', request) }
@@ -283,3 +288,16 @@ export class AppService {
 }
 
 export async function createAppService(options: AppServiceOptions): Promise<AppService> { return AppService.open(options) }
+
+function userFacingErrorMessage(code: string, message: string): string {
+  if (/[\u4e00-\u9fff]/.test(message)) return message
+  const messages: Record<string, string> = {
+    INVALID_OPERATION: '操作不存在',
+    INVALID_REQUEST: '请求参数不正确，请检查后重试',
+    NOT_FOUND: '未找到指定数据',
+    AMBIGUOUS_ORDER: '订单号存在冲突，请检查桩配置',
+    ORDER_NOT_RESENDABLE: '订单当前不可补传',
+    INTERNAL_ERROR: '操作失败，请稍后重试',
+  }
+  return messages[code] ?? '操作失败，请稍后重试'
+}

@@ -24,6 +24,23 @@ describe('pile management sidebar', () => {
     expect(wrapper.text()).toContain('交流桩 20000000000002')
   })
 
+  it('forwards fresh snapshots to the global selection store so the inspector can refresh by revision', () => {
+    const globalSelection = {
+      selectPile: vi.fn(),
+      mergeSnapshot: vi.fn(),
+    }
+    const store = createPilesStore({} as never, globalSelection)
+
+    store.consumeSnapshot({ revision: 7, piles: [
+      { pileCode: '10000000000001', pileType: 'AC', status: 'RUNNING', gunCount: 1 },
+    ] })
+
+    expect(globalSelection.mergeSnapshot).toHaveBeenCalledWith({
+      revision: 7,
+      piles: [{ id: '10000000000001' }],
+    })
+  })
+
   it('does not mutate piles until a newer snapshot arrives after an action', async () => {
     let revision = 1
     const api = {

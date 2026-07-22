@@ -18,7 +18,10 @@ export interface PileSnapshot {
 }
 
 type PileApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
-type GlobalSelection = { selectPile(id: string | null): void }
+type GlobalSelection = {
+  selectPile(id: string | null): void
+  mergeSnapshot?(snapshot: { revision: number; piles: readonly { id: string }[] }): boolean
+}
 type SnapshotEnvelope = { revision?: unknown; piles?: unknown; value?: unknown }
 
 const ERROR_MESSAGES: Readonly<Record<string, string>> = {
@@ -98,6 +101,10 @@ export function createPilesStore(api: PileApi = rendererApi(), globalSelection: 
     state.piles = next
     state.selectedPileCodes = state.selectedPileCodes.filter((code) => next.some((pile) => pile.pileCode === code))
     state.selectedPileCode = selected && next.some((pile) => pile.pileCode === selected) ? selected : next[0]?.pileCode ?? null
+    globalSelection?.mergeSnapshot?.({
+      revision,
+      piles: next.map((pile) => ({ id: pile.id })),
+    })
     const selectedPile = next.find((pile) => pile.pileCode === state.selectedPileCode)
     globalSelection?.selectPile(selectedPile?.id ?? null)
     return true

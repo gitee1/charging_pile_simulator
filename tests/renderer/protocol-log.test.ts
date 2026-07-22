@@ -78,6 +78,14 @@ describe('protocol log views', () => {
     expect(dock.find('[aria-label="打开完整协议日志"]').exists()).toBe(true)
   })
 
+  it('keeps the compact dock to one visible log row so entries do not overflow upward', () => {
+    const store = createLogsStore({} as never)
+    store.replaceEntries([frame(1), frame(2), frame(3)])
+    const dock = mount(ProtocolDock, { props: { store }, global: { plugins: [ElementPlus] } })
+    expect(dock.findAll('[data-log-row]')).toHaveLength(1)
+    expect(dock.text()).toContain('0x31')
+  })
+
   it('loads recent entries when the persistent dock first mounts', async () => {
     const logQuery = vi.fn(async () => success('logQuery', { items: [frame(1)], malformed: [], rolledFileCount: 1 }))
     const store = createLogsStore({ logQuery } as never)

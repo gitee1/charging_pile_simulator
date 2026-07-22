@@ -32,7 +32,8 @@ describe('platform setting runtime', () => {
   it('decodes all setting frames, checks identity and replies with the request sequence', async () => {
     const transport = new Transport()
     const now = vi.fn(() => BASE)
-    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now, ratedPowerWatts: 120_000n })
+    const settingChanged = vi.fn()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, now, ratedPowerWatts: 120_000n, onPlatformSettingsChanged: settingChanged })
     await runtime.start()
     const frames = [
       [42, MessageType.PLATFORM_BALANCE_UPDATE, platformBalanceUpdateCodec.encode({ pileCode, gunCode, physicalCard: Buffer.alloc(8, 1), balance: 10n })],
@@ -48,6 +49,7 @@ describe('platform setting runtime', () => {
     expect(timeResponseCodec.decode(transport.responses[2]!.body).time.getTime()).toBe(BASE + 5_000)
     expect(billingModelSettingResponseCodec.decode(transport.responses[3]!.body).result).toBe(0)
     expect(runtime.platformSettingsSnapshot()).toMatchObject({ powerPercent: 50, platformClockOffsetMs: 5_000 })
+    expect(settingChanged).toHaveBeenCalledTimes(4)
     expect(() => JSON.stringify(runtime.platformSettingsSnapshot())).not.toThrow()
     await runtime.stop()
   })

@@ -61,6 +61,7 @@ export const billingPresetDeleteRequestSchema = z.object({ presetId: id }).stric
 export const billingPresetImportRequestSchema = z.object({ kind: z.literal('billing-presets'), format: z.enum(['json', 'csv']) }).strict()
 export const effectiveBillingQueryRequestSchema = z.object({ pileId }).strict()
 export const platformQueryRequestSchema = z.object({ pileId }).strict()
+export const orderListRequestSchema = list
 export const orderQueryRequestSchema = z.object({ orderId: id }).strict()
 export const manualResendRequestSchema = z.object({ orderId: id }).strict()
 const timestampFilter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
@@ -79,7 +80,7 @@ export const OPERATION_SCHEMAS = {
   configurationImportJson: configurationImportJsonRequestSchema, configurationImportCsv: configurationImportCsvRequestSchema, configurationExport: configurationExportRequestSchema, batchStart: batchStartRequestSchema, batchStop: batchStopRequestSchema, pileDisconnect: pileDisconnectRequestSchema, pileRecover: pileRecoverRequestSchema, pileRestart: pileRestartRequestSchema,
   take: takeRequestSchema, return: returnRequestSchema, plug: plugRequestSchema, unplug: unplugRequestSchema, startByCard: startByCardRequestSchema, startByVin: startByVinRequestSchema, localStop: localStopRequestSchema, emergencyStop: emergencyStopRequestSchema, reset: resetRequestSchema, deviceFault: deviceFaultRequestSchema, clearFault: clearFaultRequestSchema, bmsReady: bmsReadyRequestSchema, bmsAbnormal: bmsAbnormalRequestSchema,
   scenarioList: scenarioListRequestSchema, scenarioSave: scenarioSaveRequestSchema, scenarioLoad: scenarioLoadRequestSchema, scenarioDelete: scenarioDeleteRequestSchema, scenarioApply: scenarioApplyRequestSchema, pauseScenario: pauseScenarioRequestSchema, resumeScenario: resumeScenarioRequestSchema, nextStage: nextStageRequestSchema, injectFault: injectFaultRequestSchema,
-  billingPresetList: billingPresetListRequestSchema, billingPresetCreate: billingPresetCreateRequestSchema, billingPresetUpdate: billingPresetUpdateRequestSchema, billingPresetDelete: billingPresetDeleteRequestSchema, billingPresetImport: billingPresetImportRequestSchema, effectiveBillingQuery: effectiveBillingQueryRequestSchema, platformQuery: platformQueryRequestSchema, orderQuery: orderQueryRequestSchema, manualResend: manualResendRequestSchema,
+  billingPresetList: billingPresetListRequestSchema, billingPresetCreate: billingPresetCreateRequestSchema, billingPresetUpdate: billingPresetUpdateRequestSchema, billingPresetDelete: billingPresetDeleteRequestSchema, billingPresetImport: billingPresetImportRequestSchema, effectiveBillingQuery: effectiveBillingQueryRequestSchema, platformQuery: platformQueryRequestSchema, orderList: orderListRequestSchema, orderQuery: orderQueryRequestSchema, manualResend: manualResendRequestSchema,
   logQuery: logQueryRequestSchema, retentionUpdate: retentionUpdateRequestSchema, retentionStatus: retentionStatusRequestSchema, testClockOffsetGet: testClockOffsetGetRequestSchema, testClockOffsetUpdate: testClockOffsetUpdateRequestSchema, testBundleExport: testBundleExportRequestSchema, approvedBundleExport: approvedBundleExportRequestSchema, logExport: logExportRequestSchema,
 } as const
 
@@ -120,9 +121,13 @@ export function serializeDto(value: unknown, seen = new WeakSet<object>(), depth
   if (value === undefined) throw new TypeError('DTO contains undefined')
   if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('DTO contains non-finite number')
   if (typeof value === 'string') {
-    if (/^(?:[A-Za-z]:|[\\/])|[\\/]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value)) throw new TypeError('DTO contains path-like string')
+    if (isPathLikeDtoString(value)) throw new TypeError('DTO contains path-like string')
     return value
   }
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value
   throw new TypeError('DTO contains non-serializable value')
+}
+
+function isPathLikeDtoString(value: string): boolean {
+  return /^(?:[A-Za-z]:|[\\/])/.test(value) || /(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(value)
 }

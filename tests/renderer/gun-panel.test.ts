@@ -16,8 +16,8 @@ const baseGun = {
   faults: ['模块告警'], reportedAt: '2026-07-20T09:00:00.000Z',
 }
 
-function snapshot(pileType: 'AC' | 'DC' = 'DC', gun: Record<string, unknown> = baseGun) {
-  return { revision: 1, piles: [{ id: '12345678901234', pileCode: '12345678901234', pileType, status: 'RUNNING', guns: [gun] }] }
+function snapshot(pileType: 'AC' | 'DC' = 'DC', gun: Record<string, unknown> = baseGun, revision = 1) {
+  return { revision, piles: [{ id: '12345678901234', pileCode: '12345678901234', pileType, status: 'RUNNING', guns: [gun] }] }
 }
 
 describe('gun operation panels', () => {
@@ -91,6 +91,18 @@ describe('gun operation panels', () => {
     expect(ac.find('[data-testid="gun-grid"]').classes()).toContain('stable-gun-grid')
     for (const metric of ['soc', 'battery-temperature', 'remaining-time']) expect(ac.find(`[data-metric="${metric}"]`).text()).toContain('--（协议置零）')
     expect(ac.find('[data-metric="gun-temperature"]').text()).toContain('31 °C')
+  })
+
+  it('forwards fresh gun snapshots to the global selection store so the inspector refreshes with workbench updates', () => {
+    const globalSelection = { mergeSnapshot: vi.fn() }
+    const store = createGunsStore({} as never, globalSelection)
+
+    store.consumeSnapshot(snapshot('AC', baseGun, 9))
+
+    expect(globalSelection.mergeSnapshot).toHaveBeenCalledWith({
+      revision: 9,
+      piles: [{ id: '12345678901234' }],
+    })
   })
 
   it('consumes live snapshot updates so charging status, transaction and metrics refresh without manual reload', async () => {

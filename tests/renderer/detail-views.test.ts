@@ -100,4 +100,16 @@ describe('billing, platform and order detail views', () => {
     expect(orderQuery).toHaveBeenCalledWith({ orderId: 'QUERY-1' })
     expect(store.orders[0]).toMatchObject({ orderId: 'QUERY-1', modelCode: '1005' })
   })
+
+  it('loads order center data on mount instead of staying empty until an exact search', async () => {
+    const orderList = vi.fn(async () => success('orderList', {
+      items: [{ orderId: 'ACTIVE-1', status: 'active', modelCode: '1001', clockOffsetMs: 0, retryCount: 0 }],
+    }))
+    const store = createDetailsStore({ orderList } as never)
+    const wrapper = mount(OrdersView, { props: { store }, global: { plugins: [ElementPlus] } })
+
+    await vi.waitFor(() => expect(orderList).toHaveBeenCalledWith({ pageSize: 100 }))
+    await vi.waitFor(() => expect(wrapper.text()).toContain('ACTIVE-1'))
+    expect(wrapper.text()).toContain('充电中')
+  })
 })

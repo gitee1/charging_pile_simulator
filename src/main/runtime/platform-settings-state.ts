@@ -6,7 +6,7 @@ import type {
 export interface PlatformSettingsHistoryItem {
   readonly prior: unknown
   readonly next: unknown
-  readonly frameType: 0x42 | 0x52 | 0x56 | 0x58
+  readonly frameType: 0x0a | 0x42 | 0x52 | 0x56 | 0x58
   readonly receivedAt: number
   readonly rawFrameHex: string
   readonly result: 'applied' | 'failure'
@@ -95,13 +95,13 @@ export class PlatformSettingsState {
     return this.success(0x56, receivedAt, rawFrame, prior, offsetMs)
   }
 
-  applyBillingModel(value: BillingModelSetting, receivedAt: number, rawFrame: Buffer): boolean {
+  applyBillingModel(value: BillingModelSetting, receivedAt: number, rawFrame: Buffer, frameType: 0x0a | 0x58 = 0x58): boolean {
     const prior = serializeModel(this.billingModel)
-    if (value.pileCode !== this.options.pileCode) return this.failure(0x58, receivedAt, rawFrame, prior, 'pile identity mismatch')
+    if (value.pileCode !== this.options.pileCode) return this.failure(frameType, receivedAt, rawFrame, prior, 'pile identity mismatch')
     try { this.billingModel = copyBillingModel(value) } catch (error) {
-      return this.failure(0x58, receivedAt, rawFrame, prior, error instanceof Error ? error.message : String(error))
+      return this.failure(frameType, receivedAt, rawFrame, prior, error instanceof Error ? error.message : String(error))
     }
-    return this.success(0x58, receivedAt, rawFrame, prior, serializeModel(this.billingModel))
+    return this.success(frameType, receivedAt, rawFrame, prior, serializeModel(this.billingModel))
   }
 
   recordFailure(frameType: 0x42 | 0x52 | 0x56 | 0x58, receivedAt: number, rawFrame: Buffer, error: unknown): void {

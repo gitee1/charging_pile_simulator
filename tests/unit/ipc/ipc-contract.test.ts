@@ -77,6 +77,9 @@ describe('typed IPC contract', () => {
     expect(() => serializeDto({ value: Number.NaN })).toThrow()
     expect(() => serializeDto({ value: Number.POSITIVE_INFINITY })).toThrow()
     expect(() => serializeDto({ path: 'C:\\temp\\x' })).toThrow()
+    expect(() => serializeDto({ path: '/tmp/config.json' })).toThrow()
+    expect(() => serializeDto({ path: '../config.json' })).toThrow()
+    expect(serializeDto({ label: '750V/16A直流场景' })).toEqual({ label: '750V/16A直流场景' })
     expect(() => serializeDto(new (class Socket {})())).toThrow()
     expect(serializeDto(new Uint8Array([0xab, 0x01]))).toBe('ab01')
     const badDetails: Record<string, unknown> = {}; badDetails.self = badDetails

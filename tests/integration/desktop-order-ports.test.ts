@@ -18,6 +18,46 @@ const transactionId = Buffer.alloc(16, 0x31)
 const orderId = transactionId.toString('hex')
 
 describe('desktop order operation ports', () => {
+  it('lists active and locally settled orders without requiring an exact order id search', async () => {
+    const fixture = await createFixture()
+    try {
+      await startActiveOrder(fixture.runtime, pileCode)
+      const activeList = await fixture.app.execute('orderList' as never, { pageSize: 100 })
+
+      expect(activeList).toMatchObject({
+        ok: true,
+        value: {
+          items: [
+            {
+              orderId,
+              status: 'active',
+            },
+          ],
+        },
+      })
+
+      await fixture.runtime.localStop(gunCode as never)
+      await fixture.platform.waitForType(MessageType.TRANSACTION_RECORD)
+      await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)).toBeDefined())
+
+      const settledList = await fixture.app.execute('orderList' as never, { pageSize: 100 })
+      expect(settledList).toMatchObject({
+        ok: true,
+        value: {
+          items: [
+            {
+              orderId,
+            },
+          ],
+        },
+      })
+      const settledStatus = (settledList as { value?: { items?: { status?: string }[] } }).value?.items?.[0]?.status
+      expect(['pending', 'zero-energy']).toContain(settledStatus)
+    } finally {
+      await fixture.close()
+    }
+  })
+
   it('queries a real settled order and delegates eligible manual resend to its runtime', async () => {
     const fixture = await createFixture()
     try {
@@ -246,7 +286,7 @@ describe('desktop order operation ports', () => {
 
       await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
         ok: false,
-        error: { code: 'INTERNAL_ERROR', message: 'manual write failed' },
+        error: { code: 'INTERNAL_ERROR', message: '操作失败，请稍后重试', details: { diagnostic: 'manual write failed' } },
       })
     } finally {
       await fixture.close()

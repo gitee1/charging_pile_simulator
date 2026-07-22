@@ -1307,7 +1307,7 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       return accepted(state, { ...state, atHome: false })
     case 'returnGun':
       if (state.atHome) return rejected(state, '枪已归位')
-      return accepted(state, { ...state, atHome: true })
+      return accepted(state, { ...state, atHome: true, pluggedIn: false })
     case 'setWorkAllowed':
       if (!command.allowed && state.phase === 'waiting-for-auth' && state.authAttempt) {
         return accepted(state, {
@@ -1320,7 +1320,7 @@ export function reduceGun(state: GunState, command: GunCommand): Transition {
       return accepted(state, { ...state, workAllowed: command.allowed })
     case 'plugIn': {
       if (state.pluggedIn) return rejected(state, '车辆已连接')
-      const plugged = { ...state, pluggedIn: true }
+      const plugged = { ...state, atHome: false, pluggedIn: true }
       if (state.phase !== 'waiting-for-plug' || !state.startAttempt)
         return accepted(state, plugged)
       const timing = guardTimedSuccess(

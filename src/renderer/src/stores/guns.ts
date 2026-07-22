@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 
 import type { PreloadApi } from '../../../preload/api'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
+import { getAppStore } from './app-singleton'
 
 export type GunOperation = 'take' | 'return' | 'plug' | 'unplug' | 'localStop' | 'emergencyStop' | 'reset' | 'clearFault'
 export type PileOperation = 'pileDisconnect' | 'pileRecover' | 'pileRestart'
@@ -36,6 +37,9 @@ export interface GunPileSnapshot { readonly id: string; readonly pileCode: strin
 type GunApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
   & Partial<Pick<PreloadApi, 'subscribe' | 'unsubscribe'>>
 type SnapshotEnvelope = { revision?: unknown }
+type GlobalSnapshotSelection = {
+  mergeSnapshot?(snapshot: { revision: number; piles: readonly { id: string }[] }): boolean
+}
 
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const text = (value: unknown): string | undefined => value === undefined || value === null || value === '' ? undefined : String(value)
@@ -121,7 +125,7 @@ function validResult(operation: string, value: unknown): value is OperationResul
 declare global { interface Window { ykc: PreloadApi } }
 const rendererApi = (): GunApi => typeof window !== 'undefined' && window.ykc ? window.ykc : {}
 
-export function createGunsStore(api: GunApi = rendererApi()) {
+export function createGunsStore(api: GunApi = rendererApi(), globalSelection: GlobalSnapshotSelection | undefined = getAppStore()) {
   const state = reactive({ revision: 0, piles: [] as GunPileSnapshot[], busyKey: '', error: '', notice: '' })
   let liveSubscriptionId = ''
   let liveFlight: Promise<boolean> | undefined
@@ -131,6 +135,10 @@ export function createGunsStore(api: GunApi = rendererApi()) {
     if (!Number.isSafeInteger(revision) || revision <= state.revision) return false
     state.revision = revision
     state.piles = extractPiles(snapshot).map(normalizePile)
+    globalSelection?.mergeSnapshot?.({
+      revision,
+      piles: state.piles.map((pile) => ({ id: pile.id })),
+    })
     return true
   }
 

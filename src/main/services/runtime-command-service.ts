@@ -76,7 +76,12 @@ export class RuntimeCommandService {
         : { type: 'CHARGING_ABORT', reason: 'bms-status-timeout' })
       return applied(true)
     } catch (error) {
-      return disabled(error instanceof Error && error.message ? error.message : '当前状态不允许执行该操作')
+      return disabled(userFacingRuntimeError(error))
     }
   }
+}
+
+function userFacingRuntimeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /[\u4e00-\u9fff]/.test(message) ? message : '运行控制失败，请稍后重试'
 }
