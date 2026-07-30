@@ -260,7 +260,7 @@ export interface PlatformStartResponse extends TransactionMessage {
   logicalCard: LogicalCard
   balance: bigint
   result: 0 | 1
-  failureReason: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11
+  failureReason: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11
 }
 
 export interface RemoteStartRequest extends TransactionMessage {

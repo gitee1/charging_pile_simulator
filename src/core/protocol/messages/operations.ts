@@ -144,14 +144,13 @@ export const pileStartRequestCodec = exactBodyCodec<PileStartRequest>(
   51,
   {
     decode: (body) => {
-      const wireVin = Buffer.from(body.subarray(34, 51)).reverse()
       return {
         ...decodePileGun(body),
         startMethod: enumValue(body[8], [1, 2, 3], 'startMethod'),
         passwordRequired: enumValue(body[9], [0, 1], 'passwordRequired'),
         physicalCard: physicalCard(body.subarray(10, 18)),
         passwordMd5: fixedBuffer(body.subarray(18, 34), 16, 'passwordMd5'),
-        vin: decodeVin(wireVin, 0),
+        vin: decodeVin(body, 34),
       }
     },
     encode: (message) => {
@@ -162,7 +161,7 @@ export const pileStartRequestCodec = exactBodyCodec<PileStartRequest>(
         Buffer.from([message.startMethod, message.passwordRequired]),
         physicalCard(message.physicalCard),
         fixedBuffer(message.passwordMd5, 16, 'passwordMd5'),
-        Buffer.from(encodeVin(message.vin)).reverse(),
+        encodeVin(message.vin),
       ])
     },
   },
@@ -172,24 +171,30 @@ export const platformStartResponseCodec = exactBodyCodec<PlatformStartResponse>(
   MessageType.PLATFORM_START_RESPONSE,
   38,
   {
-    decode: (body) => ({
-      ...decodeTransactionHeader(body),
-      logicalCard: decodeLogicalCard(body, 24),
-      balance: readUIntLE(body, 32, 4),
-      result: enumValue(body[36], [0, 1], 'result'),
-      failureReason: enumValue(
+    decode: (body) => {
+      const result = enumValue(body[36], [0, 1], 'result')
+      const failureReason = enumValue(
         body[37],
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         'failureReason',
-      ),
-    }),
+      )
+      if (result === 0 && failureReason === 0) invalidField('failureReason', failureReason)
+      return {
+        ...decodeTransactionHeader(body),
+        logicalCard: decodeLogicalCard(body, 24),
+        balance: readUIntLE(body, 32, 4),
+        result,
+        failureReason,
+      }
+    },
     encode: (message) => {
       assertEnum(message.result, [0, 1], 'result')
       assertEnum(
         message.failureReason,
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         'failureReason',
       )
+      if (message.result === 0 && message.failureReason === 0) invalidField('failureReason', message.failureReason)
       return Buffer.concat([
         encodeTransactionHeader(message),
         encodeBcdField(

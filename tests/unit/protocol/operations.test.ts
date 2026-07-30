@@ -28,7 +28,7 @@ const VIN = 'LDC123456789ABCDE'
 
 const BODY = {
   pileStartRequest: Buffer.from(
-    '5503141278230501030000000000d14b0a5400000000000000000000000000000000454443424139383736353433323143444c',
+    '5503141278230501030000000000d14b0a54000000000000000000000000000000004c44433132333435363738394142434445',
     'hex',
   ),
   platformStartResponse: Buffer.from(
@@ -54,7 +54,7 @@ const ZERO_VIN_PILE_START_BODY = Buffer.from(
 
 const FULL_FRAME = {
   pileStartRequest: Buffer.from(
-    '6837238100315503141278230501030000000000d14b0a5400000000000000000000000000000000454443424139383736353433323143444c0db9',
+    '6837238100315503141278230501030000000000d14b0a54000000000000000000000000000000004c444331323334353637383941424344450713',
     'hex',
   ),
   platformStartResponse: Buffer.from(
@@ -95,7 +95,7 @@ function expectFieldError(
 }
 
 describe('charging start operation codecs', () => {
-  it('decodes the type 0x31 reverse-wire VIN into human order', () => {
+  it('decodes the type 0x31 forward-wire VIN into human order', () => {
     const decoded = pileStartRequestCodec.decode(BODY.pileStartRequest)
 
     expect(decoded).toEqual({
@@ -158,6 +158,7 @@ describe('charging start operation codecs', () => {
   )
 
   it.each([
+    { reason: 0 },
     { reason: 1 },
     { reason: 2 },
     { reason: 3 },
@@ -182,6 +183,23 @@ describe('charging start operation codecs', () => {
       ).toBe(failureReason)
     },
   )
+
+  it('accepts the live successful 0x32 response with failure reason 00', () => {
+    const frame = decodeFrame(Buffer.from(
+      '682a410000328223260604795401260730110050152182232606047954010000000017271213204e000001006e8e',
+      'hex',
+    ))
+
+    expect(platformStartResponseCodec.decode(frame.body)).toMatchObject({
+      transactionId: Buffer.from('82232606047954012607301100501521', 'hex'),
+      pileCode: '82232606047954',
+      gunCode: '01',
+      logicalCard: '0000000017271213',
+      balance: 20_000n,
+      result: 1,
+      failureReason: 0,
+    })
+  })
 
   it.each([{ result: 0 }, { result: 1 }] as const)(
     'round-trips remote start result $result',
@@ -488,23 +506,23 @@ describe('operation validation and registry dispatch', () => {
     )
   })
 
-  it('rejects invalid reverse VIN ASCII with structured context', () => {
+  it('rejects invalid forward VIN ASCII with structured context', () => {
     const malformed = Buffer.from(BODY.pileStartRequest)
     malformed[50] = 0x1f
     expectFieldError(
       () => pileStartRequestCodec.decode(malformed),
       'vin',
-      Buffer.from(malformed.subarray(34, 51)).reverse(),
+      malformed.subarray(34, 51),
     )
   })
 
-  it('rejects a mixed NUL/ASCII reverse VIN with exact wire context', () => {
+  it('rejects a mixed NUL/ASCII forward VIN with exact wire context', () => {
     const malformed = Buffer.from(BODY.pileStartRequest)
     malformed[42] = 0
     expectFieldError(
       () => pileStartRequestCodec.decode(malformed),
       'vin',
-      Buffer.from(malformed.subarray(34, 51)).reverse(),
+      malformed.subarray(34, 51),
     )
   })
 

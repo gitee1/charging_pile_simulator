@@ -145,7 +145,7 @@ describe('platform setting runtime', () => {
       sequence: 1, encryption: 0, type: MessageType.PLATFORM_START_RESPONSE,
       body: platformStartResponseCodec.encode({
         transactionId: Buffer.alloc(16, 4), pileCode, gunCode,
-        logicalCard: '0000000000000004' as never, balance: 1_000n, result: 1, failureReason: 1,
+        logicalCard: '0000000000000004' as never, balance: 1_000n, result: 1, failureReason: 0,
       }),
     })
     await new Promise((resolve) => setImmediate(resolve))
