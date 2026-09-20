@@ -3,24 +3,33 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Save, TriangleAlert } from '@lucide/vue'
 import { ElAlert, ElButton, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElMessageBox, ElOption, ElSelect } from 'element-plus'
 
-import { PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, type PileFieldKey, type PileInput } from '../../../core/domain/pile-fields'
+import { PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS, createDefaultPileConfig, createDefaultTwoWheelPileConfig, type PileInput, type ProtocolFamily } from '../../../core/domain/pile-fields'
 import PileHeader from '../components/PileHeader.vue'
 import PileSidebar from '../components/PileSidebar.vue'
 import { getPilesStore, type PilesStore } from '../stores/piles'
 
-const props = withDefaults(defineProps<{ store?: PilesStore }>(), { store: undefined })
+const props = withDefaults(defineProps<{ store?: PilesStore; create?: boolean }>(), { store: undefined, create: false })
 const store = props.store ?? getPilesStore()
 const editing = ref(false)
+const createMode = ref(Boolean(props.create))
 const validationErrors = ref<Record<string, string>>({})
-const identityFields = new Set<PileFieldKey>(['pileCode', 'pileType', 'gunCount', 'protocolVersion'])
-const defaults = (pileType: 'AC' | 'DC') => ({ pileCode: '', ...createDefaultPileConfig(pileType) }) as Record<PileFieldKey, unknown>
+const identityFields = new Set(['pileCode', 'pileType', 'protocolFamily', 'gunCount', 'portCount', 'protocolVersion'])
+const defaults = (pileType: 'AC' | 'DC', protocolFamily: ProtocolFamily = 'V16') => ({
+  pileCode: '',
+  ...(protocolFamily === 'TWO_WHEEL' ? createDefaultTwoWheelPileConfig() : createDefaultPileConfig(pileType)),
+  protocolFamily,
+}) as Record<string, unknown>
 const form = reactive(defaults('DC'))
+const activeFields = computed(() => form.protocolFamily === 'TWO_WHEEL' ? TWO_WHEEL_FIELD_DESCRIPTORS : PILE_FIELD_DESCRIPTORS)
 
-const nonstandardPeriod = computed(() => form.heartbeatInterval !== 10 || form.idleRealtimeInterval !== 300 || form.chargingRealtimeInterval !== 15 || form.bmsInterval !== 15)
+if (createMode.value) store.selectPile(null)
+
+const nonstandardPeriod = computed(() => form.protocolFamily !== 'TWO_WHEEL' && (form.heartbeatInterval !== 10 || form.idleRealtimeInterval !== 300 || form.chargingRealtimeInterval !== 15 || form.bmsInterval !== 15))
 const identityDisabledReason = computed(() => store.identityDisabledReason(store.selectedPile))
 
 const OPTION_LABELS: Readonly<Record<string, string>> = {
   AC: '交流桩', DC: '直流桩', SIM: 'SIM 卡', LAN: '局域网', WAN: '广域网', OTHER: '其他',
+  V16: '汽车协议 V1.6', TWO_WHEEL: '两轮车协议 5.8.5',
   MOBILE: '中国移动', TELECOM: '中国电信', UNICOM: '中国联通',
   CONTINUE_LOCAL_CHARGING: '断网后继续本地充电', STOP_IMMEDIATELY: '断网后立即停止',
   V16_WAIT_60_SECONDS: '按 V1.6 等待 60 秒', STRICT_IMMEDIATE_FAILURE: '立即判定失败',
@@ -29,49 +38,93 @@ const OPTION_LABELS: Readonly<Record<string, string>> = {
 const optionLabel = (value: string) => OPTION_LABELS[value] ?? value
 
 function resetForm(type: 'AC' | 'DC' = 'DC') {
-  Object.assign(form, defaults(type))
+  Object.assign(form, defaults(type, 'V16'))
+  createMode.value = true
   editing.value = false
   validationErrors.value = {}
   store.selectPile(null)
 }
 
 function loadSelected() {
+  if (createMode.value) return
   const pile = store.selectedPile
   if (!pile) return
-  for (const descriptor of PILE_FIELD_DESCRIPTORS) {
+  const protocolFamily: ProtocolFamily = pile.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : 'V16'
+  Object.assign(form, { protocolFamily })
+  for (const descriptor of protocolFamily === 'TWO_WHEEL' ? TWO_WHEEL_FIELD_DESCRIPTORS : PILE_FIELD_DESCRIPTORS) {
     const value = pile.config[descriptor.key]
     if (value !== undefined) form[descriptor.key] = Array.isArray(value) ? [...value] : value
   }
   form.pileCode = pile.pileCode
   form.pileType = pile.pileType
-  form.gunCount = pile.gunCount || form.gunCount
+  if (protocolFamily === 'TWO_WHEEL') form.portCount = pile.config.portCount ?? pile.gunCount
+  else form.gunCount = pile.gunCount || form.gunCount
   editing.value = true
   validationErrors.value = {}
 }
 
-watch(() => store.selectedPileCode, loadSelected)
-onMounted(() => { void store.refresh() })
+watch(() => store.selectedPileCode, loadSelected, { immediate: true })
+watch(() => props.create, (value) => {
+  if (value) resetForm()
+  else {
+    createMode.value = false
+    loadSelected()
+  }
+})
+async function initialize() {
+  await store.refresh()
+  if (createMode.value) {
+    store.selectPile(null)
+    editing.value = false
+  }
+}
+onMounted(() => { void initialize() })
 
 function changePileType(type: 'AC' | 'DC') {
   form.pileType = type
   form.ratedPowerKw = createDefaultPileConfig(type).ratedPowerKw
 }
 
-function reconnectText(): string {
-  return Array.isArray(form.reconnectDelays) ? form.reconnectDelays.join(', ') : String(form.reconnectDelays ?? '')
+function changeProtocolFamily(protocolFamily: ProtocolFamily) {
+  const pileCode = String(form.pileCode ?? '')
+  const pileType = form.pileType === 'AC' ? 'AC' : 'DC'
+  Object.assign(form, { ...defaults(pileType, protocolFamily), pileCode })
+  validationErrors.value = {}
 }
 
-function setReconnectDelays(value: string) {
-  form.reconnectDelays = value.split(/[,，\s]+/).filter(Boolean).map(Number)
+function handlePileSelect() {
+  createMode.value = false
+}
+
+function listText(key: string): string {
+  const value = form[key]
+  return Array.isArray(value) ? value.join(', ') : String(value ?? '')
+}
+
+function setNumberList(key: string, value: string) {
+  form[key] = value.split(/[,，\s]+/).filter(Boolean).map(Number)
 }
 
 async function submit() {
   validationErrors.value = {}
-  const candidate = Object.fromEntries(PILE_FIELD_DESCRIPTORS.map(({ key }) => [key, Array.isArray(form[key]) ? [...form[key] as unknown[]] : form[key]]))
+  const protocolFamily: ProtocolFamily = form.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : 'V16'
+  const fields = protocolFamily === 'TWO_WHEEL' ? TWO_WHEEL_FIELD_DESCRIPTORS : PILE_FIELD_DESCRIPTORS
+  const candidate = Object.fromEntries(fields.map(({ key }) => [key, Array.isArray(form[key]) ? [...form[key] as unknown[]] : form[key]])) as Record<string, unknown>
+  if (protocolFamily === 'TWO_WHEEL') candidate.protocolFamily = protocolFamily
   const errors: Record<string, string> = {}
-  if (!/^\d{14}$/.test(String(candidate.pileCode ?? ''))) errors.pileCode = '桩号必须是 14 位数字'
-  if (!/^\d{1,12}(?:\.\d{1,3})?$/.test(String(candidate.ratedPowerKw ?? '')) || !/[1-9]/.test(String(candidate.ratedPowerKw ?? ''))) errors.ratedPowerKw = '额定功率必须大于 0，最多 3 位小数'
+  if (protocolFamily === 'TWO_WHEEL') {
+    if (!/^\d{16}$/.test(String(candidate.pileCode ?? ''))) errors.pileCode = '两轮桩号（主板编号）必须是 16 位数字'
+  } else {
+    if (!/^\d{14}$/.test(String(candidate.pileCode ?? ''))) errors.pileCode = '桩号必须是 14 位数字'
+    if (!/^\d{1,12}(?:\.\d{1,3})?$/.test(String(candidate.ratedPowerKw ?? '')) || !/[1-9]/.test(String(candidate.ratedPowerKw ?? ''))) errors.ratedPowerKw = '额定功率必须大于 0，最多 3 位小数'
+  }
   if (!Array.isArray(candidate.reconnectDelays) || candidate.reconnectDelays.some((value) => !Number.isInteger(value) || value < 1 || value > 300)) errors.reconnectDelays = '重连退避必须为 1 到 300 的整数列表'
+  if (protocolFamily === 'TWO_WHEEL') {
+    if (!/^\d{20}$/.test(String(candidate.simNumber ?? ''))) errors.simNumber = '两轮协议 SIM 卡号必须是 20 位数字'
+    if (!/^\d{16}$/.test(String(candidate.moduleId ?? ''))) errors.moduleId = '模块编号必须是 16 位数字'
+    if (!/^[\x20-\x7e]{1,8}$/.test(String(candidate.hardwareVersion ?? ''))) errors.hardwareVersion = '硬件版本必须是 1 到 8 位可打印 ASCII'
+    if (!/^[\x20-\x7e]{1,8}$/.test(String(candidate.softwareId ?? ''))) errors.softwareId = '软件编号必须是 1 到 8 位可打印 ASCII'
+  }
   if (Object.keys(errors).length > 0) {
     validationErrors.value = errors
     return false
@@ -122,6 +175,7 @@ async function exportConfiguration() {
         :store="store"
         @create="resetForm()"
         @copy="copyPile"
+        @select="handlePileSelect"
       />
       <main class="config-editor">
         <div class="editor-title">
@@ -164,7 +218,26 @@ async function exportConfiguration() {
           @submit.prevent="submit"
         >
           <ElFormItem
-            v-for="field in PILE_FIELD_DESCRIPTORS"
+            label="协议族"
+            :error="validationErrors.protocolFamily"
+            data-field="protocolFamily"
+            class="field-protocolFamily"
+          >
+            <ElSelect
+              :model-value="form.protocolFamily as string"
+              :disabled="Boolean(identityDisabledReason)"
+              @update:model-value="changeProtocolFamily($event as ProtocolFamily)"
+            >
+              <ElOption
+                v-for="option in ['V16', 'TWO_WHEEL']"
+                :key="option"
+                :label="optionLabel(option)"
+                :value="option"
+              />
+            </ElSelect>
+          </ElFormItem>
+          <ElFormItem
+            v-for="field in activeFields"
             :key="field.key"
             :label="field.label"
             :error="validationErrors[field.key]"
@@ -194,16 +267,16 @@ async function exportConfiguration() {
             />
             <ElInput
               v-else-if="field.control === 'number-list'"
-              :model-value="reconnectText()"
+              :model-value="listText(field.key)"
               placeholder="例如：1, 2, 5, 10, 30"
-              @update:model-value="setReconnectDelays"
+              @update:model-value="setNumberList(String(field.key), String($event))"
             />
             <ElInput
               v-else
               v-model="form[field.key] as string"
-              :maxlength="field.key === 'pileCode' ? 14 : field.range?.[1]"
+              :maxlength="field.key === 'pileCode' ? (form.protocolFamily === 'TWO_WHEEL' ? 16 : 14) : field.range?.[1]"
               :disabled="identityFields.has(field.key) && Boolean(identityDisabledReason)"
-              :placeholder="field.key === 'pileCode' ? '14 位数字桩号' : undefined"
+              :placeholder="field.key === 'pileCode' ? (form.protocolFamily === 'TWO_WHEEL' ? '16 位数字主板编号' : '14 位数字桩号') : undefined"
             />
           </ElFormItem>
         </ElForm>
@@ -213,5 +286,5 @@ async function exportConfiguration() {
 </template>
 
 <style scoped>
-.pile-config-view{display:flex;height:100%;min-height:0;flex-direction:column}.config-body{display:grid;min-height:0;flex:1;grid-template-columns:250px minmax(560px,1fr)}.config-editor{min-width:0;overflow:auto;padding:16px 20px;background:#f7f9fc}.editor-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.editor-title h2{margin:0;font-size:16px;letter-spacing:0}.editor-title p{margin:4px 0 0;color:var(--color-muted);font-size:12px}.editor-title :deep(.el-button svg){margin-right:6px}.period-warning{margin-top:10px}.warning-title{display:flex;align-items:center;gap:6px}.config-form{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:0 14px;margin-top:14px;padding:16px 18px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-surface)}.config-form :deep(.el-form-item){margin-bottom:14px}.config-form :deep(.el-select),.config-form :deep(.el-input-number){width:100%}.field-host,.field-reconnectDelays{grid-column:span 2}@media(max-width:1150px){.config-form{grid-template-columns:repeat(2,minmax(160px,1fr))}}
+.pile-config-view{display:flex;height:100%;min-height:0;flex-direction:column}.config-body{display:grid;min-height:0;flex:1;grid-template-columns:330px minmax(560px,1fr)}.config-editor{min-width:0;overflow:auto;padding:16px 20px;background:#f7f9fc}.editor-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.editor-title h2{margin:0;font-size:16px;letter-spacing:0}.editor-title p{margin:4px 0 0;color:var(--color-muted);font-size:12px}.editor-title :deep(.el-button svg){margin-right:6px}.period-warning{margin-top:10px}.warning-title{display:flex;align-items:center;gap:6px}.config-form{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:0 14px;margin-top:14px;padding:16px 18px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-surface)}.config-form :deep(.el-form-item){margin-bottom:14px}.config-form :deep(.el-select),.config-form :deep(.el-input-number){width:100%}.field-host,.field-reconnectDelays{grid-column:span 2}@media(max-width:1150px){.config-form{grid-template-columns:repeat(2,minmax(160px,1fr))}}
 </style>

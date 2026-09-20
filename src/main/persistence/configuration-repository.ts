@@ -13,7 +13,10 @@ const documentSchema = z.object({
   orderStorageKeys: z.record(z.string(), storageKeySchema).optional(),
 }).strict()
 const queues = new Map<string, Promise<unknown>>()
-const identityFields = new Set<keyof PileConfig>(['pileCode', 'pileType', 'gunCount', 'protocolVersion'])
+const identityFields = new Set<string>([
+  'pileCode', 'pileType', 'protocolFamily', 'gunCount', 'protocolVersion',
+  'portCount', 'moduleId', 'hardwareVersion', 'softwareId', 'softwareVersion', 'signal',
+])
 
 export interface ConfigurationRepositoryOptions {
   readonly dataRoot: string
@@ -47,6 +50,30 @@ export class ConfigurationRepository {
       config: structuredClone(config),
       orderStorageKey: document.orderStorageKeys?.[config.pileCode] ?? config.pileCode,
     }))
+  }
+
+  reorder(pileCodes: readonly string[]): Promise<readonly PileConfig[]> {
+    return this.enqueue(async () => {
+      const document = await this.load()
+      const requested = [...pileCodes]
+      const configuredCodes = new Set(document.piles.map(({ pileCode }) => pileCode))
+      const requestedCodes = new Set(requested)
+      if (
+        requested.length !== document.piles.length ||
+        requestedCodes.size !== requested.length ||
+        requested.some((pileCode) => !configuredCodes.has(pileCode))
+      ) {
+        throw new Error('Pile order must include every configured pile exactly once')
+      }
+      const pilesByCode = new Map(document.piles.map((pile) => [pile.pileCode, pile]))
+      const piles = requested.map((pileCode) => pilesByCode.get(pileCode)!)
+      const orderStorageKeys = Object.fromEntries(piles.map((pile) => [
+        pile.pileCode,
+        document.orderStorageKeys?.[pile.pileCode] ?? pile.pileCode,
+      ]))
+      await this.repository.save({ schemaVersion: 1, piles, orderStorageKeys })
+      return structuredClone(piles)
+    })
   }
 
   create(input: PileInput): Promise<PileConfig> {

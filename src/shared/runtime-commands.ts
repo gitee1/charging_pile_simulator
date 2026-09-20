@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-const pileCode = z.string().regex(/^\d{14}$/, '桩编号必须是14位数字')
+const pileCode = z.string().regex(/^(?:\d{14}|\d{16})$/, '桩编号必须是14位或16位数字')
 const gunCode = z.string().regex(/^\d{2}$/, '枪编号必须是2位数字')
 const base = { pileCode, gunCode }
 
@@ -11,13 +11,13 @@ const startCommand = z.object({
   credential: z.string(),
 }).strict().superRefine(({ method, credential }, context) => {
   const valid = method === 'card'
-    ? /^[0-9A-Fa-f]{16}$/.test(credential)
+    ? /^(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{16})$/.test(credential)
     : /^[\x20-\x7e]{17}$/.test(credential)
   if (!valid) context.addIssue({
     code: 'custom',
     path: ['credential'],
     message: method === 'card'
-      ? 'card must be 16 HEX characters'
+      ? 'card must be 8 or 16 HEX characters'
       : 'vin must be 17 printable ASCII characters',
   })
 })
@@ -25,7 +25,7 @@ const startCommand = z.object({
 export const GunActionCommandSchema = z.discriminatedUnion('command', [
   z.object({ ...base, command: z.enum(['take', 'return', 'plug', 'unplug']) }).strict(),
   startCommand,
-  z.object({ ...base, command: z.enum(['local-stop', 'emergency-stop', 'reset', 'clear-fault']) }).strict(),
+  z.object({ ...base, command: z.enum(['local-start', 'local-stop', 'emergency-stop', 'reset', 'clear-fault']) }).strict(),
   z.object({ ...base, command: z.literal('fault'), reason: z.enum(['device-fault', 'module-fault', 'temperature', 'electronic-lock']) }).strict(),
   z.object({ pileCode, command: z.enum(['disconnect', 'recover', 'restart']) }).strict(),
   z.object({ ...base, command: z.literal('BMS_READY') }).strict(),

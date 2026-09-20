@@ -108,7 +108,7 @@ export class AppService {
       const request = parsed.value as Record<string, unknown>
       const value = await this.dispatch(operation, request)
       const canceledImport = (operation === 'configurationImportJson' || operation === 'configurationImportCsv') && typeof value === 'object' && value !== null && 'canceled' in value && value.canceled === true
-      if (!canceledImport && ['pileCreate', 'pileCopy', 'pileUpdate', 'pileDelete', 'configurationImportJson', 'configurationImportCsv'].includes(operation))
+      if (!canceledImport && ['pileCreate', 'pileCopy', 'pileUpdate', 'pileDelete', 'pileReorder', 'configurationImportJson', 'configurationImportCsv'].includes(operation))
         this.publishSnapshot({ piles: await this.configurations.list() })
       return successResult(operation, value)
     } catch (error) {
@@ -132,6 +132,7 @@ export class AppService {
   plugGun(request: unknown) { return this.execute('plug', request) }
   startByCard(request: unknown) { return this.execute('startByCard', request) }
   startByVin(request: unknown) { return this.execute('startByVin', request) }
+  localStart(request: unknown) { return this.execute('localStart', request) }
   bmsReady(request: unknown) { return this.execute('bmsReady', request) }
   bmsAbnormal(request: unknown) { return this.execute('bmsAbnormal', request) }
   pauseScenario(request: unknown) { return this.execute('pauseScenario', request) }
@@ -146,6 +147,7 @@ export class AppService {
   pileCopy(request: unknown) { return this.execute('pileCopy', request) }
   pileUpdate(request: unknown) { return this.execute('pileUpdate', request) }
   pileDelete(request: unknown) { return this.execute('pileDelete', request) }
+  pileReorder(request: unknown) { return this.execute('pileReorder', request) }
   configurationImportJson(request: unknown) { return this.execute('configurationImportJson', request) }
   configurationImportCsv(request: unknown) { return this.execute('configurationImportCsv', request) }
   batchStart(request: unknown) { return this.execute('batchStart', request) }
@@ -235,6 +237,7 @@ export class AppService {
       case 'pileCopy': return this.configurations.copy(String(request.pileId), request.name as string)
       case 'pileUpdate': return this.configurations.update(String(request.pileId), request.config as Partial<PileInput>)
       case 'pileDelete': return this.configurations.delete(String(request.pileId))
+      case 'pileReorder': return this.configurations.reorder(request.pileIds as readonly string[])
       case 'configurationImportJson': return this.configService.importConfiguration('json', request.confirm === true)
       case 'configurationImportCsv': return this.configService.importConfiguration('csv', request.confirm === true)
       case 'configurationExport': return this.configService.exportConfiguration()
@@ -278,7 +281,7 @@ export class AppService {
   private toRuntimeCommand(operation: Operation, request: Record<string, unknown>): unknown {
     const pileCode = String(request.pileId)
     const gunCode = request.gunId === undefined ? undefined : String(request.gunId)
-    const commandMap: Partial<Record<Operation, string>> = { take: 'take', return: 'return', plug: 'plug', unplug: 'unplug', localStop: 'local-stop', emergencyStop: 'emergency-stop', reset: 'reset', clearFault: 'clear-fault', pileDisconnect: 'disconnect', pileRecover: 'recover', pileRestart: 'restart', startByCard: 'start', startByVin: 'start', deviceFault: 'fault', bmsReady: 'BMS_READY', bmsAbnormal: 'BMS_ABNORMAL' }
+    const commandMap: Partial<Record<Operation, string>> = { take: 'take', return: 'return', plug: 'plug', unplug: 'unplug', localStart: 'local-start', localStop: 'local-stop', emergencyStop: 'emergency-stop', reset: 'reset', clearFault: 'clear-fault', pileDisconnect: 'disconnect', pileRecover: 'recover', pileRestart: 'restart', startByCard: 'start', startByVin: 'start', deviceFault: 'fault', bmsReady: 'BMS_READY', bmsAbnormal: 'BMS_ABNORMAL' }
     const command = commandMap[operation]
     if (!command) throw new Error(`Operation ${operation} is not available`)
     const fault = request.fault === 'module' ? 'module-fault' : request.fault === 'lock' ? 'electronic-lock' : request.fault === 'temperature' ? 'temperature' : 'device-fault'

@@ -1,6 +1,7 @@
 import { computed, reactive } from 'vue'
 
 import type { PileInput } from '../../../core/domain/pile-fields'
+import type { ProtocolFamily } from '../../../core/domain/pile-fields'
 import type { PreloadApi } from '../../../preload/api'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
 import { getAppStore } from './app-singleton'
@@ -8,7 +9,9 @@ import { getAppStore } from './app-singleton'
 export interface PileSnapshot {
   readonly id: string
   readonly pileCode: string
+  readonly displayName: string
   readonly pileType: 'AC' | 'DC'
+  readonly protocolFamily: ProtocolFamily
   readonly status: string
   readonly connected: boolean
   readonly loggedIn: boolean
@@ -51,14 +54,16 @@ function normalizePile(value: unknown): PileSnapshot {
   delete config.config
   const pileCode = String(source.pileCode ?? source.id ?? '')
   const rawGuns = Array.isArray(source.guns) ? source.guns : []
-  const gunCount = Number(source.gunCount ?? rawGuns.length ?? 0)
+  const gunCount = Number(source.protocolFamily === 'TWO_WHEEL' ? source.portCount ?? rawGuns.length ?? 0 : source.gunCount ?? rawGuns.length ?? 0)
   const status = String(source.status ?? source.runtimeStatus ?? 'STOPPED').toUpperCase()
   const connection = String(source.connectionStatus ?? '').toUpperCase()
   const login = String(source.loginStatus ?? '').toUpperCase()
   return Object.freeze({
     id: String(source.id ?? pileCode),
     pileCode,
+    displayName: typeof source.displayName === 'string' ? source.displayName : '',
     pileType: source.pileType === 'AC' ? 'AC' : 'DC',
+    protocolFamily: source.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : 'V16',
     status,
     connected: source.connected === true || connection === 'CONNECTED',
     loggedIn: source.loggedIn === true || source.authenticated === true || login === 'LOGGED_IN' || login === 'SUCCESS',
@@ -82,6 +87,7 @@ function operationError(code: string, message: string): string {
   if (/duplicate pile code/i.test(message)) return '桩号已存在，请确认是否替换'
   if (/capacity is 10/i.test(message)) return '最多可配置 10 台充电桩'
   if (/only be (?:edited|deleted) while stopped/i.test(message)) return '请先停止充电桩再执行此操作'
+  if (/pile order must include every configured pile/i.test(message)) return '桩顺序已变化，请刷新后重试'
   return ERROR_MESSAGES[code] ?? message ?? '操作失败，请稍后重试'
 }
 
@@ -163,14 +169,16 @@ export function createPilesStore(api: PileApi = rendererApi(), globalSelection: 
     get batchStartDisabledReason() { const excluded = state.selectedPileCodes.length - this.batchStartEligibleCount; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : this.batchStartEligibleCount === 0 ? '所选充电桩均非停止状态' : excluded ? `已自动排除 ${excluded} 台非停止状态充电桩` : '' },
     get batchStopDisabledReason() { const excluded = state.selectedPileCodes.length - this.batchStopEligibleCount; return state.selectedPileCodes.length === 0 ? '请先勾选充电桩' : this.batchStopEligibleCount === 0 ? '所选充电桩均已停止' : excluded ? `已自动排除 ${excluded} 台已停止充电桩` : '' },
     deleteDisabledReason(pile: PileSnapshot) { return pile.status === 'STOPPED' ? '' : '请先停止充电桩再删除' },
-    identityDisabledReason(pile: PileSnapshot | null) { return pile && pile.status !== 'STOPPED' ? '运行中的充电桩不可修改桩号、类型、枪数和协议版本' : '' },
+    identityDisabledReason(pile: PileSnapshot | null) { return pile && pile.status !== 'STOPPED' ? '运行中的充电桩不可修改桩号、类型、枪数/端口数、协议族和协议版本' : '' },
     consumeSnapshot,
     refresh,
     selectPile,
     togglePileSelection(pileCode: string, selected: boolean) { state.selectedPileCodes = selected ? [...new Set([...state.selectedPileCodes, pileCode])] : state.selectedPileCodes.filter((code) => code !== pileCode) },
     clearFeedback() { state.error = ''; state.notice = '' },
     createPile(config: PileInput) { return call('pileCreate', { config: config as unknown as Record<string, unknown> }) },
-    updatePile(pileCode: string, config: PileInput) { return call('pileUpdate', { pileId: pileCode, config: config as unknown as Record<string, unknown> }) },
+    updatePile(pileCode: string, config: Partial<PileInput>) { return call('pileUpdate', { pileId: pileCode, config: config as unknown as Record<string, unknown> }) },
+    renamePile(pileCode: string, displayName: string) { return call('pileUpdate', { pileId: pileCode, config: { displayName } }) },
+    reorderPiles(pileCodes: readonly string[]) { return call('pileReorder', { pileIds: [...pileCodes] }) },
     copyPile(pileCode: string, newPileCode: string) { return call('pileCopy', { pileId: pileCode, name: newPileCode }) },
     deletePile(pileCode: string) { return call('pileDelete', { pileId: pileCode }) },
     batchStart(pileCodes: readonly string[]) { return call('batchStart', { pileIds: [...pileCodes] }) },

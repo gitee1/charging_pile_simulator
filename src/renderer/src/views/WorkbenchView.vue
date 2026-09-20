@@ -13,7 +13,7 @@ const store = getPilesStore()
 const router = inject(routerKey, null)
 const feedback = ref('')
 onMounted(() => { void store.refresh() })
-const openCreate = () => router?.push('/piles')
+const openCreate = () => router?.push({ path: '/piles', query: { mode: 'create' } })
 async function importConfiguration(format: 'json' | 'csv') {
   const result = await store.importConfiguration(format)
   if (store.error.includes('桩号已存在')) {
@@ -67,5 +67,5 @@ async function exportConfiguration() { const result = await store.exportConfigur
 </template>
 
 <style scoped>
-.workbench{display:flex;height:100%;min-height:0;flex-direction:column}.workbench-body{display:grid;min-height:0;flex:1;grid-template-columns:250px minmax(0,1fr);background:#f7f9fc}.gun-workspace{min-width:0;overflow:auto;padding:16px}.drawer-host{position:absolute;right:0;bottom:var(--protocol-dock-height)}
+.workbench{display:flex;height:100%;min-height:0;flex-direction:column}.workbench-body{display:grid;min-height:0;flex:1;grid-template-columns:330px minmax(0,1fr);background:#f7f9fc}.gun-workspace{min-width:0;overflow:auto;padding:16px}.drawer-host{position:absolute;right:0;bottom:var(--protocol-dock-height)}
 </style>

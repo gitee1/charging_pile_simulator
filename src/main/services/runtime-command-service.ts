@@ -7,6 +7,7 @@ type Result = { readonly accepted: boolean; readonly status: 'accepted' | 'rejec
 type Pile = {
   takeGun(gun: string): Promise<boolean>; returnGun(gun: string): Promise<boolean>
   plugIn(gun: string): Promise<boolean>; unplug(gun: string): Promise<boolean>
+  localStart?(gun: string): Promise<boolean>
   beginAuthorization(gun: string, method: 'card' | 'vin', credential: Buffer | string): Promise<boolean>
   localStop(gun: string): Promise<boolean>; emergencyStop(gun: string): Promise<boolean>
   resetEmergencyStop(gun: string): Promise<boolean>; setFault(gun: string, fault: string): Promise<boolean>
@@ -48,6 +49,10 @@ export class RuntimeCommandService {
       if (command.command === 'return') return applied(await pile.returnGun(gun))
       if (command.command === 'plug') return applied(await pile.plugIn(gun))
       if (command.command === 'unplug') return applied(await pile.unplug(gun))
+      if (command.command === 'local-start') {
+        if (!pile.localStart) return disabled('汽车充电桩不支持本地启动，请使用刷卡启动或 VIN 启动')
+        return applied(await pile.localStart(gun))
+      }
       if (command.command === 'start') {
         const credential = command.method === 'card'
           ? Buffer.from(command.credential, 'hex')

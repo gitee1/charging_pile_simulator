@@ -27,7 +27,7 @@ describe('SessionLog', () => {
     await log.appendBusinessEvent({ timestamp: 1, kind: 'charging-started', pileId: 'p1', gunId: '01' })
     await log.appendFrameEvent({
       timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 7, type: 0x12,
-      parseResult: 'OK', crc: 'VALID', hex: '6804',
+      protocolFamily: 'V16', protocolVersion: 16, parseResult: 'OK', crc: 'VALID', hex: '6804',
     })
     await log.close()
 
@@ -35,7 +35,7 @@ describe('SessionLog', () => {
     const eventLine = JSON.parse(await readFile(path.join(root, 'logs', files.find((name) => name.startsWith('events-'))!), 'utf8'))
     const frameLine = JSON.parse(await readFile(path.join(root, 'logs', files.find((name) => name.startsWith('frames-'))!), 'utf8'))
     expect(eventLine).toMatchObject({ timestamp: 1, kind: 'charging-started', pileId: 'p1', gunId: '01' })
-    expect(frameLine).toMatchObject({ timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', sequence: 7, type: 18, parseResult: 'OK', crc: 'VALID', hex: '6804' })
+    expect(frameLine).toMatchObject({ timestamp: 2, pileId: 'p1', gunId: '01', direction: 'OUT', protocolFamily: 'V16', protocolVersion: 16, sequence: 7, type: 18, parseResult: 'OK', crc: 'VALID', hex: '6804' })
     expect(frameLine.s).toBe(2)
   })
 

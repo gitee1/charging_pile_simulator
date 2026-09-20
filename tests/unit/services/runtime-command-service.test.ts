@@ -11,7 +11,7 @@ function harness(overrides: Record<string, unknown> = {}) {
   const pile = {
     takeGun: vi.fn().mockResolvedValue(true), returnGun: vi.fn().mockResolvedValue(true),
     plugIn: vi.fn().mockResolvedValue(true), unplug: vi.fn().mockResolvedValue(true),
-    beginAuthorization: vi.fn().mockResolvedValue(true), localStop: vi.fn().mockResolvedValue(true),
+    beginAuthorization: vi.fn().mockResolvedValue(true), localStart: vi.fn().mockResolvedValue(true), localStop: vi.fn().mockResolvedValue(true),
     emergencyStop: vi.fn().mockResolvedValue(true), resetEmergencyStop: vi.fn().mockResolvedValue(true),
     setFault: vi.fn().mockResolvedValue(true), clearFault: vi.fn().mockResolvedValue(true),
     start: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockResolvedValue(undefined),
@@ -57,7 +57,7 @@ describe('RuntimeCommandService', () => {
   })
 
   it.each([
-    ['local-stop', 'localStop'], ['emergency-stop', 'emergencyStop'], ['reset', 'resetEmergencyStop'],
+    ['local-start', 'localStart'], ['local-stop', 'localStop'], ['emergency-stop', 'emergencyStop'], ['reset', 'resetEmergencyStop'],
   ])('maps %s safely', async (commandName, method) => {
     const { service, pile } = harness()
     await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: commandName }))

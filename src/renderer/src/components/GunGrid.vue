@@ -27,7 +27,7 @@ async function runPileAction(operation: PileOperation) {
 <template>
   <section class="gun-grid-shell">
     <div class="gun-toolbar">
-      <div><h2>{{ selectedPileCode ? `充电枪 · ${selectedPileCode}` : '充电枪' }}</h2><span>{{ pile ? `${pile.pileType === 'AC' ? '交流桩' : '直流桩'} · ${guns.length} 枪` : '请选择充电桩' }}</span></div>
+      <div><h2>{{ selectedPileCode ? `${pile?.protocolFamily === 'TWO_WHEEL' ? '两轮端口' : '充电枪'} · ${selectedPileCode}` : '充电设备' }}</h2><span>{{ pile ? `${pile.protocolFamily === 'TWO_WHEEL' ? '两轮车充电桩' : pile.pileType === 'AC' ? '交流桩' : '直流桩'} · ${guns.length} ${pile.protocolFamily === 'TWO_WHEEL' ? '端口' : '枪'}` : '请选择充电桩' }}</span></div>
       <div
         v-if="pile"
         class="pile-actions"
@@ -74,6 +74,7 @@ async function runPileAction(operation: PileOperation) {
         :key="gun.gunCode"
         :pile-code="pile.pileCode"
         :pile-type="pile.pileType"
+        :protocol-family="pile.protocolFamily"
         :gun="gun"
         :store="store"
       />

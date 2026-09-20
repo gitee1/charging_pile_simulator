@@ -17,6 +17,7 @@ describe('ExportService', () => {
     const frameHex = `${'00'.repeat(16)}${'31'.repeat(8)}${'00'.repeat(16)}${'41'.repeat(17)}${'00'.repeat(3)}`
     await log.appendFrameEvent({
       timestamp: 2, pileId: 'p1', gunId: '01', direction: 'IN', sequence: 1, type: 0x31, parseResult: 'OK', crc: 'VALID',
+      protocolFamily: 'V16', protocolVersion: 16,
       hex: frameHex,
       sensitiveRanges: [
         { offset: 16, length: 8, kind: 'CARD' },
@@ -43,6 +44,7 @@ describe('ExportService', () => {
     expect(combined.join('\n')).toContain('keep-me')
     const frames = await readFile(path.join(output, 'frames.txt'), 'utf8')
     expect(frames).toContain('IN seq=1 type=0x31 parse=OK crc=VALID')
+    expect(frames).toContain('protocol=V16 version=16')
     if (redactSensitive) {
       expect(frames).not.toContain('31'.repeat(8))
       expect(frames).not.toContain('41'.repeat(17))

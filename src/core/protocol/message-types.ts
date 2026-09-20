@@ -81,6 +81,7 @@ export class MessageValidationError extends Error {
 }
 
 declare const pileCodeBrand: unique symbol
+declare const twoWheelPileCodeBrand: unique symbol
 declare const gunCodeBrand: unique symbol
 declare const modelCodeBrand: unique symbol
 declare const rawRateBrand: unique symbol
@@ -89,6 +90,7 @@ declare const gunCountBrand: unique symbol
 declare const logicalCardBrand: unique symbol
 
 export type PileCode = string & { readonly [pileCodeBrand]: true }
+export type TwoWheelPileCode = string & { readonly [twoWheelPileCodeBrand]: true }
 export type GunCode = string & { readonly [gunCodeBrand]: true }
 export type ModelCode = string & { readonly [modelCodeBrand]: true }
 export type RawRate = bigint & { readonly [rawRateBrand]: true }
@@ -109,6 +111,11 @@ function validateDigitCode(value: string, digits: number, field: string): void {
 export function createPileCode(value: string): PileCode {
   validateDigitCode(value, 14, 'pileCode')
   return value as PileCode
+}
+
+export function createTwoWheelPileCode(value: string): TwoWheelPileCode {
+  validateDigitCode(value, 16, 'twoWheelPileCode')
+  return value as TwoWheelPileCode
 }
 
 export function createGunCode(value: string): GunCode {

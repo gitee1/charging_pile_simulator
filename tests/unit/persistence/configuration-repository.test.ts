@@ -35,7 +35,10 @@ describe('ConfigurationRepository', () => {
     await expect(repository.update('00000000000001', { pileCode: '00000000000002' })).rejects.toThrow(/stopped|停止/i)
     stopped = true
     await repository.update('00000000000001', { pileCode: '00000000000002' })
-    expect((await repository.get('00000000000002'))?.ratedPowerKw).toBe('180.000')
+    const updated = await repository.get('00000000000002')
+    expect(updated?.protocolFamily).toBe('V16')
+    if (!updated || updated.protocolFamily !== 'V16') throw new Error('expected V1.6 pile')
+    expect(updated.ratedPowerKw).toBe('180.000')
   })
 
   it('replaces imported piles atomically when validation fails', async () => {
@@ -43,5 +46,23 @@ describe('ConfigurationRepository', () => {
     await repository.create(pile('00000000000001'))
     await expect(repository.replaceAll([pile('00000000000002'), pile('00000000000002')])).rejects.toThrow()
     expect((await repository.list()).map(({ pileCode }) => pileCode)).toEqual(['00000000000001'])
+  })
+
+  it('persists an explicit display order and rejects incomplete or duplicate orders', async () => {
+    const dataRoot = await root()
+    const repository = new ConfigurationRepository({ dataRoot })
+    await repository.create(pile('00000000000001'))
+    await repository.create(pile('00000000000002'))
+    await repository.create(pile('00000000000003'))
+
+    await repository.reorder(['00000000000003', '00000000000001', '00000000000002'])
+    expect((await new ConfigurationRepository({ dataRoot }).list()).map(({ pileCode }) => pileCode)).toEqual([
+      '00000000000003',
+      '00000000000001',
+      '00000000000002',
+    ])
+    await expect(repository.reorder(['00000000000001', '00000000000002'])).rejects.toThrow(/every configured pile/i)
+    await expect(repository.reorder(['00000000000001', '00000000000001', '00000000000003'])).rejects.toThrow(/every configured pile/i)
+    await expect(repository.reorder(['00000000000001', '00000000000002', '00000000000004'])).rejects.toThrow(/every configured pile/i)
   })
 })

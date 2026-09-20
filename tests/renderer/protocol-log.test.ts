@@ -8,7 +8,7 @@ import ProtocolLogView from '../../src/renderer/src/views/ProtocolLogView.vue'
 import { createLogsStore } from '../../src/renderer/src/stores/logs'
 
 const success = (operation: string, value: unknown) => ({ contractVersion: 'v1', operation, ok: true as const, value })
-const frame = (index: number) => ({ timestamp: 1_790_000_000_000 + index, pileId: '12345678901234', gunId: '01', direction: index % 2 ? 'IN' : 'OUT', sequence: index, type: 0x31, parseResult: 'OK', crc: 'VALID', hex: `6804${index.toString(16).padStart(4, '0')}`, summary: '启动鉴权 0011223344556677 LSV12345678901234' })
+const frame = (index: number) => ({ timestamp: 1_790_000_000_000 + index, pileId: '12345678901234', gunId: '01', direction: index % 2 ? 'IN' : 'OUT', protocolFamily: 'V16', protocolVersion: 16, sequence: index, type: 0x31, parseResult: 'OK', crc: 'VALID', hex: `6804${index.toString(16).padStart(4, '0')}`, summary: '启动鉴权 0011223344556677 LSV12345678901234' })
 
 describe('protocol log views', () => {
   it('queries every filter with cursor paging and keeps a bounded page window', async () => {
@@ -58,7 +58,7 @@ describe('protocol log views', () => {
     const store = createLogsStore({} as never, 200); store.replaceEntries(Array.from({ length: 230 }, (_, index) => frame(index)))
     const table = mount(ProtocolLogTable, { props: { store }, global: { plugins: [ElementPlus] } })
     expect(table.findAll('[data-log-row]')).toHaveLength(200)
-    for (const text of ['0x31', 'VALID', '6804', '启动鉴权']) expect(table.text()).toContain(text)
+    for (const text of ['0x31', '国标 V1.6', '版本 16', 'VALID', '6804', '启动鉴权']) expect(table.text()).toContain(text)
     expect(table.text()).toContain('2026-09-21 22:13:20')
     expect(table.text()).not.toContain('1790000000000')
     expect(table.text()).not.toContain('0011223344556677')

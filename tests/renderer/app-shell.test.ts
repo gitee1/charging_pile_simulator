@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
+import { routerKey } from 'vue-router'
 
 import App from '../../src/renderer/src/App.vue'
 import WorkbenchView from '../../src/renderer/src/views/WorkbenchView.vue'
@@ -29,6 +30,16 @@ describe('renderer shell', () => {
     expect(root.find('[data-slot="gun-grid"]').exists()).toBe(true)
     expect(root.find('[data-slot="scenario-drawer-host"]').exists()).toBe(true)
     expect(root.find('[data-slot="protocol-dock"]').exists()).toBe(false)
+  })
+
+  it('opens pile configuration in explicit create mode from the workbench', async () => {
+    resetPilesStoreForTests()
+    const push = vi.fn()
+    const wrapper = mount(WorkbenchView, { global: { provide: { [routerKey as symbol]: { push } } } })
+
+    await wrapper.find('.pile-header .header-actions button').trigger('click')
+
+    expect(push).toHaveBeenCalledWith({ path: '/piles', query: { mode: 'create' } })
   })
 
   it('shows Chinese feedback when Workbench import is canceled', async () => {

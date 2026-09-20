@@ -3,8 +3,8 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import { isScenarioSpeed } from "./scenario-speed";
-import { PILE_FIELD_DESCRIPTORS } from "./pile-fields";
-export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, createDefaultPileConfig, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey } from "./pile-fields";
+import { PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS } from "./pile-fields";
+export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS, createDefaultPileConfig, createDefaultTwoWheelPileConfig, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey, type ProtocolFamily, type V16PileInput, type TwoWheelPileInput } from "./pile-fields";
 
 export { SCENARIO_SPEEDS, type ScenarioSpeed } from "./scenario-speed";
 
@@ -52,21 +52,29 @@ function validHost(host: string): boolean {
   return candidate.split(".").every((label) => label.length >= 1 && label.length <= 63 && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label));
 }
 
-const pileShape = {
-  pileCode: z.string().regex(/^\d{14}$/),
+const commonPileShape = {
+  displayName: z.string().trim().max(40).default(() => ""),
   pileType: z.enum(["AC", "DC"]).default("DC"),
-  ratedPowerKw: z.string().max(16).regex(/^\d{1,12}(?:\.\d{1,3})?$/).refine((value) => /[1-9]/.test(value), "额定功率必须大于 0"),
-  gunCount: integerRange(1, 8).default(() => 2),
-  protocolVersion: integerRange(10, 99).default(() => 16),
-  programVersion: printableAscii.default(() => "V1.0"),
   networkType: z.enum(["SIM", "LAN", "WAN", "OTHER"]).default("SIM"),
   simNumber: z.string().regex(/^\d{0,20}$/).default(() => ""),
   carrier: z.enum(["MOBILE", "TELECOM", "UNICOM", "OTHER"]).default("OTHER"),
   host: z.string().refine(validHost, "必须是有效 IPv4、IPv6 或 DNS 主机名").default(() => "127.0.0.1"),
   port: integerRange(1, 65535).default(() => 9000),
   loginTimeout: integerRange(1, 60).default(() => 10),
-  authTimeout: integerRange(1, 120).default(() => 30),
   heartbeatInterval: integerRange(1, 300).default(() => 10),
+  reconnectDelays: z.array(integerRange(1, 300)).min(1).max(10).default(() => [1, 2, 5, 10, 30]),
+};
+
+const v16PileInputSchema = z
+  .object({
+    ...commonPileShape,
+    pileCode: z.string().regex(/^\d{14}$/),
+    protocolFamily: z.literal("V16").optional(),
+  ratedPowerKw: z.string().max(16).regex(/^\d{1,12}(?:\.\d{1,3})?$/).refine((value) => /[1-9]/.test(value), "额定功率必须大于 0"),
+  gunCount: integerRange(1, 8).default(() => 2),
+  protocolVersion: integerRange(10, 99).default(() => 16),
+  programVersion: printableAscii.default(() => "V1.0"),
+  authTimeout: integerRange(1, 120).default(() => 30),
   idleRealtimeInterval: integerRange(1, 3600).default(() => 300),
   chargingRealtimeInterval: integerRange(1, 300).default(() => 15),
   bmsInterval: integerRange(1, 300).default(() => 15),
@@ -75,23 +83,75 @@ const pileShape = {
   unpluggedStartPolicy: z.enum(["V16_WAIT_60_SECONDS", "STRICT_IMMEDIATE_FAILURE"]).default("V16_WAIT_60_SECONDS"),
   billRetryPolicy: z.enum(["THIRTY_SECOND_THREE_RETRIES", "FIVE_MINUTE_ONCE", "COMBINED_COMPATIBLE"]).default("THIRTY_SECOND_THREE_RETRIES"),
   defaultScenarioId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/).default(() => "normal"),
-};
+  nonstandardTest: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((pile, context) => {
+    if (pile.simNumber.length > 20) context.addIssue({ code: "custom", path: ["simNumber"], message: "SIM 卡号最多 20 位数字" });
+  })
+  .transform((pile) => ({
+    ...pile,
+    protocolFamily: "V16" as const,
+    reconnectDelays: [...pile.reconnectDelays],
+    nonstandardTest:
+      pile.heartbeatInterval !== 10 ||
+      pile.idleRealtimeInterval !== 300 ||
+      pile.chargingRealtimeInterval !== 15 ||
+      pile.bmsInterval !== 15,
+  }));
 
-const pileInputSchema = z
-  .object({ ...pileShape, nonstandardTest: z.boolean().optional() })
-  .strict();
+const parameterArray = (minimum: number, maximum: number, length: number) => z.array(integerRange(minimum, maximum)).length(length);
+const twoWheelPileInputSchema = z
+  .object({
+    ...commonPileShape,
+    pileCode: z.string().regex(/^\d{16}$/),
+    protocolFamily: z.literal("TWO_WHEEL"),
+    portCount: integerRange(1, 8).default(() => 2),
+    protocolVersion: integerRange(10, 99).default(() => 58),
+    simNumber: z.string().regex(/^\d{20}$/),
+    moduleId: z.string().regex(/^\d{16}$/),
+    hardwareVersion: printableAscii,
+    softwareId: printableAscii,
+    softwareVersion: integerRange(0, 65535),
+    signal: integerRange(0, 255),
+    mode: integerRange(0, 2).default(() => 0),
+    volume: integerRange(0, 8).default(() => 4),
+    localCoinMinutes: integerRange(0, 999).default(() => 240),
+    localCardMinutes: integerRange(0, 999).default(() => 240),
+    cardFee: integerRange(0, 250).default(() => 10),
+    cardRefund: integerRange(0, 1).default(() => 0),
+    gearPower: parameterArray(0, 9990, 5).default(() => [1000, 2000, 3000, 4000, 5000]),
+    stageRatio: parameterArray(1, 100, 5).default(() => [100, 100, 100, 100, 100]),
+    fullStop: integerRange(0, 1).default(() => 1),
+    floatPower: integerRange(10, 500).default(() => 100),
+    floatSeconds: integerRange(120, 10800).default(() => 1800),
+    deductionSeconds: integerRange(5, 3600).default(() => 300),
+    password: integerRange(0, 65535).default(() => 8888),
+    temperatureProtection: z.union([integerRange(50, 100), z.literal(0xff)]).default(() => 0xff),
+    extendedGearPower: parameterArray(0, 9990, 3).default(() => [1000, 1000, 1000]),
+    extendedStageRatio: parameterArray(1, 100, 3).default(() => [100, 100, 100]),
+  })
+  .strict()
+  .superRefine((pile, context) => {
+    if (pile.stageRatio[0] !== 100) context.addIssue({ code: "custom", path: ["stageRatio", 0], message: "第一档分档比例必须是 100" });
+    for (let index = 1; index < pile.gearPower.length; index += 1) {
+      if (pile.gearPower[index] <= pile.gearPower[index - 1]) context.addIssue({ code: "custom", path: ["gearPower", index], message: "高档位功率必须大于低档位" });
+    }
+  })
+  .transform((pile) => ({
+    ...pile,
+    reconnectDelays: [...pile.reconnectDelays],
+    gearPower: [...pile.gearPower],
+    stageRatio: [...pile.stageRatio],
+    extendedGearPower: [...pile.extendedGearPower],
+    extendedStageRatio: [...pile.extendedStageRatio],
+  }));
+
+const pileInputSchema = z.union([twoWheelPileInputSchema, v16PileInputSchema]);
 
 export type PileInput = z.input<typeof pileInputSchema>;
 
-export const pileConfigSchema = pileInputSchema.transform((pile) => ({
-  ...pile,
-  reconnectDelays: [...pile.reconnectDelays],
-  nonstandardTest:
-    pile.heartbeatInterval !== 10 ||
-    pile.idleRealtimeInterval !== 300 ||
-    pile.chargingRealtimeInterval !== 15 ||
-    pile.bmsInterval !== 15,
-}));
+export const pileConfigSchema = pileInputSchema;
 
 export const pileListSchema = z
   .array(pileConfigSchema)
@@ -367,6 +427,10 @@ export function importConfigurationJson(value: string): Configuration {
 }
 
 const CSV_HEADERS = PILE_FIELD_DESCRIPTORS.map((field) => field.key);
+const TWO_WHEEL_CSV_HEADERS = [
+  "protocolFamily",
+  ...TWO_WHEEL_FIELD_DESCRIPTORS.map((field) => field.key),
+] as const;
 const NUMERIC_FIELDS = new Set([
   "gunCount",
   "protocolVersion",
@@ -377,7 +441,23 @@ const NUMERIC_FIELDS = new Set([
   "idleRealtimeInterval",
   "chargingRealtimeInterval",
   "bmsInterval",
+  "softwareVersion",
+  "signal",
+  "portCount",
+  "mode",
+  "volume",
+  "localCoinMinutes",
+  "localCardMinutes",
+  "cardFee",
+  "cardRefund",
+  "fullStop",
+  "floatPower",
+  "floatSeconds",
+  "deductionSeconds",
+  "password",
+  "temperatureProtection",
 ]);
+const ARRAY_FIELDS = new Set(["reconnectDelays", "gearPower", "stageRatio", "extendedGearPower", "extendedStageRatio"]);
 const FORMULA_PREFIX = /^[=+\-@]/;
 
 function csvCell(value: string): string {
@@ -452,34 +532,44 @@ function parseCsv(text: string): string[][] {
 
 export function exportPilesCsv(value: readonly PileConfig[]): string {
   const piles = pileListSchema.parse(value);
+  const hasTwoWheel = piles.some((pile) => pile.protocolFamily === "TWO_WHEEL");
+  if (hasTwoWheel && piles.some((pile) => pile.protocolFamily !== "TWO_WHEEL"))
+    throw new CsvFormatError("汽车协议和两轮协议不能混合导出到同一个 CSV", 1, 1);
+  const headers = hasTwoWheel ? TWO_WHEEL_CSV_HEADERS : CSV_HEADERS;
   const rows = piles.map((pile) =>
-    CSV_HEADERS.map((header) => {
-      const fieldValue = pile[header];
+    headers.map((header) => {
+      const fieldValue = header === "protocolFamily"
+        ? pile.protocolFamily
+        : (pile as unknown as Record<string, unknown>)[header];
       return csvCell(
-        Array.isArray(fieldValue)
+        fieldValue === undefined
+          ? ""
+          : Array.isArray(fieldValue)
           ? JSON.stringify(fieldValue)
           : String(fieldValue),
       );
     }).join(","),
   );
-  return [CSV_HEADERS.join(","), ...rows].join("\r\n");
+  return [headers.join(","), ...rows].join("\r\n");
 }
 
 export function importPilesCsv(value: string): PileConfig[] {
   const rows = parseCsv(value);
   const headers = rows.shift();
-  const headerMismatch = headers
-    ? CSV_HEADERS.findIndex((header, index) => headers[index] !== header)
-    : 0;
-  if (
-    !headers ||
-    headers.length !== CSV_HEADERS.length ||
-    headerMismatch >= 0
-  ) {
+  const expectedHeaders = headers && headers.length === TWO_WHEEL_CSV_HEADERS.length && headers.every((header, index) => header === TWO_WHEEL_CSV_HEADERS[index])
+    ? TWO_WHEEL_CSV_HEADERS
+    : headers && headers.length === CSV_HEADERS.length && headers.every((header, index) => header === CSV_HEADERS[index])
+      ? CSV_HEADERS
+      : undefined;
+  if (!headers || !expectedHeaders) {
+    const referenceHeaders = headers?.includes("protocolFamily") ? TWO_WHEEL_CSV_HEADERS : CSV_HEADERS;
+    const headerMismatch = headers
+      ? referenceHeaders.findIndex((header, index) => headers[index] !== header)
+      : 0;
     const column =
       headerMismatch >= 0
         ? headerMismatch + 1
-        : Math.min(headers?.length ?? 0, CSV_HEADERS.length) + 1;
+        : Math.min(headers?.length ?? 0, referenceHeaders.length) + 1;
     const cause = new Error("CSV 表头字段集合或顺序不匹配");
     throw new CsvFormatError(
       "CSV 表头必须与桩配置字段完全一致，且不能缺失、重复或包含未知字段",
@@ -490,18 +580,18 @@ export function importPilesCsv(value: string): PileConfig[] {
   }
   const piles = rows.map((row, rowIndex) => {
     const csvRow = rowIndex + 2;
-    if (row.length !== headers.length) {
+    if (row.length !== expectedHeaders.length) {
       const column =
-        row.length < headers.length ? row.length + 1 : headers.length + 1;
+        row.length < expectedHeaders.length ? row.length + 1 : expectedHeaders.length + 1;
       const cause = new Error(
-        `期望 ${headers.length} 列，实际 ${row.length} 列`,
+        `期望 ${expectedHeaders.length} 列，实际 ${row.length} 列`,
       );
       throw new CsvFormatError("CSV 数据列数与表头不一致", csvRow, column, {
         cause,
       });
     }
     const result: Record<string, unknown> = {};
-    headers.forEach((header, index) => {
+    expectedHeaders.forEach((header, index) => {
       let content = row[index];
       if (
         content.startsWith("''") ||
@@ -509,7 +599,7 @@ export function importPilesCsv(value: string): PileConfig[] {
       )
         content = content.slice(1);
       try {
-        if (header === "reconnectDelays") result[header] = JSON.parse(content);
+        if (ARRAY_FIELDS.has(header)) result[header] = JSON.parse(content);
         else if (NUMERIC_FIELDS.has(header)) {
           if (!/^\d+$/.test(content))
             throw new TypeError("数值列必须是非负十进制整数");
@@ -531,7 +621,7 @@ export function importPilesCsv(value: string): PileConfig[] {
     if (!parsed.success) {
       const field = parsed.error.issues[0]?.path[0];
       const column =
-        typeof field === "string" ? Math.max(1, headers.indexOf(field) + 1) : 1;
+        typeof field === "string" ? Math.max(1, (Array.from(expectedHeaders) as readonly string[]).indexOf(field) + 1) : 1;
       throw new CsvFormatError("CSV 行配置校验失败", csvRow, column, {
         cause: parsed.error,
       });
@@ -544,7 +634,7 @@ export function importPilesCsv(value: string): PileConfig[] {
     const row = typeof issue?.path[0] === "number" ? issue.path[0] + 2 : 2;
     const field = issue?.path[1];
     const column =
-      typeof field === "string" ? Math.max(1, headers.indexOf(field) + 1) : 1;
+      typeof field === "string" ? Math.max(1, (Array.from(expectedHeaders) as readonly string[]).indexOf(field) + 1) : 1;
     throw new CsvFormatError("CSV 桩配置集合校验失败", row, column, {
       cause: parsed.error,
     });

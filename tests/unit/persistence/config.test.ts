@@ -29,7 +29,12 @@ import {
   scenarioSpeedSchema,
   scenarioSchema,
 } from "../../../src/core/domain/models";
-import type { PileInput } from "../../../src/core/domain/models";
+import type { PileConfig, PileInput, V16PileInput } from "../../../src/core/domain/models";
+
+function asV16Pile(pile: PileConfig): Extract<PileConfig, { protocolFamily: "V16" }> {
+  if (pile.protocolFamily !== "V16") throw new Error("expected V1.6 pile")
+  return pile
+}
 
 type DescriptorKey = (typeof PILE_FIELD_DESCRIPTORS)[number]["key"];
 const descriptorKeyProof = "pileCode" satisfies DescriptorKey;
@@ -40,6 +45,7 @@ void invalidDescriptorKey;
 
 const validPile = () => ({
   pileCode: "00123456789012",
+  displayName: "",
   pileType: "DC" as const,
   ratedPowerKw: "120.000",
   gunCount: 2,
@@ -134,7 +140,7 @@ const validRate = () => ({
 describe("pile configuration schema", () => {
   it("preserves positive rated power text with at most three decimals", () => {
     expect(
-      pileConfigSchema.parse({ ...validPile(), ratedPowerKw: "007.500" })
+      asV16Pile(pileConfigSchema.parse({ ...validPile(), ratedPowerKw: "007.500" }))
         .ratedPowerKw,
     ).toBe("007.500");
     for (const ratedPowerKw of ["0", "0.000", "-1", ".5", "1.0000"]) {
@@ -156,7 +162,7 @@ describe("pile configuration schema", () => {
     const firstAc = createDefaultPileConfig("AC");
     const secondAc = createDefaultPileConfig("AC");
     expectTypeOf(firstAc).toEqualTypeOf<
-      Readonly<Omit<PileInput, "pileCode">>
+      Readonly<Omit<V16PileInput, "pileCode">>
     >();
     expect(firstAc).toMatchObject({
       pileType: "AC",
@@ -191,7 +197,7 @@ describe("pile configuration schema", () => {
   });
 
   it("preserves protocol-native text and derives the standard marker", () => {
-    const parsed = pileConfigSchema.parse(validPile());
+    const parsed = asV16Pile(pileConfigSchema.parse(validPile()));
     expect(parsed).toMatchObject({
       pileCode: "00123456789012",
       simNumber: "000123456789",
@@ -289,16 +295,17 @@ describe("pile configuration schema", () => {
   });
 
   it("derives nonstandardTest and ignores a forged input marker", () => {
+    const standard = asV16Pile(pileConfigSchema.parse({ ...validPile(), nonstandardTest: true }));
     expect(
-      pileConfigSchema.parse({ ...validPile(), nonstandardTest: true })
-        .nonstandardTest,
+      standard.nonstandardTest,
     ).toBe(false);
+    const nonstandard = asV16Pile(pileConfigSchema.parse({
+      ...validPile(),
+      heartbeatInterval: 11,
+      nonstandardTest: false,
+    }));
     expect(
-      pileConfigSchema.parse({
-        ...validPile(),
-        heartbeatInterval: 11,
-        nonstandardTest: false,
-      }).nonstandardTest,
+      nonstandard.nonstandardTest,
     ).toBe(true);
   });
 
@@ -871,14 +878,14 @@ describe("configuration import and export", () => {
     const csv = exportPilesCsv([pileConfigSchema.parse(pile)]);
     expect(csv).toContain("'=V,1\"");
     expect(importPilesCsv(csv)).toEqual([pileConfigSchema.parse(pile)]);
-    expect(importPilesCsv(csv)[0].ratedPowerKw).toBe("120.000");
+    expect(asV16Pile(importPilesCsv(csv)[0]!)).toMatchObject({ ratedPowerKw: "120.000" });
   });
 
   it.each(["'=V1", "'abc", "''=x", "+V1", "-V1", "@V1"])(
     "reversibly protects CSV cell prefix %s",
     (programVersion) => {
       const pile = pileConfigSchema.parse({ ...validPile(), programVersion });
-      expect(importPilesCsv(exportPilesCsv([pile]))[0].programVersion).toBe(
+      expect(asV16Pile(importPilesCsv(exportPilesCsv([pile]))[0]!).programVersion).toBe(
         programVersion,
       );
     },

@@ -2,9 +2,10 @@ import { reactive } from 'vue'
 
 import type { PreloadApi } from '../../../preload/api'
 import type { OperationResult, RequestOf } from '../../../shared/ipc-contract'
+import type { ProtocolFamily } from '../../../core/domain/pile-fields'
 
 export interface LogFilters { pileId?: string; gunId?: string; type?: number; direction?: 'in' | 'out'; error?: boolean; from?: number; to?: number; keyword?: string }
-export interface LogEntry { timestamp: number; displayTime: string; pileId: string; gunId: string; direction: string; sequence?: number; type?: number; parseResult: string; crc: string; hex: string; summary: string; error: boolean }
+export interface LogEntry { timestamp: number; displayTime: string; pileId: string; gunId: string; direction: string; protocolFamily?: ProtocolFamily; protocolVersion?: number; sequence?: number; type?: number; parseResult: string; crc: string; hex: string; summary: string; error: boolean }
 type LogsApi = Partial<Pick<PreloadApi, 'logQuery' | 'logExport' | 'subscribe' | 'unsubscribe'>>
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const text = (value: unknown, fallback = '') => value === undefined || value === null ? fallback : String(value)
@@ -22,10 +23,11 @@ const displayTime = (value: unknown): string => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 function normalizeEntry(value: unknown): LogEntry {
-  const source = record(value); const type = Number(source.type); const sequence = Number(source.sequence)
+  const source = record(value); const type = Number(source.type); const sequence = Number(source.sequence); const protocolVersion = Number(source.protocolVersion)
   const timestamp = Number(source.timestamp ?? source.at ?? 0)
   const parseResult = text(source.parseResult ?? source.detail, 'OK'); const direction = text(source.direction).toUpperCase()
-  return { timestamp, displayTime: displayTime(timestamp), pileId: text(source.pileId), gunId: text(source.gunId), direction, ...(Number.isInteger(sequence) ? { sequence } : {}), ...(Number.isInteger(type) ? { type } : {}), parseResult, crc: text(source.crc, 'NOT_CHECKED').toUpperCase(), hex: text(source.hex ?? source.rawHex), summary: sanitizeSummary(source.summary ?? source.message ?? source.kind ?? parseResult), error: source.error === true || /ERROR|INVALID/i.test(`${parseResult}:${source.crc}`) }
+  const protocolFamily = source.protocolFamily === 'V16' || source.protocolFamily === 'TWO_WHEEL' ? source.protocolFamily : undefined
+  return { timestamp, displayTime: displayTime(timestamp), pileId: text(source.pileId), gunId: text(source.gunId), direction, ...(protocolFamily ? { protocolFamily } : {}), ...(Number.isInteger(protocolVersion) ? { protocolVersion } : {}), ...(Number.isInteger(sequence) ? { sequence } : {}), ...(Number.isInteger(type) ? { type } : {}), parseResult, crc: text(source.crc, 'NOT_CHECKED').toUpperCase(), hex: text(source.hex ?? source.rawHex), summary: sanitizeSummary(source.summary ?? source.message ?? source.kind ?? parseResult), error: source.error === true || /ERROR|INVALID/i.test(`${parseResult}:${source.crc}`) }
 }
 declare global { interface Window { ykc: PreloadApi } }
 const rendererApi = (): LogsApi => typeof window !== 'undefined' && window.ykc ? window.ykc : {}

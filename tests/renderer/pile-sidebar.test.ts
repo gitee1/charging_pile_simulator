@@ -18,10 +18,51 @@ describe('pile management sidebar', () => {
     const wrapper = mount(PileSidebar, { props: { store }, global: { plugins: [ElementPlus] } })
     expect(wrapper.text()).toContain('已连接 1/2')
     expect(wrapper.text()).toContain('已登录 1/2')
-    expect(wrapper.text()).toContain('直流桩 10000000000001')
+    expect(wrapper.findAll('.pile-row')[0]?.text()).toContain('四轮车')
+    expect(wrapper.findAll('.pile-row')[0]?.text()).toContain('直流')
+    expect(wrapper.findAll('.pile-row')[0]?.text()).toContain('桩号：10000000000001')
+    expect(wrapper.findAll('.pile-row')[0]?.find('hr.pile-card-divider').exists()).toBe(true)
+    expect(wrapper.findAll('.pile-row')[0]?.find('.pile-main .pile-card-footer').exists()).toBe(false)
+    expect(wrapper.findAll('.pile-row')[0]?.find('.pile-card-footer').exists()).toBe(true)
     await wrapper.find('input[aria-label="搜索充电桩"]').setValue('2000')
     expect(wrapper.text()).not.toContain('10000000000001')
-    expect(wrapper.text()).toContain('交流桩 20000000000002')
+    expect(wrapper.text()).toContain('交流')
+    expect(wrapper.text()).toContain('桩号：20000000000002')
+  })
+
+  it('shows two-wheel identity without adding four-wheel AC/DC labels and keeps custom names searchable', async () => {
+    const store = createPilesStore({} as never)
+    store.consumeSnapshot({ revision: 1, piles: [
+      { pileCode: '1234567890123456', protocolFamily: 'TWO_WHEEL', displayName: '东区慢充柜', status: 'STOPPED', connected: false, loggedIn: false, portCount: 4, guns: [] },
+    ] })
+    const wrapper = mount(PileSidebar, { props: { store }, global: { plugins: [ElementPlus] } })
+    const row = wrapper.find('.pile-row')
+    expect(row.text()).toContain('两轮车')
+    expect(row.text()).toContain('主板编号：1234567890123456')
+    expect(row.text()).toContain('东区慢充柜')
+    expect(row.text()).not.toContain('交流')
+    expect(row.text()).not.toContain('直流')
+    await wrapper.find('input[aria-label="搜索充电桩"]').setValue('东区慢充柜')
+    expect(wrapper.find('.pile-row').exists()).toBe(true)
+  })
+
+  it('uses the drag handle to persist the complete pile order', async () => {
+    const api = {
+      pileReorder: vi.fn(async (request: unknown) => { void request; return success('pileReorder', []) }),
+      getSnapshot: vi.fn(async () => success('getSnapshot', { revision: 2, piles: [
+        { pileCode: '20000000000002', status: 'STOPPED' },
+        { pileCode: '10000000000001', status: 'STOPPED' },
+      ] })),
+    }
+    const store = createPilesStore(api as never)
+    store.consumeSnapshot({ revision: 1, piles: [
+      { pileCode: '10000000000001', status: 'STOPPED' },
+      { pileCode: '20000000000002', status: 'STOPPED' },
+    ] })
+    const wrapper = mount(PileSidebar, { props: { store }, global: { plugins: [ElementPlus] } })
+    await wrapper.findAll('.drag-handle')[1]!.trigger('dragstart')
+    await wrapper.findAll('.pile-row')[0]!.trigger('drop')
+    expect(api.pileReorder).toHaveBeenCalledWith({ pileIds: ['20000000000002', '10000000000001'] })
   })
 
   it('forwards fresh snapshots to the global selection store so the inspector can refresh by revision', () => {

@@ -2,24 +2,27 @@ import { reactive } from 'vue'
 
 import type { PreloadApi } from '../../../preload/api'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
+import type { ProtocolFamily } from '../../../core/domain/pile-fields'
 import { getAppStore } from './app-singleton'
 
-export type GunOperation = 'take' | 'return' | 'plug' | 'unplug' | 'localStop' | 'emergencyStop' | 'reset' | 'clearFault'
+export type GunOperation = 'take' | 'return' | 'plug' | 'unplug' | 'localStart' | 'localStop' | 'emergencyStop' | 'reset' | 'clearFault'
 export type PileOperation = 'pileDisconnect' | 'pileRecover' | 'pileRestart'
 export type DeviceFault = 'device' | 'module' | 'temperature' | 'lock'
 export interface ActionAvailability { readonly enabled: boolean; readonly reason?: string }
 export interface GunSnapshot {
   readonly gunCode: string
+  readonly portNo?: number
   readonly phase: string
   readonly orderStatus?: string
   readonly atHome: boolean
   readonly pluggedIn: boolean
   readonly emergencyStopped: boolean
-  readonly startSource?: 'remote' | 'card' | 'vin'
+  readonly startSource?: 'local' | 'remote' | 'card' | 'vin'
   readonly transactionId?: string
   readonly voltageV?: string
   readonly currentA?: string
   readonly powerKw?: string
+  readonly instantaneousPowerW?: string
   readonly socPercent?: number
   readonly chargedEnergyKwh?: string
   readonly lossEnergyKwh?: string
@@ -27,12 +30,16 @@ export interface GunSnapshot {
   readonly gunTemperatureCelsius?: number
   readonly batteryMaxTemperatureCelsius?: number
   readonly elapsedMinutes?: number
+  readonly elapsedSeconds?: number
   readonly remainingMinutes?: number
+  readonly remainingSeconds?: number
+  readonly gear?: number
+  readonly stopReason?: number
   readonly faults: readonly string[]
   readonly reportedAt?: string
   readonly actions: Readonly<Record<string, ActionAvailability>>
 }
-export interface GunPileSnapshot { readonly id: string; readonly pileCode: string; readonly pileType: 'AC' | 'DC'; readonly status: string; readonly guns: readonly GunSnapshot[] }
+export interface GunPileSnapshot { readonly id: string; readonly pileCode: string; readonly pileType: 'AC' | 'DC'; readonly protocolFamily: ProtocolFamily; readonly status: string; readonly guns: readonly GunSnapshot[] }
 
 type GunApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
   & Partial<Pick<PreloadApi, 'subscribe' | 'unsubscribe'>>
@@ -80,30 +87,49 @@ function normalizeActions(value: unknown): Readonly<Record<string, ActionAvailab
   })))
 }
 
-function normalizeGun(value: unknown, index: number): GunSnapshot {
+function twoWheelPhase(value: unknown): string {
+  const status = number(value)
+  return status === 1 ? 'charging' : status === 3 ? 'output-fault' : status === 4 ? 'lock-fault' : status === 0xff ? 'no-port' : 'idle'
+}
+
+function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFamily): GunSnapshot {
   const source = record(value)
+  const twoWheel = protocolFamily === 'TWO_WHEEL'
+  const portNo = twoWheel ? number(source.portNo) : undefined
   const rawFaults = Array.isArray(source.faults) ? source.faults.map(String) : text(source.fault) ? [String(source.fault)] : []
   const elapsedMilliseconds = number(source.elapsedMilliseconds)
+  const orderNo = text(source.orderNo)
+  const transactionId = text(source.transactionId) ?? (orderNo && orderNo !== '0000000000000000' ? orderNo : undefined)
+  const instantaneousPowerW = twoWheel ? fixed(source.instantaneousPower, 10, 1) : undefined
+  const chargedEnergyKwh = twoWheel ? fixed(source.chargedEnergy, 1000, 3) : fixed(source.energyTenThousandths, 10000, 4)
+  const amountYuan = twoWheel ? fixed(source.amount, 100, 2) : fixed(source.amountTenThousandths, 10000, 4)
+  const phase = text(source.phase) ?? (twoWheel ? twoWheelPhase(source.status) : 'idle')
   return Object.freeze({
-    gunCode: String(source.gunCode ?? source.id ?? index + 1).padStart(2, '0'),
-    phase: String(source.phase ?? source.status ?? 'idle'),
+    gunCode: String(source.gunCode ?? (twoWheel ? source.portNo : source.id) ?? index + 1).padStart(2, '0'),
+    ...(portNo !== undefined && Number.isInteger(portNo) && portNo >= 1 && portNo <= 255 ? { portNo } : {}),
+    phase,
     ...(text(source.orderStatus) ? { orderStatus: text(source.orderStatus) } : {}),
-    atHome: source.atHome === true || source.gunAtHome === 1,
-    pluggedIn: source.pluggedIn === true || source.pluggedIn === 1,
+    atHome: twoWheel ? false : source.atHome === true || source.gunAtHome === 1,
+    pluggedIn: twoWheel ? false : source.pluggedIn === true || source.pluggedIn === 1,
     emergencyStopped: source.emergencyStopped === true || source.emergencyStopped === 1,
-    ...(source.startSource === 'remote' || source.startSource === 'card' || source.startSource === 'vin' ? { startSource: source.startSource } : {}),
-    ...(text(source.transactionId) ? { transactionId: text(source.transactionId) } : {}),
-    ...(text(source.voltageV) ? { voltageV: text(source.voltageV) } : fixed(source.outputVoltageTenths, 10, 1) ? { voltageV: fixed(source.outputVoltageTenths, 10, 1) } : {}),
-    ...(text(source.currentA) ? { currentA: text(source.currentA) } : fixed(source.outputCurrentTenths, 10, 1) ? { currentA: fixed(source.outputCurrentTenths, 10, 1) } : {}),
-    ...(text(source.powerKw) ? { powerKw: text(source.powerKw) } : fixed(source.effectivePowerWatts, 1000, 3) ? { powerKw: fixed(source.effectivePowerWatts, 1000, 3) } : {}),
+    ...(source.startSource === 'local' || source.startSource === 'remote' || source.startSource === 'card' || source.startSource === 'vin' ? { startSource: source.startSource } : {}),
+    ...(transactionId ? { transactionId } : {}),
+    ...(twoWheel ? {} : text(source.voltageV) ? { voltageV: text(source.voltageV) } : fixed(source.outputVoltageTenths, 10, 1) ? { voltageV: fixed(source.outputVoltageTenths, 10, 1) } : {}),
+    ...(twoWheel ? {} : text(source.currentA) ? { currentA: text(source.currentA) } : fixed(source.outputCurrentTenths, 10, 1) ? { currentA: fixed(source.outputCurrentTenths, 10, 1) } : {}),
+    ...(twoWheel ? {} : text(source.powerKw) ? { powerKw: text(source.powerKw) } : fixed(source.effectivePowerWatts, 1000, 3) ? { powerKw: fixed(source.effectivePowerWatts, 1000, 3) } : {}),
+    ...(instantaneousPowerW ? { instantaneousPowerW } : {}),
     ...(number(source.socPercent) !== undefined ? { socPercent: number(source.socPercent) } : {}),
-    ...(text(source.chargedEnergyKwh) ? { chargedEnergyKwh: text(source.chargedEnergyKwh) } : fixed(source.energyTenThousandths, 10000, 4) ? { chargedEnergyKwh: fixed(source.energyTenThousandths, 10000, 4) } : {}),
+    ...(text(source.chargedEnergyKwh) ? { chargedEnergyKwh: text(source.chargedEnergyKwh) } : chargedEnergyKwh ? { chargedEnergyKwh } : {}),
     ...(text(source.lossEnergyKwh) ? { lossEnergyKwh: text(source.lossEnergyKwh) } : fixed(source.lossEnergyTenThousandths, 10000, 4) ? { lossEnergyKwh: fixed(source.lossEnergyTenThousandths, 10000, 4) } : {}),
-    ...(text(source.amountYuan) ? { amountYuan: text(source.amountYuan) } : fixed(source.amountTenThousandths, 10000, 4) ? { amountYuan: fixed(source.amountTenThousandths, 10000, 4) } : {}),
+    ...(text(source.amountYuan) ? { amountYuan: text(source.amountYuan) } : amountYuan ? { amountYuan } : {}),
     ...(number(source.gunTemperatureCelsius) !== undefined ? { gunTemperatureCelsius: number(source.gunTemperatureCelsius) } : {}),
     ...(number(source.batteryMaxTemperatureCelsius) !== undefined ? { batteryMaxTemperatureCelsius: number(source.batteryMaxTemperatureCelsius) } : {}),
     ...(number(source.elapsedMinutes) !== undefined ? { elapsedMinutes: number(source.elapsedMinutes) } : elapsedMilliseconds !== undefined ? { elapsedMinutes: Math.floor(elapsedMilliseconds / 60000) } : {}),
+    ...(number(source.elapsedSeconds) !== undefined ? { elapsedSeconds: number(source.elapsedSeconds) } : {}),
     ...(number(source.remainingMinutes) !== undefined ? { remainingMinutes: number(source.remainingMinutes) } : {}),
+    ...(number(source.remainingSeconds) !== undefined ? { remainingSeconds: number(source.remainingSeconds) } : {}),
+    ...(number(source.gear) !== undefined ? { gear: number(source.gear) } : {}),
+    ...(number(source.stopReason) !== undefined ? { stopReason: number(source.stopReason) } : {}),
     faults: Object.freeze(rawFaults),
     ...(beijingTime(source.reportedAt ?? source.at) ? { reportedAt: beijingTime(source.reportedAt ?? source.at) } : {}),
     actions: normalizeActions(source.actions),
@@ -112,9 +138,10 @@ function normalizeGun(value: unknown, index: number): GunSnapshot {
 
 function normalizePile(value: unknown): GunPileSnapshot {
   const source = record(value)
+  const protocolFamily: ProtocolFamily = source.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : 'V16'
   const pileCode = String(source.pileCode ?? source.id ?? '')
-  const guns = Array.isArray(source.guns) ? source.guns.map(normalizeGun) : []
-  return Object.freeze({ id: String(source.id ?? pileCode), pileCode, pileType: source.pileType === 'AC' ? 'AC' : 'DC', status: String(source.status ?? 'STOPPED'), guns: Object.freeze(guns) })
+  const guns = Array.isArray(source.guns) ? source.guns.map((gun, index) => normalizeGun(gun, index, protocolFamily)) : []
+  return Object.freeze({ id: String(source.id ?? pileCode), pileCode, pileType: source.pileType === 'AC' ? 'AC' : 'DC', protocolFamily, status: String(source.status ?? 'STOPPED'), guns: Object.freeze(guns) })
 }
 
 function validResult(operation: string, value: unknown): value is OperationResult<unknown> {

@@ -44,6 +44,9 @@ describe('typed IPC contract', () => {
     expect(parseRequest('pileList', { pageSize: 0 })).toMatchObject({ ok: false })
     expect(parseRequest('pileList', { pageSize: 501 })).toMatchObject({ ok: false })
     expect(parseRequest('pileList', { pageSize: 10, direction: 'sideways' })).toMatchObject({ ok: false })
+    expect(parseRequest('pileReorder', { pileIds: ['10000000000001', '20000000000002'] })).toMatchObject({ ok: true })
+    expect(parseRequest('pileReorder', { pileIds: ['10000000000001', '10000000000001'] })).toMatchObject({ ok: false })
+    expect(parseRequest('pileReorder', { pileIds: [] })).toMatchObject({ ok: false })
   })
 
   it('keeps import and export requests path-free', () => {
@@ -64,7 +67,7 @@ describe('typed IPC contract', () => {
       const input = operation === 'batchStart' || operation === 'batchStop' ? { pileIds: ['abc'] } : { pileId: 'abc' }
       expect(parseRequest(operation, input).ok, operation).toBe(false)
     }
-    for (const operation of ['take', 'return', 'plug', 'unplug', 'startByCard', 'startByVin', 'localStop', 'emergencyStop', 'reset', 'deviceFault', 'clearFault', 'bmsReady', 'bmsAbnormal', 'nextStage', 'injectFault'] as const) {
+    for (const operation of ['take', 'return', 'plug', 'unplug', 'startByCard', 'startByVin', 'localStart', 'localStop', 'emergencyStop', 'reset', 'deviceFault', 'clearFault', 'bmsReady', 'bmsAbnormal', 'nextStage', 'injectFault'] as const) {
       expect(parseRequest(operation, { pileId: '12345678901234', gunId: 'x', ...(operation === 'startByCard' ? { card: '1' } : {}), ...(operation === 'startByVin' ? { vin: '1' } : {}), ...(operation === 'deviceFault' ? { fault: 'module' } : {}), ...(operation === 'bmsAbnormal' ? { reason: 'bms-timeout' } : {}), ...(operation === 'injectFault' ? { fault: 'x' } : {}) }).ok, operation).toBe(false)
     }
   })

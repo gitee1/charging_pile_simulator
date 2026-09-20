@@ -3,14 +3,17 @@ import { ref, watch } from 'vue'
 import { ElButton, ElDialog, ElFormItem, ElInput } from 'element-plus'
 import type { GunsStore } from '../stores/guns'
 
-const props = defineProps<{ modelValue: boolean; pileCode: string; gunCode: string; store: GunsStore }>()
+const props = defineProps<{ modelValue: boolean; pileCode: string; gunCode: string; protocolFamily?: 'V16' | 'TWO_WHEEL'; store: GunsStore }>()
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 const card = ref('')
 const error = ref('')
+const cardLength = () => props.protocolFamily === 'TWO_WHEEL' ? 8 : 16
+const cardHint = () => `${cardLength()} 位 HEX，例如 ${props.protocolFamily === 'TWO_WHEEL' ? '00112233' : '00112233445566AA'}`
 watch(() => props.modelValue, (open) => { if (open) { card.value = ''; error.value = '' } })
 async function submit() {
   const normalized = card.value.trim().toUpperCase()
-  if (!/^[0-9A-F]{16}$/.test(normalized)) { error.value = '物理卡号必须是 16 位 HEX'; return }
+  const valid = props.protocolFamily === 'TWO_WHEEL' ? /^[0-9A-F]{8}$/.test(normalized) : /^[0-9A-F]{16}$/.test(normalized)
+  if (!valid) { error.value = `物理卡号必须是 ${cardLength()} 位 HEX`; return }
   error.value = ''
   if (await props.store.startByCard(props.pileCode, props.gunCode, normalized)) emit('update:modelValue', false)
 }
@@ -19,7 +22,7 @@ async function submit() {
 <template>
   <ElDialog
     :model-value="modelValue"
-    title="在线刷卡启动"
+    :title="protocolFamily === 'TWO_WHEEL' ? '两轮车刷卡启动' : '在线刷卡启动'"
     width="420px"
     :teleported="false"
     @update:model-value="emit('update:modelValue', $event)"
@@ -31,8 +34,8 @@ async function submit() {
       <ElInput
         v-model="card"
         aria-label="物理卡号"
-        maxlength="16"
-        placeholder="16 位 HEX，例如 00112233445566AA"
+        :maxlength="cardLength()"
+        :placeholder="cardHint()"
         @keyup.enter="submit"
       />
       <p

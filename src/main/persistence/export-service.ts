@@ -66,7 +66,7 @@ function toFrames(frames: Record<string, unknown>[], redactSensitive: boolean): 
     if (redactSensitive) assertMaskedFrameLayout(frame)
     const type = Number(frame.type).toString(16).padStart(2, '0')
     const hex = redactSensitive ? redactFrameHex(String(frame.hex), frame.sensitiveRanges) : frame.hex
-    return `${frame.timestamp} ${frame.direction} seq=${frame.sequence} type=0x${type} parse=${frame.parseResult} crc=${frame.crc} hex=${hex}`
+    return `${frame.timestamp} ${frame.direction} seq=${frame.sequence} type=0x${type} parse=${frame.parseResult} crc=${frame.crc} hex=${hex} protocol=${frame.protocolFamily ?? 'UNKNOWN'} version=${frame.protocolVersion ?? '--'}`
   }).join('\n') + (frames.length ? '\n' : '')
 }
 

@@ -10,6 +10,9 @@ export interface FrameLogEvent {
   readonly pileId: string
   readonly gunId: string
   readonly direction: 'IN' | 'OUT'
+  // Optional for backwards compatibility with frame files from older versions.
+  readonly protocolFamily?: 'V16' | 'TWO_WHEEL'
+  readonly protocolVersion?: number
   readonly sequence: number | null
   readonly type: number | null
   readonly parseResult: string
@@ -47,6 +50,7 @@ const sensitiveRangeSchema = z.object({
 export const frameLogEventSchema = z.object({
   timestamp: z.number().int().nonnegative(), pileId: z.string().min(1), gunId: z.string().min(1),
   direction: z.enum(['IN', 'OUT']), sequence: z.number().int().min(0).max(0xffff).nullable(),
+  protocolFamily: z.enum(['V16', 'TWO_WHEEL']).optional(), protocolVersion: z.number().int().min(0).max(0xff).optional(),
   type: z.number().int().min(0).max(0xff).nullable(), parseResult: z.enum(['OK', 'FRAME_ERROR', 'MESSAGE_ERROR']),
   crc: z.enum(['VALID', 'INVALID', 'NOT_CHECKED']), hex: z.string().regex(/^(?:[0-9a-fA-F]{2})*$/),
   sensitiveRanges: z.array(sensitiveRangeSchema).optional(), appendSequence: z.number().int().positive().optional(), s: z.number().int().positive().optional(),

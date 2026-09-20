@@ -61,7 +61,7 @@ describe('desktop runtime composition', () => {
         outbound = ((result as { value?: { items?: Record<string, unknown>[] } }).value?.items ?? [])
         expect(outbound).toHaveLength(1)
       })
-      expect(outbound[0]).toMatchObject({ pileId: config.pileCode, direction: 'OUT', type: 0x01, parseResult: 'OK' })
+      expect(outbound[0]).toMatchObject({ pileId: config.pileCode, direction: 'OUT', protocolFamily: 'V16', protocolVersion: 16, type: 0x01, parseResult: 'OK' })
       expect((await app.execute('logExport', { kind: 'logs', redactSensitive: false })).ok).toBe(true)
       const exportedFrames = await readFile(path.join(destination, 'frames.txt'), 'utf8')
       expect(exportedFrames).toContain('type=0x01')

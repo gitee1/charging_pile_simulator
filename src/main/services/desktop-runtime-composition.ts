@@ -3,12 +3,13 @@ import path from 'node:path'
 import type { PileConfig } from '../../core/domain/models'
 import type { BillRetryState } from '../../core/domain/bill-retry'
 import type { ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
-import { createGunCode, createPileCode } from '../../core/protocol/messages'
+import { createGunCode, createPileCode, createTwoWheelPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
 import { JsonBillRetryRepository } from '../persistence/bill-retry-repository'
 import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
 import type { SessionLog } from '../persistence/session-log'
 import { PileRuntime } from '../runtime/pile-runtime'
+import { TwoWheelRuntime } from '../runtime/two-wheel-runtime'
 import { ScenarioRuntimeRegistry } from '../runtime/scenario-runtime-registry'
 import { ScenarioRunner } from '../runtime/scenario-runner'
 import { AppServiceError } from './app-service'
@@ -33,7 +34,7 @@ export class DesktopRuntimeComposition {
   private readonly configurations: ConfigurationRepository
   private readonly scenarios: JsonScenarioTemplateStore
   private readonly scenarioRuntimes = new ScenarioRuntimeRegistry()
-  private readonly runtimes = new Map<string, PileRuntime>()
+  private readonly runtimes = new Map<string, DesktopRuntime>()
   private readonly runners = new Map<string, ScenarioRunner>()
   private readonly orderRepositories = new Map<string, JsonBillRetryRepository>()
   private readonly runnersByType = new Map<'AC' | 'DC', ScenarioRunner>()
@@ -50,6 +51,7 @@ export class DesktopRuntimeComposition {
         getRunner: (pileCode) => this.runners.get(pileCode),
         getMetadata: (pileCode, gunCode) => {
           const runtime = this.runtimes.get(pileCode)
+          if (!runtime || isTwoWheelRuntime(runtime)) return undefined
           const scenario = this.runners.get(pileCode)?.scenarioFor({ pileId: pileCode, gunId: gunCode, pileType: runtime?.options.pileType ?? 'AC' })
           return runtime && scenario ? { mode: scenario.mode, pileType: runtime.options.pileType } : undefined
         },
@@ -115,6 +117,7 @@ export class DesktopRuntimeComposition {
     const pileType = request.pileType === 'DC' ? 'DC' : 'AC'
     const runtime = this.runtimes.get(pileId)
     if (!runtime) throw new Error(`Pile is not running: ${pileId}`)
+    if (isTwoWheelRuntime(runtime)) throw new Error('两轮充电桩不支持汽车充电场景')
     if (runtime.options.pileType !== pileType) throw new Error('Scenario target pile type does not match the running pile')
     const gunCode = createGunCode(gunId)
     if (!runtime.guns.has(gunCode)) throw new Error(`Scenario target gun is not available: ${pileId}/${gunId}`)
@@ -145,8 +148,10 @@ export class DesktopRuntimeComposition {
 
   effectiveBillingQuery(request: Record<string, unknown>): Record<string, unknown> {
     const pileId = String(request.pileId); const runtime = this.runtimes.get(pileId); const settings = runtime?.platformSettingsSnapshot()
-    const model = settings?.billingModel ?? cleanJson(billingModel)
-    return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(settings?.billingModel.modelCode ?? '0001'), billingModel: model }
+    const settingsRecord = settings && typeof settings === 'object' ? settings as Record<string, unknown> : undefined
+    const model = settingsRecord?.billingModel ?? cleanJson(billingModel)
+    const modelRecord = model && typeof model === 'object' ? model as Record<string, unknown> : undefined
+    return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(modelRecord?.modelCode ?? '0001'), billingModel: model }
   }
 
   async orderQuery(request: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -159,6 +164,17 @@ export class DesktopRuntimeComposition {
       clockOffsetMs: order.clockOffsetMs,
       retryCount: 0,
     }
+    if (order.kind === 'two-wheel') return {
+      orderId,
+      status: order.order.status,
+      modelCode: '0001',
+      clockOffsetMs: 0,
+      retryCount: 0,
+      createdAt: order.order.createdAt,
+      portNo: order.order.portNo,
+      chargedEnergy: order.order.chargedEnergy,
+      amount: order.order.amount,
+    }
     return settledOrderDto(order.state)
   }
 
@@ -166,6 +182,20 @@ export class DesktopRuntimeComposition {
     const pageSize = Number.isFinite(Number(request.pageSize)) ? Math.max(1, Math.min(500, Number(request.pageSize))) : 100
     const active = new Map<string, Record<string, unknown>>()
     for (const runtime of this.runtimes.values()) {
+      if (isTwoWheelRuntime(runtime)) {
+        for (const order of runtime.listOrders()) {
+          if (order.status !== 'pending') continue
+          active.set(order.orderId, {
+            orderId: order.orderId,
+            status: order.status,
+            modelCode: '0001',
+            clockOffsetMs: 0,
+            retryCount: 0,
+            createdAt: order.createdAt,
+          })
+        }
+        continue
+      }
       for (const gun of runtime.guns.values()) {
         const attempt = gun.gunState.startAttempt
         if (!attempt) continue
@@ -205,12 +235,32 @@ export class DesktopRuntimeComposition {
 
   async snapshot(): Promise<{ piles: unknown[] }> {
     const configs = await this.configurations.list()
-    return { piles: configs.map((config) => { const runtime = this.runtimes.get(config.pileCode); const live = runtime?.snapshot({ force: true }); return { ...config, id: config.pileCode, status: runtime ? 'RUNNING' : 'STOPPED', connected: Boolean(runtime), loggedIn: Boolean(runtime), guns: live ? cleanJson(live.guns) : Array.from({ length: config.gunCount }, (_, index) => ({ gunCode: String(index + 1).padStart(2, '0'), phase: 'idle', atHome: true, pluggedIn: false, faults: [], actions: {} })) } }) }
+    return {
+      piles: configs.map((config) => {
+        const runtime = this.runtimes.get(config.pileCode)
+        const live = runtime ? snapshotRuntime(runtime) : undefined
+        return {
+          ...config,
+          protocolFamily: config.protocolFamily ?? 'V16',
+          id: config.pileCode,
+          status: runtime ? 'RUNNING' : 'STOPPED',
+          connected: runtime ? runtimeConnectionState(runtime).connected : false,
+          loggedIn: runtime ? runtimeConnectionState(runtime).loggedIn : false,
+          guns: live ? cleanJson(live.guns) : Array.from({ length: config.protocolFamily === 'TWO_WHEEL' ? config.portCount : config.gunCount }, (_, index) => ({
+            gunCode: String(index + 1).padStart(2, '0'),
+            phase: 'idle',
+            ...(config.protocolFamily === 'TWO_WHEEL' ? {} : { atHome: true, pluggedIn: false }),
+            faults: [],
+            actions: {},
+          })),
+        }
+      }),
+    }
   }
 
   close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight
-    for (const runtime of this.runtimes.values()) this.scenarioRuntimes.unregister(runtime)
+    for (const runtime of this.runtimes.values()) if (!isTwoWheelRuntime(runtime)) this.scenarioRuntimes.unregister(runtime)
     this.closeFlight = (async () => {
       const results = await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.stop()))
       results.push(...await Promise.allSettled([...this.runnersByType.values()].map((runner) => runner.close())))
@@ -226,7 +276,47 @@ export class DesktopRuntimeComposition {
     return this.closeFlight
   }
 
-  private createRuntime(config: PileConfig, orderStorageKey: string): PileRuntime {
+  private createRuntime(config: PileConfig, orderStorageKey: string): DesktopRuntime {
+    if (config.protocolFamily === 'TWO_WHEEL') {
+      const gunCodes = Array.from({ length: config.portCount }, (_, index) => createGunCode(String(index + 1).padStart(2, '0')))
+      return new TwoWheelRuntime({
+        pileCode: createTwoWheelPileCode(config.pileCode),
+        gunCodes,
+        protocolVersion: config.protocolVersion,
+        host: config.host,
+        port: config.port,
+        moduleId: config.moduleId,
+        hardwareVersion: config.hardwareVersion,
+        softwareId: config.softwareId,
+        softwareVersion: config.softwareVersion,
+        simNumber: config.simNumber,
+        signal: config.signal,
+        parameters: {
+          mode: config.mode,
+          volume: config.volume,
+          localCoinMinutes: config.localCoinMinutes,
+          localCardMinutes: config.localCardMinutes,
+          cardFee: config.cardFee,
+          cardRefund: config.cardRefund,
+          gearPower: config.gearPower,
+          stageRatio: config.stageRatio,
+          fullStop: config.fullStop,
+          floatPower: config.floatPower,
+          floatSeconds: config.floatSeconds,
+          deductionSeconds: config.deductionSeconds,
+          password: config.password,
+          temperatureProtection: config.temperatureProtection,
+          extendedGearPower: config.extendedGearPower,
+          extendedStageRatio: config.extendedStageRatio,
+        },
+        loginTimeoutSeconds: config.loginTimeout,
+        heartbeatIntervalSeconds: config.heartbeatInterval,
+        reconnectDelaysSeconds: config.reconnectDelays,
+        frameLog: this.options.sessionLog,
+        eventLog: this.options.sessionLog,
+        onRealtimeReported: () => { void this.publish().catch(() => undefined) },
+      })
+    }
     const gunCodes = Array.from({ length: config.gunCount }, (_, index) => createGunCode(String(index + 1).padStart(2, '0')))
     const targets = gunCodes.map((gunId) => ({ pileId: config.pileCode, gunId, pileType: config.pileType }))
     let runner = this.runnersByType.get(config.pileType)
@@ -234,7 +324,7 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) }, onPlatformSettingsChanged: () => { void this.publish().catch(() => undefined) } })
+    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, protocolVersion: config.protocolVersion, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) }, onPlatformSettingsChanged: () => { void this.publish().catch(() => undefined) } })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
@@ -291,9 +381,9 @@ export class DesktopRuntimeComposition {
     const runtime = this.runtimes.get(pileId)
     if (!runtime) return
     if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
-    this.scenarioRuntimes.unregister(runtime)
+    if (!isTwoWheelRuntime(runtime)) this.scenarioRuntimes.unregister(runtime)
     const results = await Promise.allSettled([runtime.stop()])
-    results.push(...await Promise.allSettled([this.releaseRunner(runtime)]))
+    if (!isTwoWheelRuntime(runtime)) results.push(...await Promise.allSettled([this.releaseRunner(runtime)]))
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(({ reason }) => reason)
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, `Desktop runtime ${pileId} failed to stop cleanly`)
@@ -308,16 +398,21 @@ export class DesktopRuntimeComposition {
     this.runtimes.set(pileId, runtime)
     try { await runtime.start() } catch (error) {
       if (this.runtimes.get(pileId) === runtime) this.runtimes.delete(pileId)
-      this.scenarioRuntimes.unregister(runtime)
+      if (!isTwoWheelRuntime(runtime)) this.scenarioRuntimes.unregister(runtime)
       await Promise.allSettled([runtime.stop()])
-      await Promise.allSettled([this.releaseRunner(runtime)])
+      if (!isTwoWheelRuntime(runtime)) await Promise.allSettled([this.releaseRunner(runtime)])
       throw error
     }
   }
 
-  private async resolveOrder(orderId: string): Promise<ActiveOrder | SettledOrder> {
-    const candidates: (ActiveOrder | SettledOrder)[] = []
+  private async resolveOrder(orderId: string): Promise<ActiveOrder | TwoWheelActiveOrder | SettledOrder> {
+    const candidates: (ActiveOrder | TwoWheelActiveOrder | SettledOrder)[] = []
     for (const [pileId, runtime] of this.runtimes) {
+      if (isTwoWheelRuntime(runtime)) {
+        const order = runtime.listOrders().find((candidate) => candidate.orderId === orderId)
+        if (order) candidates.push({ kind: 'two-wheel', pileId, runtime, order })
+        continue
+      }
       for (const gun of runtime.guns.values()) {
         const attempt = gun.gunState.startAttempt
         if (attempt?.transactionId.toString('hex') === orderId) {
@@ -352,6 +447,13 @@ export class DesktopRuntimeComposition {
   private async publish(): Promise<void> { await this.options.publish?.(await this.snapshot()) }
 }
 
+type DesktopRuntime = PileRuntime | TwoWheelRuntime
+
+interface DesktopRuntimeState {
+  readonly connected: boolean
+  readonly loggedIn: boolean
+}
+
 interface ActiveOrder {
   readonly kind: 'active'
   readonly pileId: string
@@ -360,10 +462,17 @@ interface ActiveOrder {
   readonly clockOffsetMs: number
 }
 
+interface TwoWheelActiveOrder {
+  readonly kind: 'two-wheel'
+  readonly pileId: string
+  readonly runtime: TwoWheelRuntime
+  readonly order: ReturnType<TwoWheelRuntime['listOrders']>[number]
+}
+
 interface SettledOrder {
   readonly kind: 'settled'
   readonly pileId: string
-  readonly runtime?: PileRuntime
+  readonly runtime?: DesktopRuntime
   readonly state: BillRetryState
 }
 
@@ -380,6 +489,20 @@ function settledOrderDto(state: BillRetryState): Record<string, unknown> {
     retryCount: Math.max(0, state.automaticAttempts - 1) + state.manualAttempts,
     createdAt: state.bill.createdAt,
   }
+}
+
+function isTwoWheelRuntime(runtime: DesktopRuntime): runtime is TwoWheelRuntime {
+  return runtime instanceof TwoWheelRuntime
+}
+
+function snapshotRuntime(runtime: DesktopRuntime): { readonly guns: readonly unknown[] } {
+  if (isTwoWheelRuntime(runtime)) return runtime.snapshot()
+  return runtime.snapshot({ force: true }) ?? { guns: [] }
+}
+
+function runtimeConnectionState(runtime: DesktopRuntime): DesktopRuntimeState {
+  if (isTwoWheelRuntime(runtime)) return { connected: runtime.connected, loggedIn: runtime.loggedIn }
+  return { connected: runtime.guns.size > 0 && [...runtime.guns.values()].some((gun) => gun.gunState.connected), loggedIn: runtime.guns.size > 0 && [...runtime.guns.values()].every((gun) => gun.gunState.connected) }
 }
 
 function orderStatus(state: BillRetryState): 'pending' | 'confirmed' | 'illegal' | 'exhausted' | 'zero-energy' {

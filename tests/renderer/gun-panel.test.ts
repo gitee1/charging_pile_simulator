@@ -93,6 +93,21 @@ describe('gun operation panels', () => {
     expect(ac.find('[data-metric="gun-temperature"]').text()).toContain('31 °C')
   })
 
+  it('renders two-wheel ports with protocol units and without automotive controls', () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot({ revision: 1, piles: [{ id: '12345678901234', pileCode: '12345678901234', pileType: 'AC', protocolFamily: 'TWO_WHEEL', status: 'RUNNING', guns: [{ portNo: 2, phase: 'charging', status: 1, orderNo: '2026091708000201', startSource: 'local', gear: 3, remainingMinutes: 4, remainingSeconds: 5, elapsedMinutes: 6, elapsedSeconds: 7, chargedEnergy: 1234, instantaneousPower: 250, amount: 678, faults: [] }] }] })
+    const gun = store.gunsForPile('12345678901234')[0]!
+    const wrapper = mount(GunPanel, { props: { pileCode: '12345678901234', pileType: 'AC', protocolFamily: 'TWO_WHEEL', gun, store }, global: { plugins: [ElementPlus] } })
+
+    expect(wrapper.text()).toContain('两轮端口 02')
+    for (const value of ['本地启动', '4 分 5 秒', '6 分 7 秒', '1.234 kWh', '25.0 W', '6.78 元', '3 档']) expect(wrapper.text()).toContain(value)
+    expect(wrapper.find('[aria-label="取枪"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="VIN 启动"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="打开场景控制"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="本地启动"]').exists()).toBe(true)
+    expect(wrapper.find('[data-metric="soc"]').exists()).toBe(false)
+  })
+
   it('forwards fresh gun snapshots to the global selection store so the inspector refreshes with workbench updates', () => {
     const globalSelection = { mergeSnapshot: vi.fn() }
     const store = createGunsStore({} as never, globalSelection)

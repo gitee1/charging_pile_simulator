@@ -3,7 +3,7 @@ import { injectFaultCommandSchema } from '../core/domain/scenario-fault'
 
 export const CONTRACT_VERSION = 'v1' as const
 const id = z.string().trim().min(1).max(128).refine((v) => !/^(?:[A-Za-z]:|[\\/]|\.\.?$)|[\\/]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(v), 'path-like value is not allowed')
-const pileId = z.string().regex(/^\d{14}$/, 'pileId must be 14 digits')
+const pileId = z.string().regex(/^(?:\d{14}|\d{16})$/, 'pileId must be 14 or 16 digits')
 const gunId = z.string().regex(/^\d{2}$/, 'gunId must be 2 digits')
 const pageSize = z.number().int().min(1).max(500).default(100)
 const empty = () => z.object({}).strict()
@@ -19,6 +19,9 @@ export const pileCreateRequestSchema = z.object({ config: z.record(z.string(), z
 export const pileCopyRequestSchema = z.object({ pileId, name: z.string().trim().min(1).max(128) }).strict()
 export const pileUpdateRequestSchema = z.object({ pileId, config: z.record(z.string(), z.unknown()) }).strict()
 export const pileDeleteRequestSchema = z.object({ pileId }).strict()
+export const pileReorderRequestSchema = z.object({ pileIds: z.array(pileId).min(1).max(10) }).strict().superRefine((value, context) => {
+  if (new Set(value.pileIds).size !== value.pileIds.length) context.addIssue({ code: 'custom', path: ['pileIds'], message: 'pileIds must be unique' })
+})
 export const configurationImportJsonRequestSchema = z.object({ kind: z.literal('configuration'), format: z.literal('json'), confirm: z.boolean().optional() }).strict()
 export const configurationImportCsvRequestSchema = z.object({ kind: z.literal('configuration'), format: z.literal('csv'), confirm: z.boolean().optional() }).strict()
 export const exportRequestSchema = z.object({ kind: z.enum(['configuration', 'logs', 'test-bundle', 'approved-bundle']), redactSensitive: z.boolean() }).strict()
@@ -33,8 +36,9 @@ export const takeRequestSchema = gunAction()
 export const returnRequestSchema = gunAction()
 export const plugRequestSchema = gunAction()
 export const unplugRequestSchema = gunAction()
-export const startByCardRequestSchema = z.object({ pileId, gunId, card: z.string().regex(/^[0-9A-Fa-f]{16}$/, 'card must be 16 HEX characters') }).strict()
+export const startByCardRequestSchema = z.object({ pileId, gunId, card: z.string().regex(/^(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{16})$/, 'card must be 8 or 16 HEX characters') }).strict()
 export const startByVinRequestSchema = z.object({ pileId, gunId, vin: z.string().regex(/^[\x20-\x7e]{17}$/, 'vin must be 17 printable ASCII characters') }).strict()
+export const localStartRequestSchema = gunAction()
 export const localStopRequestSchema = gunAction()
 export const emergencyStopRequestSchema = gunAction()
 export const resetRequestSchema = gunAction()
@@ -51,7 +55,7 @@ export const pauseScenarioRequestSchema = z.object({ pileId }).strict()
 export const resumeScenarioRequestSchema = z.object({ pileId }).strict()
 export const nextStageRequestSchema = z.object({ pileId, gunId }).strict()
 export const injectFaultRequestSchema = injectFaultCommandSchema.superRefine(({ scope }, context) => {
-  if (!/^\d{14}$/.test(scope.target.pileId)) context.addIssue({ code: 'custom', path: ['scope', 'target', 'pileId'], message: 'pileId must be 14 digits' })
+  if (!/^(?:\d{14}|\d{16})$/.test(scope.target.pileId)) context.addIssue({ code: 'custom', path: ['scope', 'target', 'pileId'], message: 'pileId must be 14 or 16 digits' })
   if (!/^\d{2}$/.test(scope.target.gunId)) context.addIssue({ code: 'custom', path: ['scope', 'target', 'gunId'], message: 'gunId must be 2 digits' })
 })
 export const billingPresetListRequestSchema = list
@@ -76,9 +80,9 @@ export const logExportRequestSchema = exportRequestSchema.extend({ kind: z.liter
 
 export const OPERATION_SCHEMAS = {
   bootstrap: bootstrapRequestSchema, getSnapshot: getSnapshotRequestSchema, subscribe: subscribeRequestSchema, unsubscribe: unsubscribeRequestSchema,
-  pileList: pileListRequestSchema, pileGet: pileGetRequestSchema, pileCreate: pileCreateRequestSchema, pileCopy: pileCopyRequestSchema, pileUpdate: pileUpdateRequestSchema, pileDelete: pileDeleteRequestSchema,
+  pileList: pileListRequestSchema, pileGet: pileGetRequestSchema, pileCreate: pileCreateRequestSchema, pileCopy: pileCopyRequestSchema, pileUpdate: pileUpdateRequestSchema, pileDelete: pileDeleteRequestSchema, pileReorder: pileReorderRequestSchema,
   configurationImportJson: configurationImportJsonRequestSchema, configurationImportCsv: configurationImportCsvRequestSchema, configurationExport: configurationExportRequestSchema, batchStart: batchStartRequestSchema, batchStop: batchStopRequestSchema, pileDisconnect: pileDisconnectRequestSchema, pileRecover: pileRecoverRequestSchema, pileRestart: pileRestartRequestSchema,
-  take: takeRequestSchema, return: returnRequestSchema, plug: plugRequestSchema, unplug: unplugRequestSchema, startByCard: startByCardRequestSchema, startByVin: startByVinRequestSchema, localStop: localStopRequestSchema, emergencyStop: emergencyStopRequestSchema, reset: resetRequestSchema, deviceFault: deviceFaultRequestSchema, clearFault: clearFaultRequestSchema, bmsReady: bmsReadyRequestSchema, bmsAbnormal: bmsAbnormalRequestSchema,
+  take: takeRequestSchema, return: returnRequestSchema, plug: plugRequestSchema, unplug: unplugRequestSchema, startByCard: startByCardRequestSchema, startByVin: startByVinRequestSchema, localStart: localStartRequestSchema, localStop: localStopRequestSchema, emergencyStop: emergencyStopRequestSchema, reset: resetRequestSchema, deviceFault: deviceFaultRequestSchema, clearFault: clearFaultRequestSchema, bmsReady: bmsReadyRequestSchema, bmsAbnormal: bmsAbnormalRequestSchema,
   scenarioList: scenarioListRequestSchema, scenarioSave: scenarioSaveRequestSchema, scenarioLoad: scenarioLoadRequestSchema, scenarioDelete: scenarioDeleteRequestSchema, scenarioApply: scenarioApplyRequestSchema, pauseScenario: pauseScenarioRequestSchema, resumeScenario: resumeScenarioRequestSchema, nextStage: nextStageRequestSchema, injectFault: injectFaultRequestSchema,
   billingPresetList: billingPresetListRequestSchema, billingPresetCreate: billingPresetCreateRequestSchema, billingPresetUpdate: billingPresetUpdateRequestSchema, billingPresetDelete: billingPresetDeleteRequestSchema, billingPresetImport: billingPresetImportRequestSchema, effectiveBillingQuery: effectiveBillingQueryRequestSchema, platformQuery: platformQueryRequestSchema, orderList: orderListRequestSchema, orderQuery: orderQueryRequestSchema, manualResend: manualResendRequestSchema,
   logQuery: logQueryRequestSchema, retentionUpdate: retentionUpdateRequestSchema, retentionStatus: retentionStatusRequestSchema, testClockOffsetGet: testClockOffsetGetRequestSchema, testClockOffsetUpdate: testClockOffsetUpdateRequestSchema, testBundleExport: testBundleExportRequestSchema, approvedBundleExport: approvedBundleExportRequestSchema, logExport: logExportRequestSchema,

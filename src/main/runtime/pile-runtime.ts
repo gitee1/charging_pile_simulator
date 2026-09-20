@@ -64,6 +64,7 @@ export interface PileRuntimeOptions {
   readonly pileCode: PileCode
   readonly pileType: 'AC' | 'DC'
   readonly gunCodes: readonly GunCode[]
+  readonly protocolVersion?: number
   readonly billingModel: BillingModel
   readonly host?: string
   readonly port?: number
@@ -218,6 +219,8 @@ export class PileRuntime {
       pileId: event.pileCode ?? this.options.pileCode,
       gunId: event.gunCode ?? this.options.gunCodes[0],
       direction: event.direction === 'rx' ? 'IN' : 'OUT',
+      protocolFamily: 'V16',
+      protocolVersion: this.options.protocolVersion ?? 16,
       sequence: event.sequence ?? null,
       type: event.type ?? null,
       parseResult: event.error ? 'FRAME_ERROR' : 'OK',
@@ -578,7 +581,7 @@ export class PileRuntime {
         gunCode,
         startMethod: method === 'card' ? 1 : 3,
         passwordRequired: 0,
-        physicalCard: Buffer.isBuffer(credential) ? Buffer.from(credential) : Buffer.alloc(8),
+        physicalCard: Buffer.isBuffer(credential) ? normalizePhysicalCard(credential) : Buffer.alloc(8),
         passwordMd5: Buffer.alloc(16),
         vin: typeof credential === 'string' ? credential : '',
       },
@@ -1561,6 +1564,12 @@ export class PileRuntime {
       this.eventRing.splice(0, this.eventRing.length - this.protocolEventLimit)
     }
   }
+}
+
+function normalizePhysicalCard(value: Buffer): Buffer {
+  if (value.length === 8) return Buffer.from(value)
+  if (value.length === 4) return Buffer.concat([value, Buffer.alloc(4)])
+  throw new Error('物理卡号必须是 4 或 8 字节')
 }
 
 function sameBillRetryState(left: BillRetryState | undefined, right: BillRetryState): boolean {
