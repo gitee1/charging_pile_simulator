@@ -109,7 +109,7 @@ export class AppService {
       const value = await this.dispatch(operation, request)
       const canceledImport = (operation === 'configurationImportJson' || operation === 'configurationImportCsv') && typeof value === 'object' && value !== null && 'canceled' in value && value.canceled === true
       if (!canceledImport && ['pileCreate', 'pileCopy', 'pileUpdate', 'pileDelete', 'pileReorder', 'configurationImportJson', 'configurationImportCsv'].includes(operation))
-        this.publishSnapshot({ piles: await this.configurations.list() })
+        await this.publishCurrentSnapshot()
       return successResult(operation, value)
     } catch (error) {
       const source = error instanceof Error ? error : new Error(String(error))
@@ -193,13 +193,20 @@ export class AppService {
     })
   }
   unsubscribe(id: string): void { this.pendingSubscribers.delete(id); this.subscribers.delete(id) }
-  publishSnapshot(value = this.options.snapshotSource?.() ?? { piles: [] }): SnapshotDto {
+  publishSnapshot(value: unknown = this.options.snapshotSource?.() ?? { piles: [] }): SnapshotDto {
     const snapshot = mapSnapshot(value, ++this.revision)
     this.latest = snapshot
     const revision = snapshot.revision
     this.snapshotWriteTail = this.snapshotWriteTail.then(() => this.toolSettings.updateSnapshotRevision(revision)).then(() => undefined, (error) => { this.snapshotPersistenceError ??= error })
     this.publishSubscription({ snapshot })
     return snapshot
+  }
+
+  private async publishCurrentSnapshot(): Promise<SnapshotDto> {
+    const value = this.options.snapshotSource
+      ? await this.options.snapshotSource()
+      : { piles: await this.configurations.list() }
+    return this.publishSnapshot(value)
   }
 
   async close(): Promise<void> {

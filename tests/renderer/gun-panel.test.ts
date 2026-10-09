@@ -156,4 +156,150 @@ describe('gun operation panels', () => {
     await store.stopLive()
     expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'guns-live' })
   })
+  it("opens the per-gun QR dialog, previews the link, and persists only the selected gun mapping", async () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot("DC", { ...baseGun, qrCodeLink: "https://example.com/charge/01" }))
+    const pileConfig = {
+      gunQrCodeLinks: {
+        "01": "https://example.com/charge/01",
+        "02": "https://example.com/charge/02",
+      },
+    }
+    const updatePile = vi.fn(async () => ({}))
+    const piles = {
+      piles: [{ pileCode: "12345678901234", config: pileConfig }],
+      updatePile,
+      error: "",
+    }
+    const wrapper = mount(GunPanel, {
+      props: {
+        pileCode: "12345678901234",
+        pileType: "DC",
+        gun: store.gunsForPile("12345678901234")[0]!,
+        store,
+        piles: piles as never,
+      },
+      global: { plugins: [ElementPlus] },
+    })
+
+    await wrapper.find(".qr-code-button").trigger("click")
+    const input = wrapper.find('input')
+    expect(input.exists()).toBe(true)
+    await input.setValue("https://example.com/charge/01?source=panel")
+    await vi.waitFor(() => expect(wrapper.find('.qr-preview img').exists()).toBe(true))
+    await wrapper.find('[data-testid="qr-code-save"]').trigger("click")
+
+    expect(updatePile).toHaveBeenCalledWith("12345678901234", {
+      gunQrCodeLinks: {
+        "01": "https://example.com/charge/01?source=panel",
+        "02": "https://example.com/charge/02",
+      },
+    })
+  })
+
+  it("removes a gun QR mapping when its link is cleared", async () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot("DC", { ...baseGun, qrCodeLink: "https://example.com/charge/01" }))
+    const updatePile = vi.fn(async () => ({}))
+    const piles = {
+      piles: [{ pileCode: "12345678901234", config: { gunQrCodeLinks: { "01": "https://example.com/charge/01", "02": "https://example.com/charge/02" } } }],
+      updatePile,
+      error: "",
+    }
+    const wrapper = mount(GunPanel, {
+      props: {
+        pileCode: "12345678901234",
+        pileType: "DC",
+        gun: store.gunsForPile("12345678901234")[0]!,
+        store,
+        piles: piles as never,
+      },
+      global: { plugins: [ElementPlus] },
+    })
+
+    await wrapper.find(".qr-code-button").trigger("click")
+    await wrapper.find('input').setValue("")
+    await wrapper.find('[data-testid="qr-code-save"]').trigger("click")
+
+    expect(updatePile).toHaveBeenCalledWith("12345678901234", {
+      gunQrCodeLinks: { "02": "https://example.com/charge/02" },
+    })
+  })
+  it("edits a gun name without changing its gun code or QR mapping", async () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot("DC", { ...baseGun, displayName: "旧名称", qrCodeLink: "https://example.com/charge/01" }))
+    const pileConfig = {
+      gunQrCodeLinks: { "01": "https://example.com/charge/01", "02": "https://example.com/charge/02" },
+      gunDisplayNames: { "01": "旧名称", "02": "二号枪" },
+    }
+    const updatePile = vi.fn(async (_pileCode: string, patch: Record<string, unknown>) => {
+      Object.assign(pileConfig, patch)
+      return {}
+    })
+    const piles = {
+      piles: [{ pileCode: "12345678901234", config: pileConfig }],
+      updatePile,
+      error: "",
+    }
+    const wrapper = mount(GunPanel, {
+      props: {
+        pileCode: "12345678901234",
+        pileType: "DC",
+        gun: store.gunsForPile("12345678901234")[0]!,
+        store,
+        piles: piles as never,
+      },
+      global: { plugins: [ElementPlus] },
+    })
+
+    expect(wrapper.text()).toContain("旧名称")
+    expect(wrapper.text()).toContain("直流 01 枪")
+    await wrapper.find('[aria-label="设置枪名称"]').trigger("click")
+    const input = wrapper.find('input[aria-label="枪名称"]')
+    expect(input.exists()).toBe(true)
+    await input.setValue(" 一号快充枪 ")
+    await wrapper.find('[data-testid="gun-name-save"]').trigger("click")
+
+    expect(updatePile).toHaveBeenCalledWith("12345678901234", {
+      gunDisplayNames: { "01": "一号快充枪", "02": "二号枪" },
+    })
+    expect(pileConfig.gunQrCodeLinks).toEqual({
+      "01": "https://example.com/charge/01",
+      "02": "https://example.com/charge/02",
+    })
+    expect(store.gunsForPile("12345678901234")[0]?.gunCode).toBe("01")
+  })
+
+  it("removes only the selected gun name when the field is cleared", async () => {
+    const store = createGunsStore({} as never)
+    store.consumeSnapshot(snapshot("DC", { ...baseGun, displayName: "一号枪" }))
+    const updatePile = vi.fn(async () => ({}))
+    const piles = {
+      piles: [{
+        pileCode: "12345678901234",
+        config: { gunDisplayNames: { "01": "一号枪", "02": "二号枪" } },
+      }],
+      updatePile,
+      error: "",
+    }
+    const wrapper = mount(GunPanel, {
+      props: {
+        pileCode: "12345678901234",
+        pileType: "DC",
+        gun: store.gunsForPile("12345678901234")[0]!,
+        store,
+        piles: piles as never,
+      },
+      global: { plugins: [ElementPlus] },
+    })
+
+    await wrapper.find('[aria-label="设置枪名称"]').trigger("click")
+    await wrapper.find('input[aria-label="枪名称"]').setValue("")
+    await wrapper.find('[data-testid="gun-name-save"]').trigger("click")
+
+    expect(updatePile).toHaveBeenCalledWith("12345678901234", {
+      gunDisplayNames: { "02": "二号枪" },
+    })
+  })
+
 })

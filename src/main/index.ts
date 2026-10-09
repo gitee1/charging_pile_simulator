@@ -31,6 +31,7 @@ async function createWindow(signal?: AbortSignal): Promise<void> {
     createService: async (sessionLog, composition) => createAppService({
       dataRoot,
       sessionLog,
+      snapshotSource: () => composition.snapshot(),
       runtimeCommandService: composition.commandService,
       operationPorts: composition.operationPorts,
       approvedFilePort: {

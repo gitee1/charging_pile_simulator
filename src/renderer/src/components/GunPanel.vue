@@ -1,18 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { CarFront, CreditCard, Octagon, PlugZap, Power, RotateCcw, SlidersHorizontal, TriangleAlert, Unplug, Wrench } from '@lucide/vue'
+import { CarFront, CreditCard, Octagon, Pencil, PlugZap, Power, QrCode, RotateCcw, SlidersHorizontal, TriangleAlert, Unplug, Wrench } from '@lucide/vue'
 import { ElButton, ElDropdown, ElDropdownItem, ElDropdownMenu, ElTag, ElTooltip } from 'element-plus'
 import CardStartDialog from './CardStartDialog.vue'
 import GunMetrics from './GunMetrics.vue'
 import VinStartDialog from './VinStartDialog.vue'
 import { drawersStore, type DrawersStore } from '../stores/drawers'
 import type { DeviceFault, GunOperation, GunSnapshot, GunsStore } from '../stores/guns'
+import GunNameDialog from './GunNameDialog.vue'
+import GunQrCodeDialog from './GunQrCodeDialog.vue'
+import { getPilesStore, type PilesStore } from '../stores/piles'
 
-const props = defineProps<{ pileCode: string; pileType: 'AC' | 'DC'; protocolFamily?: 'V16' | 'TWO_WHEEL'; gun: GunSnapshot; store: GunsStore; drawers?: DrawersStore }>()
+const props = defineProps<{ pileCode: string; pileType: 'AC' | 'DC'; protocolFamily?: 'V16' | 'TWO_WHEEL'; gun: GunSnapshot; store: GunsStore; piles?: PilesStore; drawers?: DrawersStore }>()
 const drawer = props.drawers ?? drawersStore
+const piles = props.piles ?? getPilesStore()
 const cardOpen = ref(false)
 const vinOpen = ref(false)
+const qrCodeOpen = ref(false)
+const gunNameOpen = ref(false)
 const isTwoWheel = computed(() => props.protocolFamily === 'TWO_WHEEL')
+const defaultGunTitle = computed(() => isTwoWheel.value ? `两轮端口 ${props.gun.gunCode}` : `${props.pileType === 'AC' ? '交流' : '直流'} ${props.gun.gunCode} 枪`)
 const target = computed(() => `${props.pileCode}:${props.gun.gunCode}`)
 const startLabel = () => props.gun.startSource ? ({ local: '本地启动', remote: '平台远程启动', card: '在线刷卡', vin: 'VIN 启动' }[props.gun.startSource]) : '未启动'
 const phaseLabel = () => ({ idle: '空闲', authorizing: '鉴权中', starting: '启动中', charging: '充电中', 'settlement-pending': '结算中', 'output-fault': '输出故障', 'lock-fault': '电子锁故障', 'no-port': '无端口' }[props.gun.phase] ?? props.gun.phase)
@@ -25,8 +32,34 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
 <template>
   <article class="gun-panel">
     <header>
-      <div><strong>{{ isTwoWheel ? `两轮端口 ${gun.gunCode}` : `${pileType === 'AC' ? '交流' : '直流'} ${gun.gunCode} 枪` }}</strong><span>{{ phaseLabel() }}</span></div>
+      <div class="gun-title">
+        <strong>{{ gun.displayName || defaultGunTitle }}</strong>
+        <span
+          v-if="gun.displayName"
+          class="gun-code"
+        >{{ defaultGunTitle }}</span>
+        <ElButton
+          class="gun-name-button"
+          link
+          circle
+          aria-label="设置枪名称"
+          title="设置枪名称"
+          @click="gunNameOpen = true"
+        >
+          <Pencil :size="14" />
+        </ElButton>
+        <span>{{ phaseLabel() }}</span>
+      </div>
       <div class="state-tags">
+        <ElButton
+          class="qr-code-button"
+          aria-label="设置二维码"
+          :type="gun.qrCodeLink ? 'primary' : 'default'"
+          plain
+          @click="qrCodeOpen = true"
+        >
+          <QrCode :size="14" />{{ gun.qrCodeLink ? '二维码' : '设置二维码' }}
+        </ElButton>
         <ElTag
           v-if="isTwoWheel"
           size="small"
@@ -262,6 +295,20 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
       :protocol-family="protocolFamily"
       :store="store"
     />
+    <GunQrCodeDialog
+      v-model="qrCodeOpen"
+      :pile-code="pileCode"
+      :gun-code="gun.gunCode"
+      :qr-code-link="gun.qrCodeLink"
+      :piles="piles"
+    />
+    <GunNameDialog
+      v-model="gunNameOpen"
+      :pile-code="pileCode"
+      :gun-code="gun.gunCode"
+      :gun-display-name="gun.displayName"
+      :piles="piles"
+    />
     <VinStartDialog
       v-if="!isTwoWheel"
       v-model="vinOpen"
@@ -273,5 +320,5 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
 </template>
 
 <style scoped>
-.gun-panel{display:flex;min-width:0;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-surface)}header,.state-tags,.transaction-line,.action-strip{display:flex;align-items:center}header{justify-content:space-between;gap:12px}header>div:first-child{display:flex;min-width:0;align-items:baseline;gap:8px}header strong{font-size:15px}header span,.transaction-line,footer{color:var(--color-muted);font-size:11px}.state-tags{flex:none;gap:5px}.transaction-line{justify-content:space-between;gap:12px}.transaction-id{min-width:0;overflow:hidden;font-family:ui-monospace,monospace;text-overflow:ellipsis;white-space:nowrap}.action-strip{flex-wrap:wrap;gap:6px}.action-strip :deep(.el-button){margin:0}.action-strip :deep(svg){margin-right:4px}footer{text-align:right}
+.gun-panel{display:flex;min-width:0;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-surface)}header,.state-tags,.transaction-line,.action-strip{display:flex;align-items:center}header{justify-content:space-between;gap:12px}header>div:first-child{display:flex;min-width:0;align-items:baseline;gap:8px}header strong{font-size:15px}header span,.transaction-line,footer{color:var(--color-muted);font-size:11px}.state-tags{flex:none;gap:5px}.qr-code-button{margin:0!important}.qr-code-button :deep(svg){margin-right:4px}.transaction-line{justify-content:space-between;gap:12px}.transaction-id{min-width:0;overflow:hidden;font-family:ui-monospace,monospace;text-overflow:ellipsis;white-space:nowrap}.action-strip{flex-wrap:wrap;gap:6px}.action-strip :deep(.el-button){margin:0}.action-strip :deep(svg){margin-right:4px}footer{text-align:right}
 </style>

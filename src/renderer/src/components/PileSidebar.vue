@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { Copy, GripVertical, Pencil, Plus, Search, Trash2 } from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  Copy,
+  GripVertical,
+  Pencil,
+  Plus,
+  Search,
+  Square,
+  Trash2,
+  Play,
+} from "@lucide/vue";
 import {
   ElButton,
   ElCheckbox,
@@ -27,6 +36,9 @@ type DragStartEvent = {
 const query = ref("");
 const draggedPileCode = ref<string | null>(null);
 const dragOverPileCode = ref<string | null>(null);
+const contextMenu = ref<{ pileCode: string; x: number; y: number } | null>(
+  null,
+);
 const filteredPiles = computed(() => {
   const keyword = query.value.trim().toLowerCase();
   return keyword
@@ -37,6 +49,22 @@ const filteredPiles = computed(() => {
       )
     : props.store.piles;
 });
+const filteredPileCodes = computed(() =>
+  filteredPiles.value.map((pile) => pile.pileCode),
+);
+const selectedVisibleCount = computed(
+  () =>
+    filteredPileCodes.value.filter((pileCode) =>
+      props.store.selectedPileCodes.includes(pileCode),
+    ).length,
+);
+const contextMenuPile = computed(() => {
+  const pileCode = contextMenu.value?.pileCode;
+  return props.store.piles.find((pile) => pile.pileCode === pileCode) ?? null;
+});
+const contextMenuActionLabel = computed(() =>
+  contextMenuPile.value?.status === "STOPPED" ? "启动充电桩" : "停止充电桩",
+);
 const familyLabel = (protocolFamily: "V16" | "TWO_WHEEL") =>
   protocolFamily === "TWO_WHEEL" ? "两轮车" : "四轮车";
 const typeLabel = (pile: {
@@ -81,6 +109,43 @@ function dragOver(pileCode: string) {
 function endDrag() {
   draggedPileCode.value = null;
   dragOverPileCode.value = null;
+}
+
+function closeContextMenu() {
+  contextMenu.value = null;
+}
+
+function openContextMenu(pileCode: string, event: MouseEvent) {
+  event.preventDefault();
+  const menuWidth = 152;
+  const menuHeight = 42;
+  contextMenu.value = {
+    pileCode,
+    x: Math.min(event.clientX, Math.max(8, window.innerWidth - menuWidth - 8)),
+    y: Math.min(
+      event.clientY,
+      Math.max(8, window.innerHeight - menuHeight - 8),
+    ),
+  };
+}
+
+async function runContextMenuAction() {
+  const pile = contextMenuPile.value;
+  closeContextMenu();
+  if (!pile || props.store.busy) return;
+  if (pile.status === "STOPPED") {
+    await props.store.batchStart([pile.pileCode]);
+  } else {
+    await props.store.batchStop([pile.pileCode]);
+  }
+}
+
+function selectAllVisible() {
+  props.store.selectAllPiles(filteredPileCodes.value);
+}
+
+function invertVisibleSelection() {
+  props.store.invertPileSelection(filteredPileCodes.value);
 }
 
 async function dropOn(targetPileCode: string) {
@@ -161,6 +226,20 @@ function selectPile(pileCode: string) {
   props.store.selectPile(pileCode);
   emit("select", pileCode);
 }
+
+function handleWindowKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") closeContextMenu();
+}
+
+onMounted(() => {
+  window.addEventListener("click", closeContextMenu);
+  window.addEventListener("keydown", handleWindowKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("click", closeContextMenu);
+  window.removeEventListener("keydown", handleWindowKeydown);
+});
 </script>
 
 <template>
@@ -199,8 +278,45 @@ function selectPile(pileCode: string) {
         <Search :size="15" />
       </template>
     </ElInput>
+    <div class="selection-toolbar" aria-label="批量选择快捷操作">
+      <span class="selection-count"
+        >已选 {{ store.selectedPileCodes.length }} 个</span
+      >
+      <div class="selection-actions">
+        <button
+          type="button"
+          class="selection-action"
+          :disabled="filteredPiles.length === 0"
+          @click="selectAllVisible"
+        >
+          全选
+        </button>
+        <button
+          type="button"
+          class="selection-action"
+          :disabled="filteredPiles.length === 0"
+          @click="invertVisibleSelection"
+        >
+          反选
+        </button>
+        <button
+          type="button"
+          class="selection-action"
+          :disabled="store.selectedPileCodes.length === 0"
+          @click="store.clearPileSelection"
+        >
+          全部取消
+        </button>
+      </div>
+    </div>
     <div class="pile-list">
-      <p class="sidebar-hint">拖动左侧把手可调整桩的显示顺序</p>
+      <p class="sidebar-hint">
+        拖动左侧把手可调整桩的显示顺序<span v-if="filteredPiles.length > 0"
+          >，当前已选 {{ selectedVisibleCount }}/{{
+            filteredPiles.length
+          }}</span
+        >
+      </p>
       <div
         v-for="pile in filteredPiles"
         :key="pile.pileCode"
@@ -211,6 +327,7 @@ function selectPile(pileCode: string) {
         }"
         @dragover.prevent="dragOver(pile.pileCode)"
         @drop.prevent="dropOn(pile.pileCode)"
+        @contextmenu="openContextMenu(pile.pileCode, $event)"
       >
         <div class="pile-card-topline">
           <div class="pile-card-leading">
@@ -320,6 +437,26 @@ function selectPile(pileCode: string) {
         description="暂无匹配的充电桩"
       />
     </div>
+    <div
+      v-if="contextMenu && contextMenuPile"
+      class="pile-context-menu"
+      role="menu"
+      aria-label="充电桩操作"
+      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        type="button"
+        class="context-menu-item"
+        role="menuitem"
+        :disabled="store.busy"
+        @click="runContextMenuAction"
+      >
+        <Play v-if="contextMenuPile.status === 'STOPPED'" :size="14" />
+        <Square v-else :size="14" />
+        {{ contextMenuActionLabel }}
+      </button>
+    </div>
   </aside>
 </template>
 
@@ -366,6 +503,40 @@ function selectPile(pileCode: string) {
   border: 1px solid var(--color-border);
   border-radius: 6px;
 }
+.selection-toolbar {
+  display: flex;
+  min-height: 24px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.selection-count {
+  color: var(--color-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.selection-action {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.selection-action:hover:not(:disabled) {
+  background: #eaf2ff;
+}
+.selection-action:disabled {
+  color: #aab4c2;
+  cursor: not-allowed;
+}
 .sidebar-hint {
   margin: 0 2px -2px;
 }
@@ -377,6 +548,38 @@ function selectPile(pileCode: string) {
   gap: 10px;
   overflow: auto;
   padding: 2px 1px 6px;
+}
+.pile-context-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 152px;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  background: var(--color-surface);
+  box-shadow: 0 6px 18px rgb(15 23 42 / 16%);
+}
+.context-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.context-menu-item:hover:not(:disabled) {
+  background: #eaf2ff;
+  color: var(--color-primary);
+}
+.context-menu-item:disabled {
+  color: #aab4c2;
+  cursor: not-allowed;
 }
 .pile-row {
   position: relative;

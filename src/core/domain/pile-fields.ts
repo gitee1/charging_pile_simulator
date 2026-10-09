@@ -2,6 +2,8 @@ export type FieldControl = 'text' | 'number' | 'decimal' | 'select' | 'number-li
 export type ProtocolFamily = 'V16' | 'TWO_WHEEL'
 
 interface ConnectionPileInput {
+  gunQrCodeLinks?: Record<string, string>
+  gunDisplayNames?: Record<string, string>
   pileCode: string
   displayName?: string
   pileType?: 'AC' | 'DC'
@@ -154,12 +156,12 @@ export type PileBaseDefaults = Readonly<Partial<Omit<V16PileInput, 'pileCode'>>>
 export const PILE_DEFAULTS = freeze(defaults()) as PileBaseDefaults
 
 export function createDefaultPileConfig(pileType: 'AC' | 'DC'): Readonly<Omit<V16PileInput, 'pileCode'>> {
-  return freeze({ ...defaults(), pileType, protocolFamily: 'V16' as const, ratedPowerKw: pileType === 'AC' ? '7' : '120' }) as Readonly<Omit<V16PileInput, 'pileCode'>>
+  return freeze({ ...defaults(), gunQrCodeLinks: {}, gunDisplayNames: {}, pileType, protocolFamily: 'V16' as const, ratedPowerKw: pileType === 'AC' ? '7' : '120' }) as Readonly<Omit<V16PileInput, 'pileCode'>>
 }
 
 export function createDefaultTwoWheelPileConfig(): Readonly<Omit<TwoWheelPileInput, 'pileCode'>> {
   const values = Object.fromEntries(TWO_WHEEL_FIELD_DESCRIPTORS
     .filter(({ key }) => key !== 'pileCode')
     .flatMap((item) => item.defaultValue === undefined ? [] : [[item.key, Array.isArray(item.defaultValue) ? [...item.defaultValue] : item.defaultValue]]))
-  return freeze({ ...values, protocolFamily: 'TWO_WHEEL' as const, pileType: 'AC' as const }) as Readonly<Omit<TwoWheelPileInput, 'pileCode'>>
+  return freeze({ ...values, gunQrCodeLinks: {}, gunDisplayNames: {}, protocolFamily: 'TWO_WHEEL' as const, pileType: 'AC' as const }) as Readonly<Omit<TwoWheelPileInput, 'pileCode'>>
 }

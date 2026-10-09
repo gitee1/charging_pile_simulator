@@ -39,11 +39,11 @@ describe('pile configuration view', { timeout: 15_000 }, () => {
     vm.form.pileCode = '12345678901234'
     await vm.submit()
     const config = (api.pileCreate.mock.calls[0]![0] as { config: Record<string, unknown> }).config
-    expect(Object.keys(config).sort()).toEqual(PILE_FIELD_DESCRIPTORS.map(({ key }) => key).sort())
+    expect(Object.keys(config).sort()).toEqual(['gunDisplayNames', 'gunQrCodeLinks', ...PILE_FIELD_DESCRIPTORS.map(({ key }) => key)].sort())
   })
 
   it('loads and submits every descriptor with non-default values unchanged', async () => {
-    const expected: Record<string, unknown> = { pileCode: '12345678901234', displayName: '', pileType: 'AC', ratedPowerKw: '8.125', gunCount: 3, protocolVersion: 17, programVersion: 'V2.3', networkType: 'LAN', simNumber: '13800138000', carrier: 'MOBILE', host: '2001:db8::2', port: 9100, loginTimeout: 12, authTimeout: 42, heartbeatInterval: 11, idleRealtimeInterval: 301, chargingRealtimeInterval: 16, bmsInterval: 17, reconnectDelays: [3, 7, 11], disconnectPolicy: 'STOP_IMMEDIATELY', unpluggedStartPolicy: 'STRICT_IMMEDIATE_FAILURE', billRetryPolicy: 'FIVE_MINUTE_ONCE', defaultScenarioId: 'night_test' }
+    const expected: Record<string, unknown> = { pileCode: '12345678901234', displayName: '', pileType: 'AC', ratedPowerKw: '8.125', gunCount: 3, protocolVersion: 17, programVersion: 'V2.3', networkType: 'LAN', simNumber: '13800138000', carrier: 'MOBILE', host: '2001:db8::2', port: 9100, loginTimeout: 12, authTimeout: 42, heartbeatInterval: 11, idleRealtimeInterval: 301, chargingRealtimeInterval: 16, bmsInterval: 17, reconnectDelays: [3, 7, 11], disconnectPolicy: 'STOP_IMMEDIATELY', unpluggedStartPolicy: 'STRICT_IMMEDIATE_FAILURE', billRetryPolicy: 'FIVE_MINUTE_ONCE', defaultScenarioId: 'night_test', gunQrCodeLinks: { '01': 'https://example.com/charge/01' }, gunDisplayNames: { '01': '一号枪' } }
     const api = { pileUpdate: vi.fn(async (request: unknown) => { void request; return success('pileUpdate', {}) }), getSnapshot: vi.fn(async (request: unknown) => { void request; return success('getSnapshot', { revision: 1, piles: [{ ...expected, status: 'STOPPED' }] }) }) }
     const store = createPilesStore(api as never)
     const wrapper = mount(PileConfigView, { props: { store }, global: { plugins: [ElementPlus] } })
@@ -130,7 +130,7 @@ describe('pile configuration view', { timeout: 15_000 }, () => {
       simNumber: '13800138000000000000',
       moduleId: '6543210987654321',
     })
-    expect(Object.keys(config).sort()).toEqual(['protocolFamily', ...TWO_WHEEL_FIELD_DESCRIPTORS.map(({ key }) => key)].sort())
+    expect(Object.keys(config).sort()).toEqual(['gunDisplayNames', 'gunQrCodeLinks', 'protocolFamily', ...TWO_WHEEL_FIELD_DESCRIPTORS.map(({ key }) => key)].sort())
     for (const automotiveField of ['ratedPowerKw', 'gunCount', 'authTimeout', 'idleRealtimeInterval', 'chargingRealtimeInterval', 'bmsInterval', 'disconnectPolicy', 'unpluggedStartPolicy', 'billRetryPolicy', 'defaultScenarioId', 'vin', 'bms']) {
       expect(config).not.toHaveProperty(automotiveField)
     }

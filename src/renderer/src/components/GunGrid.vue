@@ -3,12 +3,12 @@ import { computed, onMounted } from 'vue'
 import { Cable, Power, RefreshCw } from '@lucide/vue'
 import { ElAlert, ElButton, ElEmpty, ElMessageBox } from 'element-plus'
 import GunPanel from './GunPanel.vue'
-import { getPilesStore } from '../stores/piles'
+import { getPilesStore, type PilesStore } from '../stores/piles'
 import { getGunsStore, type GunsStore, type PileOperation } from '../stores/guns'
 
-const props = defineProps<{ store?: GunsStore; pileCode?: string }>()
+const props = defineProps<{ store?: GunsStore; pileCode?: string; piles?: PilesStore }>()
 const store = props.store ?? getGunsStore()
-const piles = getPilesStore()
+const piles = props.piles ?? getPilesStore()
 const selectedPileCode = computed(() => props.pileCode ?? piles.selectedPileCode ?? '')
 const pile = computed(() => store.pileFor(selectedPileCode.value))
 const guns = computed(() => pile.value?.guns ?? [])
@@ -77,6 +77,7 @@ async function runPileAction(operation: PileOperation) {
         :protocol-family="pile.protocolFamily"
         :gun="gun"
         :store="store"
+        :piles="piles"
       />
     </div>
     <ElEmpty

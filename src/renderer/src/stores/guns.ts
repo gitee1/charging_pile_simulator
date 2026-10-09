@@ -11,6 +11,8 @@ export type DeviceFault = 'device' | 'module' | 'temperature' | 'lock'
 export interface ActionAvailability { readonly enabled: boolean; readonly reason?: string }
 export interface GunSnapshot {
   readonly gunCode: string
+  readonly displayName?: string
+  readonly qrCodeLink?: string
   readonly portNo?: number
   readonly phase: string
   readonly orderStatus?: string
@@ -112,8 +114,10 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
     atHome: twoWheel ? false : source.atHome === true || source.gunAtHome === 1,
     pluggedIn: twoWheel ? false : source.pluggedIn === true || source.pluggedIn === 1,
     emergencyStopped: source.emergencyStopped === true || source.emergencyStopped === 1,
+    ...(text(source.displayName) ? { displayName: text(source.displayName) } : {}),
     ...(source.startSource === 'local' || source.startSource === 'remote' || source.startSource === 'card' || source.startSource === 'vin' ? { startSource: source.startSource } : {}),
     ...(transactionId ? { transactionId } : {}),
+    ...(text(source.qrCodeLink) ? { qrCodeLink: text(source.qrCodeLink) } : {}),
     ...(twoWheel ? {} : text(source.voltageV) ? { voltageV: text(source.voltageV) } : fixed(source.outputVoltageTenths, 10, 1) ? { voltageV: fixed(source.outputVoltageTenths, 10, 1) } : {}),
     ...(twoWheel ? {} : text(source.currentA) ? { currentA: text(source.currentA) } : fixed(source.outputCurrentTenths, 10, 1) ? { currentA: fixed(source.outputCurrentTenths, 10, 1) } : {}),
     ...(twoWheel ? {} : text(source.powerKw) ? { powerKw: text(source.powerKw) } : fixed(source.effectivePowerWatts, 1000, 3) ? { powerKw: fixed(source.effectivePowerWatts, 1000, 3) } : {}),

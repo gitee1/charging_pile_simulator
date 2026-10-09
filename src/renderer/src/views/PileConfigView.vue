@@ -111,6 +111,15 @@ async function submit() {
   const fields = protocolFamily === 'TWO_WHEEL' ? TWO_WHEEL_FIELD_DESCRIPTORS : PILE_FIELD_DESCRIPTORS
   const candidate = Object.fromEntries(fields.map(({ key }) => [key, Array.isArray(form[key]) ? [...form[key] as unknown[]] : form[key]])) as Record<string, unknown>
   if (protocolFamily === 'TWO_WHEEL') candidate.protocolFamily = protocolFamily
+  const existingQrLinks = store.selectedPile?.config.gunQrCodeLinks
+  candidate.gunQrCodeLinks = editing.value && existingQrLinks && typeof existingQrLinks === 'object' && !Array.isArray(existingQrLinks)
+    ? Object.fromEntries(Object.entries(existingQrLinks).filter(([key, value]) => /^\d{2}$/.test(key) && typeof value === 'string'))
+    : {}
+  const existingGunDisplayNames = store.selectedPile?.config.gunDisplayNames
+  candidate.gunDisplayNames = editing.value && existingGunDisplayNames && typeof existingGunDisplayNames === 'object' && !Array.isArray(existingGunDisplayNames)
+    ? Object.fromEntries(Object.entries(existingGunDisplayNames).filter(([key, value]) => /^\d{2}$/.test(key) && typeof value === 'string'))
+    : {}
+
   const errors: Record<string, string> = {}
   if (protocolFamily === 'TWO_WHEEL') {
     if (!/^\d{16}$/.test(String(candidate.pileCode ?? ''))) errors.pileCode = '两轮桩号（主板编号）必须是 16 位数字'

@@ -239,6 +239,16 @@ export class DesktopRuntimeComposition {
       piles: configs.map((config) => {
         const runtime = this.runtimes.get(config.pileCode)
         const live = runtime ? snapshotRuntime(runtime) : undefined
+        const gunQrCodeLinks = config.gunQrCodeLinks ?? {}
+        const gunDisplayNames = config.gunDisplayNames ?? {}
+        const decorateGunSnapshots = (guns: readonly unknown[]) => guns.map((gun, index) => {
+          const serialized = cleanJson(gun)
+          const normalized = serialized && typeof serialized === 'object' && !Array.isArray(serialized) ? serialized as Record<string, unknown> : {}
+          const gunCode = String(normalized.gunCode ?? normalized.id ?? index + 1).padStart(2, '0')
+          const link = gunQrCodeLinks[gunCode]
+          const displayName = gunDisplayNames[gunCode]
+          return { ...normalized, ...(displayName ? { displayName } : {}), ...(link ? { qrCodeLink: link } : {}) }
+        })
         return {
           ...config,
           protocolFamily: config.protocolFamily ?? 'V16',
@@ -246,8 +256,10 @@ export class DesktopRuntimeComposition {
           status: runtime ? 'RUNNING' : 'STOPPED',
           connected: runtime ? runtimeConnectionState(runtime).connected : false,
           loggedIn: runtime ? runtimeConnectionState(runtime).loggedIn : false,
-          guns: live ? cleanJson(live.guns) : Array.from({ length: config.protocolFamily === 'TWO_WHEEL' ? config.portCount : config.gunCount }, (_, index) => ({
+          guns: live ? decorateGunSnapshots(live.guns) : Array.from({ length: config.protocolFamily === 'TWO_WHEEL' ? config.portCount : config.gunCount }, (_, index) => ({
             gunCode: String(index + 1).padStart(2, '0'),
+            ...(gunQrCodeLinks[String(index + 1).padStart(2, '0')] ? { qrCodeLink: gunQrCodeLinks[String(index + 1).padStart(2, '0')] } : {}),
+            ...(gunDisplayNames[String(index + 1).padStart(2, '0')] ? { displayName: gunDisplayNames[String(index + 1).padStart(2, '0')] } : {}),
             phase: 'idle',
             ...(config.protocolFamily === 'TWO_WHEEL' ? {} : { atHome: true, pluggedIn: false }),
             faults: [],

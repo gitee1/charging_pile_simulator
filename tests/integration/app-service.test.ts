@@ -37,6 +37,28 @@ describe('AppService', () => {
     await app.close()
   })
 
+  it('keeps runtime gun snapshots when a pile name is updated', async () => {
+    const dataRoot = await root()
+    const holder: { app?: AppService } = {}
+    const snapshotSource = async (): Promise<{ piles: unknown[] }> => ({
+      piles: (await holder.app!.configurations.list()).map((config) => ({
+        ...config,
+        id: config.pileCode,
+        status: 'STOPPED',
+        guns: [{ gunCode: '01', phase: 'idle', faults: [] }],
+      })),
+    })
+    const app = new AppService({ dataRoot, snapshotSource })
+    holder.app = app
+    await app.configurations.create(pile('00000000000007'))
+    app.publishSnapshot(await snapshotSource())
+
+    await app.execute('pileUpdate', { pileId: '00000000000007', config: { displayName: '东区慢充桩' } })
+
+    expect(app.getSnapshot()).toMatchObject({ piles: { piles: [{ displayName: '东区慢充桩', guns: [{ gunCode: '01' }] }] } })
+    await app.close()
+  })
+
   it('confirms a duplicate import from cached approved content without reopening the picker', async () => {
     const dataRoot = await root()
     const content = JSON.stringify({ schemaVersion: 1, piles: [pile('00000000000008')], scenarios: [], rateSettings: [] })

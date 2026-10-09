@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { isScenarioSpeed } from "./scenario-speed";
 import { PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS } from "./pile-fields";
+import { isHttpQrCodeLink } from "../../shared/qr-code";
 export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS, createDefaultPileConfig, createDefaultTwoWheelPileConfig, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey, type ProtocolFamily, type V16PileInput, type TwoWheelPileInput } from "./pile-fields";
 
 export { SCENARIO_SPEEDS, type ScenarioSpeed } from "./scenario-speed";
@@ -42,6 +43,18 @@ const MAX_CONFIGURATION_ITEMS = 1000;
 
 const integerRange = (minimum: number, maximum: number) => z.number().int().min(minimum).max(maximum);
 const printableAscii = z.string().min(1).refine((text) => Buffer.byteLength(text, "ascii") <= 8 && /^[\x20-\x7e]+$/.test(text), "必须是 1 到 8 字节可打印 ASCII");
+const qrCodeLink = z.string().trim().max(2048, "二维码链接最多 2048 个字符").refine((value) => value === "" || isHttpQrCodeLink(value), "二维码链接必须是有效的 HTTP/HTTPS 地址");
+const qrCodeLinks = z.record(z.string(), qrCodeLink).default(() => ({})).superRefine((links, context) => {
+  for (const key of Object.keys(links)) {
+    if (!/^\d{2}$/.test(key)) context.addIssue({ code: "custom", path: [key], message: "二维码配置必须使用两位枪号" });
+  }
+});
+const gunDisplayName = z.string().trim().max(40, "枪名称不能超过 40 个字符");
+const gunDisplayNames = z.record(z.string(), gunDisplayName).default(() => ({})).superRefine((names, context) => {
+  for (const key of Object.keys(names)) {
+    if (!/^\d{2}$/.test(key)) context.addIssue({ code: "custom", path: [key], message: "枪名称配置必须使用两位枪号" });
+  }
+});
 
 function validHost(host: string): boolean {
   if (isIP(host) !== 0) return true;
@@ -54,6 +67,8 @@ function validHost(host: string): boolean {
 
 const commonPileShape = {
   displayName: z.string().trim().max(40).default(() => ""),
+  gunQrCodeLinks: qrCodeLinks,
+  gunDisplayNames,
   pileType: z.enum(["AC", "DC"]).default("DC"),
   networkType: z.enum(["SIM", "LAN", "WAN", "OTHER"]).default("SIM"),
   simNumber: z.string().regex(/^\d{0,20}$/).default(() => ""),

@@ -205,6 +205,58 @@ describe("pile configuration schema", () => {
     });
   });
 
+  it("validates per-gun QR links and defaults them to an empty mapping", () => {
+    expect(pileConfigSchema.parse(validPile()).gunQrCodeLinks).toEqual({});
+    expect(
+      pileConfigSchema.parse({
+        ...validPile(),
+        gunQrCodeLinks: { "01": "  https://example.com/charge/01  " },
+      }).gunQrCodeLinks,
+    ).toEqual({ "01": "https://example.com/charge/01" });
+    for (const link of ["javascript:alert(1)", "ftp://example.com/charge/01", "not-a-url", "https://"]) {
+      expect(
+        pileConfigSchema.safeParse({
+          ...validPile(),
+          gunQrCodeLinks: { "01": link },
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      pileConfigSchema.safeParse({
+        ...validPile(),
+        gunQrCodeLinks: { "1": "https://example.com/charge/01" },
+      }).success,
+    ).toBe(false);
+    expect(
+      pileConfigSchema.safeParse({
+        ...validPile(),
+        gunQrCodeLinks: { "01": `https://example.com/${"x".repeat(2048)}` },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates per-gun display names and defaults them to an empty mapping", () => {
+    expect(pileConfigSchema.parse(validPile()).gunDisplayNames).toEqual({})
+    expect(
+      pileConfigSchema.parse({
+        ...validPile(),
+        gunDisplayNames: { "01": "  一号枪  " },
+      }).gunDisplayNames,
+    ).toEqual({ "01": "一号枪" })
+    expect(
+      pileConfigSchema.safeParse({
+        ...validPile(),
+        gunDisplayNames: { "1": "一号枪" },
+      }).success,
+    ).toBe(false)
+    expect(
+      pileConfigSchema.safeParse({
+        ...validPile(),
+        gunDisplayNames: { "01": "一".repeat(41) },
+      }).success,
+    ).toBe(false)
+  })
+
   it.each([
     "1234567890123",
     "123456789012345",
