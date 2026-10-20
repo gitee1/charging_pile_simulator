@@ -496,7 +496,8 @@ export class ScenarioRunner {
   }
 
   shouldOmitBms(target: ScenarioTarget, at = this.options.now?.() ?? Date.now()): boolean {
-    return at < (this.requireState(target).bmsTimeoutUntil ?? Number.NEGATIVE_INFINITY)
+    const state = this.states.get(targetKey(target))
+    return state !== undefined && at < (state.bmsTimeoutUntil ?? Number.NEGATIVE_INFINITY)
   }
 
   takeTransportFault(target: ScenarioTarget, context: TransportWriteContext): TransportFault | undefined {
