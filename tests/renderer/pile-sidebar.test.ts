@@ -183,16 +183,32 @@ describe("pile management sidebar", () => {
     expect(store.piles).toHaveLength(0);
   });
 
-  it("enforces capacity and exposes stable Chinese disabled reasons", () => {
+  it("keeps creation and copying available at ten and reports the new limit", async () => {
     const store = createPilesStore({} as never);
-    store.consumeSnapshot({
-      revision: 1,
-      piles: Array.from({ length: 10 }, (_, index) => ({
+    const snapshot = (revision: number, count: number) => ({
+      revision,
+      piles: Array.from({ length: count }, (_, index) => ({
         pileCode: String(index + 1).padStart(14, "0"),
         status: "RUNNING",
       })),
     });
-    expect(store.createDisabledReason).toBe("最多可配置 10 台充电桩");
+    store.consumeSnapshot(snapshot(1, 10));
+    const wrapper = mount(PileSidebar, {
+      props: { store },
+      global: { plugins: [ElementPlus] },
+    });
+
+    expect(wrapper.get(".sidebar-heading span").text()).toBe("10/1000");
+    const create = wrapper.get('button[aria-label="新建充电桩"]');
+    expect(create.attributes("disabled")).toBeUndefined();
+    expect(wrapper.get('button[aria-label="复制充电桩"]').attributes("disabled")).toBeUndefined();
+    await create.trigger("click");
+    expect(wrapper.emitted("create")).toHaveLength(1);
+    wrapper.unmount();
+
+    store.consumeSnapshot(snapshot(2, 1000));
+    expect(store.createDisabledReason).toBe("最多可配置 1000 台充电桩");
+    expect(store.copyDisabledReason).toBe("最多可配置 1000 台充电桩，无法复制");
     expect(store.deleteDisabledReason(store.piles[0])).toBe(
       "请先停止充电桩再删除",
     );

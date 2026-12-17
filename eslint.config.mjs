@@ -19,6 +19,13 @@ export default tseslint.config(
   {
     files: ['**/*.vue'],
     languageOptions: {
+      globals: {
+        clearInterval: 'readonly',
+        KeyboardEvent: 'readonly',
+        MouseEvent: 'readonly',
+        setInterval: 'readonly',
+        window: 'readonly',
+      },
       parserOptions: {
         parser: tseslint.parser,
       },

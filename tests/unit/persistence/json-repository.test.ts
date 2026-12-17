@@ -64,6 +64,19 @@ describe("resolveDataRoot", () => {
 });
 
 describe("JsonRepository", () => {
+  it("keeps the existing document when a save exceeds the read byte limit", async () => {
+    const repository = new JsonRepository({
+      dataRoot: await temporaryRoot(),
+      fileName: "config.json",
+      schema: v1Schema,
+    });
+    const original = { schemaVersion: 1 as const, value: "valid" };
+    await repository.save(original);
+    const oversized = "桩".repeat(Math.ceil(MAX_REPOSITORY_BYTES / 3));
+
+    await expect(repository.save({ ...original, value: oversized })).rejects.toBeInstanceOf(PersistenceError);
+    expect(await repository.load()).toEqual(original);
+  });
   it("normalizes Windows target aliases to one process queue key", async () => {
     const persistenceModule =
       await import("../../../src/main/persistence/json-repository");

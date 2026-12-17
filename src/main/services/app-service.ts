@@ -133,6 +133,7 @@ export class AppService {
   startByCard(request: unknown) { return this.execute('startByCard', request) }
   startByVin(request: unknown) { return this.execute('startByVin', request) }
   localStart(request: unknown) { return this.execute('localStart', request) }
+  setTwoWheelGear(request: unknown) { return this.execute('setTwoWheelGear', request) }
   bmsReady(request: unknown) { return this.execute('bmsReady', request) }
   bmsAbnormal(request: unknown) { return this.execute('bmsAbnormal', request) }
   pauseScenario(request: unknown) { return this.execute('pauseScenario', request) }
@@ -288,6 +289,7 @@ export class AppService {
   private toRuntimeCommand(operation: Operation, request: Record<string, unknown>): unknown {
     const pileCode = String(request.pileId)
     const gunCode = request.gunId === undefined ? undefined : String(request.gunId)
+    if (operation === 'setTwoWheelGear') return { pileCode, gunCode, command: 'set-two-wheel-gear', gear: request.gear }
     const commandMap: Partial<Record<Operation, string>> = { take: 'take', return: 'return', plug: 'plug', unplug: 'unplug', localStart: 'local-start', localStop: 'local-stop', emergencyStop: 'emergency-stop', reset: 'reset', clearFault: 'clear-fault', pileDisconnect: 'disconnect', pileRecover: 'recover', pileRestart: 'restart', startByCard: 'start', startByVin: 'start', deviceFault: 'fault', bmsReady: 'BMS_READY', bmsAbnormal: 'BMS_ABNORMAL' }
     const command = commandMap[operation]
     if (!command) throw new Error(`Operation ${operation} is not available`)

@@ -1,5 +1,8 @@
 .superpowers/
 .worktrees/
+/.codex-temp/
+/tmp/
+/data/
 node_modules/
 .pnpm-store/
 dist/

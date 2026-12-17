@@ -19,6 +19,7 @@ import {
   ElTooltip,
 } from "element-plus";
 
+import { MAX_CONFIGURED_PILES } from "../../../core/domain/pile-fields";
 import type { PilesStore } from "../stores/piles";
 
 const props = defineProps<{ store: PilesStore }>();
@@ -246,7 +247,8 @@ onBeforeUnmount(() => {
   <aside class="pile-sidebar" aria-label="充电桩列表">
     <div class="sidebar-heading">
       <div>
-        <strong>充电桩</strong><span>{{ store.piles.length }}/10</span>
+        <strong>充电桩</strong>
+        <span>{{ store.piles.length }}/{{ MAX_CONFIGURED_PILES }}</span>
       </div>
       <ElTooltip
         :content="store.createDisabledReason || '新建充电桩'"
@@ -264,8 +266,8 @@ onBeforeUnmount(() => {
       </ElTooltip>
     </div>
     <div class="summary" aria-label="连接状态汇总">
-      <span>已连接 {{ store.connectedCount }}/{{ store.piles.length }}</span>
-      <span>已登录 {{ store.loggedInCount }}/{{ store.piles.length }}</span>
+      <span>已连接 <strong>{{ store.connectedCount }}/{{ store.piles.length }}</strong></span>
+      <span>已登录 <strong>{{ store.loggedInCount }}/{{ store.piles.length }}</strong></span>
     </div>
     <ElInput
       v-model="query"
@@ -399,9 +401,10 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="pile-main"
+          :aria-current="pile.pileCode === store.selectedPileCode ? 'true' : undefined"
           @click="selectPile(pile.pileCode)"
         >
-          <strong>{{
+          <strong :title="pile.displayName || undefined">{{
             pile.displayName || `${familyLabel(pile.protocolFamily)}充电桩`
           }}</strong>
           <div class="pile-code-row">
@@ -468,9 +471,9 @@ onBeforeUnmount(() => {
   height: 100%;
   flex-direction: column;
   gap: 10px;
-  padding: 14px;
+  padding: 14px 12px 10px;
   border-right: 1px solid var(--color-border);
-  background: var(--color-surface);
+  background: var(--surface-muted);
 }
 .sidebar-heading,
 .sidebar-heading > div,
@@ -488,32 +491,49 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .sidebar-heading strong {
-  font-size: 15px;
+  color: var(--text-workspace);
+  font-size: 16px;
+}
+.sidebar-heading > div > span {
+  padding: 2px 6px;
+  border: 1px solid var(--border-quiet);
+  border-radius: 5px;
+  background: var(--color-surface);
+  font-variant-numeric: tabular-nums;
 }
 .sidebar-heading span,
 .summary,
 .sidebar-hint {
-  color: var(--color-muted);
+  color: var(--text-secondary);
   font-size: 12px;
 }
-.summary {
-  justify-content: space-between;
-  padding: 8px;
-  background: #f6f8fb;
-  border: 1px solid var(--color-border);
+.summary { gap: 5px; }
+.summary > span {
+  flex: 1;
+  padding: 6px 5px;
+  border: 1px solid var(--border-quiet);
   border-radius: 6px;
+  background: var(--color-surface);
+  font-size: 11px;
+  text-align: center;
 }
+.summary strong {
+  color: var(--text-workspace);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.pile-sidebar :deep(.el-input__wrapper) { min-height: 34px; border-radius: 7px; }
 .selection-toolbar {
   display: flex;
   min-height: 24px;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
   padding: 0 2px;
 }
 .selection-count {
-  color: var(--color-muted);
-  font-size: 12px;
+  color: var(--text-secondary);
+  font-size: 11px;
   white-space: nowrap;
 }
 .selection-actions {
@@ -522,32 +542,38 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 .selection-action {
+  min-height: 24px;
   padding: 2px 4px;
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: var(--color-primary);
-  font-size: 12px;
+  color: var(--accent-workspace);
+  font-size: 11px;
+  white-space: nowrap;
   cursor: pointer;
 }
 .selection-action:hover:not(:disabled) {
   background: #eaf2ff;
 }
 .selection-action:disabled {
-  color: #aab4c2;
+  color: #788899;
   cursor: not-allowed;
 }
 .sidebar-hint {
-  margin: 0 2px -2px;
+  margin: 0 2px;
+  font-size: 11px;
+  line-height: 1.45;
 }
 .pile-list {
   display: flex;
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  gap: 10px;
-  overflow: auto;
+  gap: 8px;
+  overflow-y: auto;
   padding: 2px 1px 6px;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 .pile-context-menu {
   position: fixed;
@@ -586,31 +612,21 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   box-sizing: border-box;
   width: 100%;
-  min-height: 114px;
-  padding: 10px 11px 11px;
+  padding: 8px 9px 9px;
   border: 1px solid var(--color-border);
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-text);
   text-align: left;
-  cursor: default;
-  box-shadow: 0 1px 2px rgb(15 23 42 / 5%);
-  transition:
-    border-color 0.15s,
-    background 0.15s,
-    box-shadow 0.15s;
+  transition: border-color 0.15s, background-color 0.15s;
+  container-type: inline-size;
 }
 .pile-row:hover {
-  border-color: #b8c8e4;
-  background: #fbfdff;
-  box-shadow: 0 2px 5px rgb(15 23 42 / 7%);
+  border-color: var(--accent-outline);
 }
 .pile-row.selected {
-  border-color: #79a7ed;
-  background: #f2f7ff;
-  box-shadow:
-    0 0 0 1px rgb(37 99 235 / 10%),
-    0 3px 8px rgb(37 99 235 / 8%);
+  border-color: var(--accent-outline);
+  background: var(--surface-selected);
 }
 .pile-row.selected::before {
   position: absolute;
@@ -619,7 +635,7 @@ onBeforeUnmount(() => {
   left: -1px;
   width: 3px;
   border-radius: 0 3px 3px 0;
-  background: var(--color-primary);
+  background: var(--accent-workspace);
   content: "";
 }
 .pile-row.drag-over {
@@ -629,18 +645,18 @@ onBeforeUnmount(() => {
 }
 .pile-card-topline {
   min-width: 0;
-  min-height: 24px;
+  min-height: 26px;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid #edf1f7;
+  gap: 2px 4px;
 }
 .pile-card-leading {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
+.pile-card-leading :deep(.el-checkbox) { height: 24px; margin: 0; }
 .drag-handle {
   display: flex;
   align-items: center;
@@ -652,7 +668,7 @@ onBeforeUnmount(() => {
   padding: 0;
   border: 0;
   background: transparent;
-  color: #9aa5b5;
+  color: #6d8197;
   cursor: grab;
 }
 .drag-handle:active {
@@ -665,49 +681,54 @@ onBeforeUnmount(() => {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 .pile-badge {
   display: inline-flex;
   align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 12px;
+  height: 21px;
+  padding: 0 5px;
+  border-radius: 5px;
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
 }
 .pile-badge.family {
-  color: #315fa8;
-  background: #e9f1ff;
+  color: var(--accent-workspace);
+  background: #e4edf9;
 }
 .pile-badge.mode {
-  color: #2e7d5b;
-  background: #e9f7ef;
+  color: #4e5f71;
+  background: #eaf0f4;
 }
 .row-actions {
   flex: 0 0 auto;
   margin-left: auto;
-  gap: 2px;
+  gap: 1px;
 }
 .row-actions :deep(.el-button) {
-  width: 26px;
+  width: 24px;
   height: 26px;
   margin: 0;
-  color: #7b8798;
+  color: var(--text-secondary);
 }
-.row-actions :deep(.el-button:hover) {
-  color: var(--color-primary);
-  background: #eaf2ff;
+.row-actions :deep(.el-button:hover:not(.is-disabled)) {
+  color: var(--accent-workspace);
+  background: #e4edf9;
+}
+.row-actions :deep(.el-button.is-disabled) { color: #8d9baa; }
+.pile-sidebar :is(.drag-handle, .pile-main, .selection-action):focus-visible {
+  outline: 2px solid var(--accent-workspace);
+  outline-offset: 1px;
 }
 .pile-main {
   width: 100%;
   min-width: 0;
   align-items: flex-start;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 8px;
+  gap: 3px;
+  margin-top: 6px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -718,6 +739,7 @@ onBeforeUnmount(() => {
 .pile-main strong {
   max-width: 100%;
   overflow: hidden;
+  color: var(--text-workspace);
   font-size: 13px;
   line-height: 18px;
   text-overflow: ellipsis;
@@ -738,26 +760,25 @@ onBeforeUnmount(() => {
 }
 .pile-code-row code {
   min-width: 0;
-  overflow: visible;
-  color: #334155;
+  color: var(--text-secondary);
   font-family: Consolas, "Microsoft YaHei", monospace;
-  font-size: 12px;
-  letter-spacing: 0.2px;
-  white-space: nowrap;
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .pile-card-divider {
   width: 100%;
-  margin: 5px 0 4px;
+  margin: 6px 0 4px;
   border: 0;
-  border-top: 1px solid #edf1f7;
+  border-top: 1px solid var(--border-quiet);
 }
 .pile-card-footer {
   display: flex;
   min-width: 0;
   width: 100%;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
-  color: var(--color-muted);
+  gap: 1px 6px;
+  color: var(--text-secondary);
   font-size: 11px;
   line-height: 18px;
   white-space: nowrap;
@@ -780,13 +801,13 @@ onBeforeUnmount(() => {
   content: "";
 }
 .pile-status.is-running {
-  color: var(--color-success);
+  color: var(--text-success);
 }
 .pile-status.is-stopped {
   color: #64748b;
 }
 .pile-status.is-transitioning {
-  color: var(--color-warning);
+  color: var(--text-warning);
 }
 .pile-connection {
   display: inline-flex;
@@ -798,9 +819,22 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 .pile-connection .is-positive {
-  color: #4c8a6b;
+  color: var(--text-success);
 }
 .connection-separator {
-  color: #b3bdca;
+  color: #6d8197;
+}
+@container (max-width: 186px) {
+  .pile-card-topline {
+    display: grid;
+    grid-template-columns: 20px 14px minmax(0, 1fr);
+    gap: 3px 4px;
+  }
+  .pile-card-leading { display: contents; }
+  .pile-badges { grid-area: 2 / 1 / 3 / -1; }
+  .row-actions { grid-area: 1 / 3; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pile-row { transition: none; }
 }
 </style>

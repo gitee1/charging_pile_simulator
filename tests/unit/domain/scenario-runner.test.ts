@@ -576,7 +576,7 @@ describe('ScenarioRunner', () => {
       { type: 'START_FAILURE', timing: 'IMMEDIATE' }, { type: 'START_FAILURE', timing: 'NEXT_STAGE' },
       { type: 'EMERGENCY_STOP' }, { type: 'BMS_TIMEOUT', durationMs: 2_000 },
       { type: 'CRC_CORRUPTION' }, { type: 'SPLIT_WRITE', parts: 2 }, { type: 'MERGE_FRAME' },
-      { type: 'OMIT_HEARTBEAT' }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10 },
+      { type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03 }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10 },
       { type: 'BILL_DELAY', delayMs: 10 }, { type: 'DUPLICATE_BILL' },
       { type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012' },
       { type: 'WRONG_STOP_REASON', value: 0x40 },
@@ -814,13 +814,15 @@ describe('TransportFaultAdapter', () => {
     expect(settled).toBe(2)
   })
 
-  it('omits a selected heartbeat and delays a platform response at the transport boundary', async () => {
+  it('omits a selected frame and delays a platform response at the transport boundary', async () => {
     vi.useFakeTimers()
     try {
       const writes: Buffer[] = []
       const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
       const valid = Buffer.from('6804000102030000', 'hex')
-      await adapter.send(valid, { ...activeContext, type: 0x03 }, { type: 'OMIT_HEARTBEAT' })
+      await adapter.send(valid, { ...activeContext, type: 0x03 }, {
+        type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03,
+      })
       expect(writes).toEqual([])
       const delayed = adapter.send(valid, { ...activeContext, role: 'RESPONSE' }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 500 })
       await vi.advanceTimersByTimeAsync(499)
@@ -858,7 +860,7 @@ describe('TransportFaultAdapter', () => {
     const writes: Buffer[] = []
     const adapter = new TransportFaultAdapter(async (chunk) => { writes.push(Buffer.from(chunk)) })
     const valid = Buffer.from('6804000102030000', 'hex')
-    await adapter.send(valid, activeContext, { type: 'OMIT_HEARTBEAT' })
+    await adapter.send(valid, activeContext, { type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03 })
     await adapter.send(valid, activeContext, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 10_000 })
     expect(writes).toEqual([valid, valid])
   })

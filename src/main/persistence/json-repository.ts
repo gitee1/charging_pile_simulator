@@ -291,6 +291,8 @@ export class JsonRepository<S extends z.ZodType> {
       if (json === undefined)
         throw new TypeError("schema 输出无法序列化为 JSON");
       serialized = `${json}\n`;
+      if (Buffer.byteLength(serialized, "utf8") > MAX_REPOSITORY_BYTES)
+        throw new RangeError("JSON 文件超过 5 MiB 限制");
     } catch (error) {
       return Promise.reject(this.#failure("序列化待保存数据", error));
     }

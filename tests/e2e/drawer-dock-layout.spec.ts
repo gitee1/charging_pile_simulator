@@ -43,7 +43,7 @@ test('keeps workbench drawers above the persistent protocol dock', async ({}, te
       await page.setViewportSize(viewport)
       await page.evaluate(() => { location.hash = '#/workbench' })
       await expect(page.locator('[data-view="workbench"]')).toBeVisible()
-      await page.getByRole('button', { name: /交流桩 10000000000888/ }).click()
+      await page.locator('.pile-main').filter({ hasText: config.pileCode }).click()
       await expect(page.locator('[data-testid="gun-grid"] .gun-panel')).toHaveCount(2)
 
       for (const drawer of [

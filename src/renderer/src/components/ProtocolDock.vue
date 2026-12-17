@@ -7,7 +7,7 @@ import { getLogsStore, type LogsStore } from '../stores/logs'
 const props = defineProps<{ store?: LogsStore }>()
 const store = props.store ?? getLogsStore()
 const toggle = () => store.paused ? store.resume() : (store.pause(), Promise.resolve(true))
-onMounted(() => { void store.startLive(); if (!store.entries.length) void store.refresh() })
+onMounted(() => { void store.startLive(); if (!store.dockEntry && !store.busy) void store.refresh() })
 onBeforeUnmount(() => { void store.stopLive() })
 </script>
 
@@ -42,5 +42,31 @@ onBeforeUnmount(() => { void store.stopLive() })
 </template>
 
 <style scoped>
-.protocol-dock{display:grid;width:100%;grid-template-columns:70px minmax(0,1fr) 36px 28px;align-items:center;gap:8px}.protocol-dock strong{font-size:11px}.protocol-dock a{display:grid;color:var(--color-muted);place-items:center}.protocol-dock :deep(.el-button){width:28px;height:28px}
+.protocol-dock {
+  display: grid;
+  width: 100%;
+  grid-template-columns: auto minmax(0, 1fr) 32px 32px;
+  align-items: center;
+  gap: 10px;
+}
+.protocol-dock strong {
+  padding-right: 12px;
+  border-right: 1px solid var(--color-border);
+  color: var(--text-workspace);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.protocol-dock a, .protocol-dock :deep(.el-button) {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+.protocol-dock a:hover, .protocol-dock :deep(.el-button:hover) {
+  background: var(--surface-selected);
+  color: var(--accent-workspace);
+}
+.protocol-dock a:focus-visible { outline: 2px solid var(--accent-workspace); }
 </style>

@@ -75,6 +75,7 @@ async function runPileAction(operation: PileOperation) {
         :pile-code="pile.pileCode"
         :pile-type="pile.pileType"
         :protocol-family="pile.protocolFamily"
+        :active-gear-power="pile.activeGearPower"
         :gun="gun"
         :store="store"
         :piles="piles"
@@ -89,5 +90,36 @@ async function runPileAction(operation: PileOperation) {
 </template>
 
 <style scoped>
-.gun-grid-shell{display:flex;min-width:0;flex-direction:column;gap:12px}.gun-toolbar,.gun-toolbar>div,.pile-actions{display:flex;align-items:center}.gun-toolbar{min-height:38px;justify-content:space-between;gap:12px}.gun-toolbar>div:first-child{gap:10px}.gun-toolbar h2{margin:0;font-size:16px;letter-spacing:0}.gun-toolbar span{color:var(--color-muted);font-size:12px}.pile-actions{gap:6px}.pile-actions :deep(.el-button){margin:0}.pile-actions :deep(svg){margin-right:4px}.stable-gun-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));align-items:start;gap:12px;min-width:0}.stable-gun-grid>*{min-width:0}
+.gun-grid-shell { display: flex; min-width: 0; flex-direction: column; gap: 14px; }
+.gun-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.gun-toolbar > div:first-child { display: grid; min-width: 0; gap: 4px; }
+.gun-toolbar h2 {
+  margin: 0;
+  color: var(--text-workspace);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.gun-toolbar span { color: var(--text-secondary); font-size: 12px; }
+.pile-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pile-actions :deep(.el-button) { min-height: 32px; margin: 0; padding-inline: 11px; border-radius: 7px; }
+.pile-actions :deep(svg) { margin-right: 4px; }
+.gun-grid-shell :deep(.el-alert) { --el-alert-title-font-size: 12px; --el-alert-padding: 8px 12px; }
+.gun-grid-shell :deep(.el-alert--success.is-light) { color: var(--text-success); background: var(--surface-success); }
+.gun-grid-shell :deep(.el-alert--error.is-light) { color: var(--text-danger); background: var(--surface-danger); }
+.stable-gun-grid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 346px), 1fr));
+  align-items: stretch;
+  gap: 14px;
+}
+.stable-gun-grid > * { min-width: 0; }
+.stable-gun-grid > :only-child { width: 100%; max-width: 720px; }
 </style>

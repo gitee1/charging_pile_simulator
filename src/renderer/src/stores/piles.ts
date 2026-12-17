@@ -1,7 +1,10 @@
 import { computed, reactive } from "vue";
 
-import type { PileInput } from "../../../core/domain/pile-fields";
-import type { ProtocolFamily } from "../../../core/domain/pile-fields";
+import {
+  MAX_CONFIGURED_PILES,
+  type PileInput,
+  type ProtocolFamily,
+} from "../../../core/domain/pile-fields";
 import type { PreloadApi } from "../../../preload/api";
 import type {
   Operation,
@@ -45,12 +48,14 @@ type SnapshotEnvelope = {
   value?: unknown;
 };
 
+const PILE_CAPACITY_MESSAGE = `最多可配置 ${MAX_CONFIGURED_PILES} 台充电桩`;
+
 const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   INVALID_REQUEST: "请求参数不正确，请检查后重试",
   NOT_FOUND: "未找到指定充电桩",
   CONFLICT: "桩号已存在，请确认是否替换",
   DUPLICATE: "桩号已存在，请确认是否替换",
-  CAPACITY_EXCEEDED: "最多可配置 10 台充电桩",
+  CAPACITY_EXCEEDED: PILE_CAPACITY_MESSAGE,
   INTERNAL_ERROR: "操作失败，请稍后重试",
 };
 
@@ -132,7 +137,6 @@ function operationError(code: string, message: string): string {
   if (code === "IMPORT_CONFIRMATION_REQUIRED")
     return "桩号已存在，请确认是否替换";
   if (/duplicate pile code/i.test(message)) return "桩号已存在，请确认是否替换";
-  if (/capacity is 10/i.test(message)) return "最多可配置 10 台充电桩";
   if (/only be (?:edited|deleted) while stopped/i.test(message))
     return "请先停止充电桩再执行此操作";
   if (/pile order must include every configured pile/i.test(message))
@@ -272,10 +276,14 @@ export function createPilesStore(
       () => state.piles.filter((pile) => pile.loggedIn).length,
     ),
     get createDisabledReason() {
-      return state.piles.length >= 10 ? "最多可配置 10 台充电桩" : "";
+      return state.piles.length >= MAX_CONFIGURED_PILES
+        ? PILE_CAPACITY_MESSAGE
+        : "";
     },
     get copyDisabledReason() {
-      return state.piles.length >= 10 ? "最多可配置 10 台充电桩，无法复制" : "";
+      return state.piles.length >= MAX_CONFIGURED_PILES
+        ? `${PILE_CAPACITY_MESSAGE}，无法复制`
+        : "";
     },
     get batchStartEligibleCount() {
       return state.selectedPileCodes.filter(

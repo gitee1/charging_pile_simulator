@@ -56,6 +56,11 @@ describe('scenario templates and controls', () => {
     const wrapper = mount(ScenarioView, { props: { store, initialScenario: scenario, target: { pileId: '12345678901234', gunId: '01', pileType: 'AC' } }, global: { plugins: [ElementPlus] } })
     await wrapper.find('[data-testid="scenario-save"]').trigger('click')
     expect((api.scenarioSave.mock.calls[0]![0] as { scenario: { bms: unknown } }).scenario.bms).toBeNull()
-    for (const value of ['当前阶段：AC_CHARGING', '下一阶段：AC_STOPPING', '下周期生效：功率、倍率', '下单生效：电池容量、初始 SOC']) expect(wrapper.text()).toContain(value)
+    expect(wrapper.findAll('.progress-band > div').map((item) => [item.get('dt').text(), item.get('dd').text()])).toEqual([
+      ['当前阶段', 'AC_CHARGING'],
+      ['下一阶段', 'AC_STOPPING'],
+      ['下周期生效', '功率、倍率'],
+      ['下单生效', '电池容量、初始 SOC'],
+    ])
   })
 })

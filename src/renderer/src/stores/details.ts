@@ -15,9 +15,16 @@ export interface BillingModelDraft {
   lossPercent: number; periods: number[]
 }
 export interface BillingPresetDraft { id: string; name: string; model: BillingModelDraft }
+export interface TwoWheelParametersDetail {
+  mode: number; volume: number; localCoinMinutes: number; localCardMinutes: number
+  cardFee: number; cardRefund: number; gearPower: readonly number[]; stageRatio: readonly number[]
+  fullStop: number; floatPower: number; floatSeconds: number; deductionSeconds: number; temperatureProtection: number
+}
 export interface InspectorDetails {
+  protocolFamily?: 'V16' | 'TWO_WHEEL'
   pileCode: string; gunCode?: string; localModelCode?: string; effectiveModelCode?: string
   billingModel?: BillingModelDraft
+  twoWheelParameters?: TwoWheelParametersDetail
   activeOrder?: { orderId: string; modelCode?: string; clockOffsetMs?: number; ratedPowerKw?: string }
   workAllowed?: boolean; ratedPowerPercent?: number; effectivePowerCapKw?: string; effectiveClock?: string
   balances: readonly { card: string; balanceCents: string; balanceYuan: string }[]
@@ -65,12 +72,33 @@ function normalizeBillingModel(value: unknown): BillingModelDraft | undefined {
   return { modelCode: text(model.modelCode), sharpElectricityRate: text(model.sharpElectricityRate), sharpServiceRate: text(model.sharpServiceRate), peakElectricityRate: text(model.peakElectricityRate), peakServiceRate: text(model.peakServiceRate), flatElectricityRate: text(model.flatElectricityRate), flatServiceRate: text(model.flatServiceRate), valleyElectricityRate: text(model.valleyElectricityRate), valleyServiceRate: text(model.valleyServiceRate), lossPercent: finite(model.lossPercent), periods: Array.isArray(model.periods) && model.periods.length === 48 ? model.periods.map((period) => finite(period)) : Array(48).fill(2) }
 }
 
+function normalizeTwoWheelParameters(value: unknown): TwoWheelParametersDetail | undefined {
+  const source = record(value)
+  const gearPower = source.gearPower
+  const stageRatio = source.stageRatio
+  if (!Array.isArray(gearPower) || gearPower.length < 5 || !Array.isArray(stageRatio) || stageRatio.length < 5) return undefined
+  const values = ['mode', 'volume', 'localCoinMinutes', 'localCardMinutes', 'cardFee', 'cardRefund', 'fullStop', 'floatPower', 'floatSeconds', 'deductionSeconds', 'temperatureProtection']
+  if (values.some((key) => !Number.isFinite(Number(source[key])))) return undefined
+  return {
+    mode: finite(source.mode), volume: finite(source.volume), localCoinMinutes: finite(source.localCoinMinutes), localCardMinutes: finite(source.localCardMinutes),
+    cardFee: finite(source.cardFee), cardRefund: finite(source.cardRefund), gearPower: gearPower.slice(0, 5).map((power) => finite(power)),
+    stageRatio: stageRatio.slice(0, 5).map((ratio) => finite(ratio)), fullStop: finite(source.fullStop), floatPower: finite(source.floatPower),
+    floatSeconds: finite(source.floatSeconds), deductionSeconds: finite(source.deductionSeconds), temperatureProtection: finite(source.temperatureProtection),
+  }
+}
+
 function normalizeInspector(value: unknown): InspectorDetails {
   const source = record(value); const order = record(source.activeOrder)
-  const billingModel = normalizeBillingModel(source.billingModel ?? source.effectiveBillingModel)
+  const protocolFamily = source.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : source.protocolFamily === 'V16' ? 'V16' : undefined
+  // The automotive billing query has a fallback model even for an unstarted two-wheel pile.
+  // Prefer the selected pile's configured C3 values until the running runtime reports its live ones.
+  const twoWheelParameters = protocolFamily === 'TWO_WHEEL'
+    ? normalizeTwoWheelParameters(source.twoWheelParameters ?? source)
+    : undefined
+  const billingModel = protocolFamily === 'TWO_WHEEL' ? undefined : normalizeBillingModel(source.billingModel ?? source.effectiveBillingModel)
   const balances = Array.isArray(source.balances) ? source.balances.map((entry) => { const item = record(entry); const cents = text(item.balanceCents ?? item.balance); return { card: text(item.card ?? item.physicalCardHex), balanceCents: cents, balanceYuan: yuan(cents) } }) : []
   const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => { const item = record(entry); return { at: readableTime(item.at ?? item.receivedAt), summary: text(item.summary ?? item.kind) } })
-  return { pileCode: text(source.pileCode), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}), ...(billingModel ? { billingModel } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
+  return { pileCode: text(source.pileCode), ...(protocolFamily ? { protocolFamily } : {}), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(protocolFamily === 'TWO_WHEEL' ? {} : { ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}) }), ...(billingModel ? { billingModel } : {}), ...(twoWheelParameters ? { twoWheelParameters } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
 }
 
 function normalizeOrder(value: unknown): OrderDetails {
@@ -104,7 +132,7 @@ export function createDetailsStore(api: DetailsApi = rendererApi()) {
     async updatePreset(presetId: string, preset: BillingPresetDraft) { const payload = normalizePreset(preset); const value = await call('billingPresetUpdate', { presetId, preset: payload as unknown as Record<string, unknown> }); if (value !== null) state.presets = state.presets.map((item) => item.id === presetId ? normalizePreset(value) : item); return value !== null },
     async deletePreset(presetId: string) { const value = await call('billingPresetDelete', { presetId }); if (value !== null) state.presets = state.presets.filter(({ id }) => id !== presetId); return value !== null },
     async importPresets(format: 'json' | 'csv') { const value = await call('billingPresetImport', { kind: 'billing-presets', format }); if (value !== null) state.presets = list(value).map(normalizePreset); return value !== null },
-    async loadInspector(pileId: string) { const generation = ++inspectorLoadGeneration; const [billing, platform] = await Promise.all([call('effectiveBillingQuery', { pileId }), call('platformQuery', { pileId })]); if (generation === inspectorLoadGeneration) state.inspector = normalizeInspector({ pileCode: pileId, ...record(billing), ...record(platform) }); return billing !== null && platform !== null },
+    async loadInspector(pileId: string, pileConfig?: unknown) { const generation = ++inspectorLoadGeneration; const [billing, platform] = await Promise.all([call('effectiveBillingQuery', { pileId }), call('platformQuery', { pileId })]); if (generation === inspectorLoadGeneration) state.inspector = normalizeInspector({ pileCode: pileId, ...record(pileConfig), ...record(billing), ...record(platform), protocolFamily: text(record(platform).protocolFamily, text(record(billing).protocolFamily, text(record(pileConfig).protocolFamily))) }); return billing !== null && platform !== null },
     async loadOrders() { const value = await call('orderList', { pageSize: 100 }); if (value !== null) state.orders = list(value).map(normalizeOrder); return value !== null },
     async loadOrder(orderId: string) { const value = await call('orderQuery', { orderId }); if (value !== null) { const order = normalizeOrder(value); state.orders = [order, ...state.orders.filter((item) => item.orderId !== order.orderId)] } return value !== null },
     canResend(order: OrderDetails) { return order.status !== 'active' && order.status !== 'confirmed' },

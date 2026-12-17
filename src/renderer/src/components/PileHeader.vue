@@ -4,14 +4,17 @@ import { ElButton, ElButtonGroup, ElTooltip } from 'element-plus'
 
 import type { PilesStore } from '../stores/piles'
 
-defineProps<{ store: PilesStore }>()
+withDefaults(defineProps<{ store: PilesStore; title?: string; description?: string }>(), {
+  title: '充电桩操作台',
+  description: '配置、连接与运行控制',
+})
 const emit = defineEmits<{ create: []; import: [format: 'json' | 'csv']; export: [] }>()
 </script>
 
 <template>
   <header class="pile-header">
     <div class="title">
-      <h1>充电桩操作台</h1><span>配置、连接与运行控制</span>
+      <h1>{{ title }}</h1><span>{{ description }}</span>
     </div>
     <div class="header-actions">
       <ElButton
@@ -64,5 +67,29 @@ const emit = defineEmits<{ create: []; import: [format: 'json' | 'csv']; export:
 </template>
 
 <style scoped>
-.pile-header{display:flex;min-height:58px;align-items:center;justify-content:space-between;gap:16px;padding:10px 16px;border-bottom:1px solid var(--color-border);background:var(--color-surface)}.title{display:flex;align-items:baseline;gap:10px}.title h1{margin:0;font-size:18px;letter-spacing:0}.title span{color:var(--color-muted);font-size:12px}.header-actions{display:flex;align-items:center;gap:8px;white-space:nowrap}.header-actions :deep(.el-button svg){margin-right:5px}.header-actions :deep(.el-button[aria-label="导出配置"] svg){margin-right:0}
+.pile-header {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 15px clamp(14px, 1.35vw, 26px);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+.title { display: grid; gap: 3px; }
+.title h1 { margin: 0; color: var(--text-workspace); font-size: 22px; line-height: 1.25; }
+.title span { color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.header-actions :deep(.el-button) { min-height: 34px; }
+.header-actions :deep(.el-button:not(.el-button-group .el-button)) { border-radius: 7px; }
+.header-actions :deep(.el-button--primary) {
+  --el-button-bg-color: var(--accent-workspace);
+  --el-button-border-color: var(--accent-workspace);
+  --el-button-hover-bg-color: #204e9e;
+  --el-button-hover-border-color: #204e9e;
+}
+.header-actions :deep(.el-button svg) { margin-right: 5px; }
+.header-actions :deep(.el-button[aria-label="导出配置"] svg) { margin-right: 0; }
 </style>

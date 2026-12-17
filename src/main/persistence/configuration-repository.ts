@@ -4,12 +4,13 @@ import path from 'node:path'
 import { z } from 'zod'
 
 import { pileConfigSchema, pileListSchema, type PileConfig, type PileInput } from '../../core/domain/models'
+import { MAX_CONFIGURED_PILES } from '../../core/domain/pile-fields'
 import { JsonRepository } from './json-repository'
 
 const storageKeySchema = z.string().regex(/^[A-Za-z0-9-]+$/)
 const documentSchema = z.object({
   schemaVersion: z.literal(1),
-  piles: pileListSchema.max(10),
+  piles: pileListSchema,
   orderStorageKeys: z.record(z.string(), storageKeySchema).optional(),
 }).strict()
 const queues = new Map<string, Promise<unknown>>()
@@ -17,6 +18,14 @@ const identityFields = new Set<string>([
   'pileCode', 'pileType', 'protocolFamily', 'gunCount', 'protocolVersion',
   'portCount', 'moduleId', 'hardwareVersion', 'softwareId', 'softwareVersion', 'signal',
 ])
+
+class PileConfigurationCapacityError extends RangeError {
+  readonly code = 'CAPACITY_EXCEEDED'
+
+  constructor() {
+    super(`最多可配置 ${MAX_CONFIGURED_PILES} 台充电桩`)
+  }
+}
 
 export interface ConfigurationRepositoryOptions {
   readonly dataRoot: string
@@ -80,7 +89,7 @@ export class ConfigurationRepository {
     return this.mutate(async (piles, orderStorageKeys) => {
       const pile = pileConfigSchema.parse(input)
       if (piles.some((candidate) => candidate.pileCode === pile.pileCode)) throw new Error(`Duplicate pile code: ${pile.pileCode}`)
-      if (piles.length >= 10) throw new RangeError('Pile configuration capacity is 10')
+      if (piles.length >= MAX_CONFIGURED_PILES) throw new PileConfigurationCapacityError()
       piles.push(pile)
       orderStorageKeys[pile.pileCode] = randomUUID()
       return pile
@@ -91,7 +100,7 @@ export class ConfigurationRepository {
     return this.mutate(async (piles, orderStorageKeys) => {
       const source = piles.find((candidate) => candidate.pileCode === sourcePileCode)
       if (!source) throw new Error(`Pile not found: ${sourcePileCode}`)
-      if (piles.length >= 10) throw new RangeError('Pile configuration capacity is 10')
+      if (piles.length >= MAX_CONFIGURED_PILES) throw new PileConfigurationCapacityError()
       const pileCode = typeof input === 'string' ? input : input.pileCode
       if (!pileCode) throw new TypeError('Copy requires a new pileCode')
       const copy = pileConfigSchema.parse({ ...source, pileCode })
@@ -134,7 +143,7 @@ export class ConfigurationRepository {
 
   replaceAll(input: readonly PileInput[]): Promise<readonly PileConfig[]> {
     return this.enqueue(async () => {
-      const validated = pileListSchema.max(10).parse(input)
+      const validated = pileListSchema.parse(input)
       const current = await this.load()
       const available = new Map(current.piles.map((pile) => [pile.pileCode, pile]))
       const storageKeys = Object.fromEntries(current.piles.map((pile) => [

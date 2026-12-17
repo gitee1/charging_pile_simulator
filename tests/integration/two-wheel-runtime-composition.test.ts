@@ -7,8 +7,11 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
 import { SessionLog } from '../../src/main/persistence/session-log'
+import { registerIpcHandlers } from '../../src/main/ipc/register-handlers'
 import { TwoWheelRuntime } from '../../src/main/runtime/two-wheel-runtime'
+import { createAppService } from '../../src/main/services/app-service'
 import { DesktopRuntimeComposition } from '../../src/main/services/desktop-runtime-composition'
+import { createPreloadApi } from '../../src/preload/api'
 import {
   TwoWheelCommand,
   twoWheelLoginCodec,
@@ -17,8 +20,13 @@ import {
   twoWheelHeartbeatResponseCodec,
   twoWheelLocalStartCodec,
   twoWheelLocalStartResponseCodec,
+  twoWheelRemoteStartCodec,
+  twoWheelRemoteStartResponseCodec,
+  twoWheelRemoteStopCodec,
+  twoWheelRemoteStopResponseCodec,
   twoWheelSettlementCodec,
   twoWheelSettlementResponseCodec,
+  twoWheelStageReportCodec,
 } from '../../src/core/protocol/two-wheel-messages'
 import { encodeTwoWheelFrame, type DecodedTwoWheelFrame } from '../../src/core/protocol/two-wheel-frame'
 import { TwoWheelStreamDecoder } from '../../src/core/protocol/two-wheel-stream-decoder'
@@ -91,6 +99,12 @@ class FakeTwoWheelPlatform {
     return address.port
   }
 
+  send(command: number, data: Buffer, sessionId: Buffer): void {
+    const [socket] = this.sockets
+    if (!socket) throw new Error('No connected two-wheel runtime')
+    socket.write(encodeTwoWheelFrame({ command, sessionId, data }))
+  }
+
   async waitForCommand(command: number, timeoutMs = 1_000): Promise<DecodedTwoWheelFrame> {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
@@ -108,35 +122,40 @@ class FakeTwoWheelPlatform {
   }
 }
 
+async function createFixture(portCount: number) {
+  const root = await mkdtemp(path.join(tmpdir(), 'ykc-two-wheel-composition-'))
+  const platform = new FakeTwoWheelPlatform()
+  const port = await platform.listen()
+  const repository = new ConfigurationRepository({ dataRoot: root })
+  const pileCode = '1000000000000001'
+  await repository.create({
+    pileCode,
+    pileType: 'AC',
+    protocolFamily: 'TWO_WHEEL',
+    portCount,
+    protocolVersion: 58,
+    networkType: 'SIM',
+    simNumber: '13800138000000000000',
+    carrier: 'OTHER',
+    host: '127.0.0.1',
+    port,
+    loginTimeout: 10,
+    heartbeatInterval: 10,
+    reconnectDelays: [1, 2, 5],
+    moduleId: '6543210987654321',
+    hardwareVersion: 'SH10HA01',
+    softwareId: 'SIM10000',
+    softwareVersion: 100,
+    signal: 31,
+  })
+  const sessionLog = await SessionLog.open({ dataRoot: root })
+  const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog })
+  return { root, platform, pileCode, sessionLog, composition }
+}
+
 describe('two-wheel desktop runtime composition', () => {
   it('creates an independent two-wheel runtime and drives local charging over TCP', async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'ykc-two-wheel-composition-'))
-    const platform = new FakeTwoWheelPlatform()
-    const port = await platform.listen()
-    const repository = new ConfigurationRepository({ dataRoot: root })
-    const pileCode = '1000000000000001'
-    await repository.create({
-      pileCode,
-      pileType: 'AC',
-      protocolFamily: 'TWO_WHEEL',
-      portCount: 2,
-      protocolVersion: 58,
-      networkType: 'SIM',
-      simNumber: '13800138000000000000',
-      carrier: 'OTHER',
-      host: '127.0.0.1',
-      port,
-      loginTimeout: 10,
-      heartbeatInterval: 10,
-      reconnectDelays: [1, 2, 5],
-      moduleId: '6543210987654321',
-      hardwareVersion: 'SH10HA01',
-      softwareId: 'SIM10000',
-      softwareVersion: 100,
-      signal: 31,
-    })
-    const sessionLog = await SessionLog.open({ dataRoot: root })
-    const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog })
+    const { platform, pileCode, sessionLog, composition } = await createFixture(2)
     try {
       await composition.batchStart({ pileIds: [pileCode] })
       const loginFrame = await platform.waitForCommand(TwoWheelCommand.LOGIN_REQUEST)
@@ -182,6 +201,64 @@ describe('two-wheel desktop runtime composition', () => {
     } finally {
       await composition.close()
       await sessionLog.close()
+      await platform.close()
+    }
+  })
+
+  it('switches only the remotely started port over IPC and reports the correct port through settlement', async () => {
+    const { root, platform, pileCode, sessionLog, composition } = await createFixture(3)
+    const service = await createAppService({ dataRoot: root, sessionLog, runtimeCommandService: composition.commandService })
+    const handlers = new Map<string, (event: unknown, request: unknown) => unknown>()
+    const dispose = registerIpcHandlers({ handle: (channel, handler) => handlers.set(channel, handler), removeHandler: (channel) => handlers.delete(channel) }, service)
+    const api = createPreloadApi({ invoke: async (channel, request) => handlers.get(channel)?.({}, request) })
+    try {
+      await composition.batchStart({ pileIds: [pileCode] })
+      const startSession = Buffer.from('010203040506', 'hex')
+      const stopSession = Buffer.from('0a0b0c0d0e0f', 'hex')
+      const orderNo = '2026121016320443'
+      platform.send(TwoWheelCommand.REMOTE_START, twoWheelRemoteStartCodec.encode({ portNo: 3, orderNo, chargeType: 0, consumptionType: 2, durationOrEnergy: 60, cardNo: 0, cardBalance: 0 }), startSession)
+      const start = await platform.waitForCommand(TwoWheelCommand.REMOTE_START_RESPONSE)
+      expect(start.sessionId).toEqual(startSession)
+      expect(twoWheelRemoteStartResponseCodec.decode(start.data)).toEqual({ controlType: 0, portNo: 3 })
+      expect(await composition.snapshot()).toMatchObject({ piles: [{ guns: [
+        { portNo: 1, phase: 'idle' }, { portNo: 2, phase: 'idle' }, { portNo: 3, phase: 'charging' },
+      ] }] })
+
+      await expect(api.setTwoWheelGear({ pileId: pileCode, gunId: '01', gear: 5 })).resolves.toMatchObject({ ok: true, value: { accepted: false } })
+      await expect(api.setTwoWheelGear({ pileId: pileCode, gunId: '03', gear: 5 })).resolves.toMatchObject({ ok: true, value: { accepted: true } })
+      const stage = await platform.waitForCommand(TwoWheelCommand.STAGE_REPORT)
+      expect(twoWheelStageReportCodec.decode(stage.data)).toMatchObject({ portNo: 3, currentGear: 1, nextGear: 5, stagePower: 5000 })
+      expect(await composition.snapshot()).toMatchObject({ piles: [{ activeGearPower: [1000, 2000, 3000, 4000, 5000], guns: [
+        { portNo: 1, phase: 'idle', gear: 1, instantaneousPower: 0 },
+        { portNo: 2, phase: 'idle', gear: 1, instantaneousPower: 0 },
+        { portNo: 3, phase: 'charging', gear: 5, instantaneousPower: 5000, orderNo },
+      ] }] })
+
+      platform.send(TwoWheelCommand.REMOTE_STOP, twoWheelRemoteStopCodec.encode({ portNo: 3 }), stopSession)
+      const stop = await platform.waitForCommand(TwoWheelCommand.REMOTE_STOP_RESPONSE)
+      const settlement = await platform.waitForCommand(TwoWheelCommand.SETTLEMENT)
+      expect(stop.sessionId).toEqual(stopSession)
+      expect(twoWheelRemoteStopResponseCodec.decode(stop.data)).toEqual({ controlType: 10, portNo: 3 })
+      expect(twoWheelSettlementCodec.decode(settlement.data)).toMatchObject({ portNo: 3, orderNo, stopReason: 7, gear: 5, endPower: 5000 })
+
+      const portFrames = [
+        [TwoWheelCommand.REMOTE_START, 'IN'], [TwoWheelCommand.REMOTE_START_RESPONSE, 'OUT'],
+        [TwoWheelCommand.STAGE_REPORT, 'OUT'],
+        [TwoWheelCommand.REMOTE_STOP, 'IN'], [TwoWheelCommand.REMOTE_STOP_RESPONSE, 'OUT'],
+        [TwoWheelCommand.SETTLEMENT, 'OUT'], [TwoWheelCommand.SETTLEMENT_RESPONSE, 'IN'],
+      ] as const
+      await vi.waitFor(async () => {
+        expect(await sessionLog.readLines('frames')).toEqual(expect.arrayContaining(portFrames.map(([type, direction]) => (
+          expect.objectContaining({ pileId: pileCode, gunId: '03', type, direction })
+        ))))
+        expect(await composition.snapshot()).toMatchObject({ piles: [{ guns: [
+          { portNo: 1, phase: 'idle' }, { portNo: 2, phase: 'idle' }, { portNo: 3, phase: 'idle' },
+        ] }] })
+      })
+    } finally {
+      dispose()
+      await composition.close()
+      await service.close()
       await platform.close()
     }
   })

@@ -112,7 +112,42 @@ const splitWriteFaultSchema = z.object({
   parts: z.number().int().min(2).max(64),
 }).strict()
 const mergeFrameFaultSchema = z.object({ type: z.literal('MERGE_FRAME') }).strict()
-const omitHeartbeatFaultSchema = z.object({ type: z.literal('OMIT_HEARTBEAT') }).strict()
+export const TRANSPORT_WRITE_ROLES = ['ACTIVE', 'RESPONSE'] as const
+export type TransportWriteRole = typeof TRANSPORT_WRITE_ROLES[number]
+
+export const OMIT_FRAME_TARGETS: readonly {
+  readonly role: TransportWriteRole
+  readonly messageType: number
+  readonly label: string
+  readonly pileTypes?: readonly ('AC' | 'DC')[]
+}[] = [
+  { role: 'ACTIVE', messageType: 0x03, label: '心跳请求' },
+  { role: 'ACTIVE', messageType: 0x05, label: '计费模型校验请求' },
+  { role: 'ACTIVE', messageType: 0x09, label: '计费模型请求' },
+  { role: 'ACTIVE', messageType: 0x13, label: '实时数据上报' },
+  { role: 'RESPONSE', messageType: 0x13, label: '实时数据应答' },
+  { role: 'ACTIVE', messageType: 0x15, label: 'BMS 握手', pileTypes: ['DC'] },
+  { role: 'ACTIVE', messageType: 0x17, label: 'BMS 参数', pileTypes: ['DC'] },
+  { role: 'ACTIVE', messageType: 0x19, label: 'BMS 充电结束', pileTypes: ['DC'] },
+  { role: 'ACTIVE', messageType: 0x21, label: '充电机停止' },
+  { role: 'ACTIVE', messageType: 0x23, label: 'BMS 需求', pileTypes: ['DC'] },
+  { role: 'ACTIVE', messageType: 0x25, label: 'BMS 信息', pileTypes: ['DC'] },
+  { role: 'ACTIVE', messageType: 0x31, label: '桩启动请求' },
+  { role: 'ACTIVE', messageType: 0x3b, label: '交易记录' },
+  { role: 'ACTIVE', messageType: 0x01, label: '登录请求' },
+  { role: 'RESPONSE', messageType: 0x33, label: '远程启动应答' },
+  { role: 'RESPONSE', messageType: 0x35, label: '远程停止应答' },
+  { role: 'RESPONSE', messageType: 0x41, label: '余额变更应答' },
+  { role: 'RESPONSE', messageType: 0x51, label: '工作参数应答' },
+  { role: 'RESPONSE', messageType: 0x55, label: '时间设置应答' },
+  { role: 'RESPONSE', messageType: 0x57, label: '计费模型设置应答' },
+]
+
+const omitFrameFaultSchema = z.object({
+  type: z.literal('OMIT_FRAME'),
+  role: z.enum(TRANSPORT_WRITE_ROLES),
+  messageType: z.number().int().min(1).max(0xff),
+}).strict()
 const platformResponseDelayFaultSchema = z.object({
   type: z.literal('PLATFORM_RESPONSE_DELAY'),
   delayMs: boundedInteger(300_000),
@@ -122,15 +157,21 @@ const transportFaultSchemas = [
   crcCorruptionFaultSchema,
   splitWriteFaultSchema,
   mergeFrameFaultSchema,
-  omitHeartbeatFaultSchema,
+  omitFrameFaultSchema,
   platformResponseDelayFaultSchema,
 ] as const
 
-export const transportFaultSchema = z.discriminatedUnion('type', transportFaultSchemas)
+const transportFaultUnion = z.discriminatedUnion('type', transportFaultSchemas)
+export const transportFaultSchema = transportFaultUnion.superRefine((fault, context) => {
+  if (fault.type === 'OMIT_FRAME' && !OMIT_FRAME_TARGETS.some((target) =>
+    target.role === fault.role && target.messageType === fault.messageType)) {
+    context.addIssue({ code: 'custom', path: ['messageType'], message: 'Unsupported outbound frame target' })
+  }
+})
 export type TransportFault = z.infer<typeof transportFaultSchema>
 export const TRANSPORT_FAULT_TYPES = transportFaultSchemas.map((schema) => schema.shape.type.value) as readonly TransportFault['type'][]
 
-export const scenarioFaultSchema = z.discriminatedUnion('type', [
+const scenarioFaultUnion = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('START_FAILURE'),
     timing: z.enum(['IMMEDIATE', 'NEXT_STAGE']),
@@ -145,7 +186,7 @@ export const scenarioFaultSchema = z.discriminatedUnion('type', [
   crcCorruptionFaultSchema,
   splitWriteFaultSchema,
   mergeFrameFaultSchema,
-  omitHeartbeatFaultSchema,
+  omitFrameFaultSchema,
   platformResponseDelayFaultSchema,
   z.object({ type: z.literal('BILL_DELAY'), delayMs: boundedInteger(86_400_000) }).strict(),
   z.object({ type: z.literal('DUPLICATE_BILL') }).strict(),
@@ -158,6 +199,12 @@ export const scenarioFaultSchema = z.discriminatedUnion('type', [
     buckets: periodBucketsSchema.optional(),
   }).strict(),
 ])
+export const scenarioFaultSchema = scenarioFaultUnion.superRefine((fault, context) => {
+  if (fault.type === 'OMIT_FRAME' && !OMIT_FRAME_TARGETS.some((target) =>
+    target.role === fault.role && target.messageType === fault.messageType)) {
+    context.addIssue({ code: 'custom', path: ['messageType'], message: 'Unsupported outbound frame target' })
+  }
+})
 
 const scenarioTargetSchema = z.object({
   pileId: z.string().refine((value) => value.trim().length > 0, 'Pile ID must not be blank'),
@@ -174,6 +221,13 @@ export const injectFaultCommandSchema = z.object({
   scope: scenarioScopeSchema,
   fault: scenarioFaultSchema,
 }).strict().superRefine(({ scope, fault }, context) => {
+  if (fault.type === 'OMIT_FRAME') {
+    const target = OMIT_FRAME_TARGETS.find((candidate) =>
+      candidate.role === fault.role && candidate.messageType === fault.messageType)
+    if (target?.pileTypes && !target.pileTypes.some((pileType) => pileType === scope.target.pileType)) {
+      context.addIssue({ code: 'custom', path: ['fault'], message: 'Frame target is unavailable for this pile type' })
+    }
+  }
   if (scope.target.pileType !== 'AC') return
   const isBmsFault = fault.type === 'BMS_TIMEOUT' ||
     (fault.type === 'CHARGING_ABORT' && bmsFaultReasons.has(fault.reason)) ||

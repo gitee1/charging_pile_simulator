@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import { isScenarioSpeed } from "./scenario-speed";
-import { PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS } from "./pile-fields";
+import { MAX_CONFIGURED_PILES, PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS } from "./pile-fields";
 import { isHttpQrCodeLink } from "../../shared/qr-code";
 export { PILE_DEFAULTS, PILE_FIELD_DESCRIPTORS, TWO_WHEEL_FIELD_DESCRIPTORS, createDefaultPileConfig, createDefaultTwoWheelPileConfig, type PileBaseDefaults, type PileFieldDescriptor, type PileFieldKey, type ProtocolFamily, type V16PileInput, type TwoWheelPileInput } from "./pile-fields";
 
@@ -37,7 +37,7 @@ export class ConfigurationImportError extends Error {
 
 export const MAX_CONFIGURATION_BYTES = 5 * 1024 * 1024;
 export const MAX_CSV_BYTES = 5 * 1024 * 1024;
-const MAX_CSV_ROWS = 1001;
+const MAX_CSV_ROWS = MAX_CONFIGURED_PILES + 1;
 const MAX_CSV_CELL_BYTES = 64 * 1024;
 const MAX_CONFIGURATION_ITEMS = 1000;
 
@@ -170,7 +170,7 @@ export const pileConfigSchema = pileInputSchema;
 
 export const pileListSchema = z
   .array(pileConfigSchema)
-  .max(MAX_CONFIGURATION_ITEMS)
+  .max(MAX_CONFIGURED_PILES)
   .superRefine((piles, context) => {
     const seen = new Set<string>();
     piles.forEach((pile, index) => {
@@ -408,7 +408,7 @@ export const rateSettingSchema = z
 export const configurationSchema = z
   .object({
     schemaVersion: z.literal(1),
-    piles: pileListSchema.max(MAX_CONFIGURATION_ITEMS),
+    piles: pileListSchema,
     scenarios: z.array(scenarioSchema).max(MAX_CONFIGURATION_ITEMS),
     rateSettings: z.array(rateSettingSchema).max(MAX_CONFIGURATION_ITEMS),
   })
@@ -506,7 +506,7 @@ function parseCsv(text: string): string[][] {
     if (row.length === 1 && row[0] === "") error("不允许空记录");
     if (rows.length + 1 > MAX_CSV_ROWS)
       throw new CsvFormatError(
-        "CSV 最多包含 1 行表头和 1000 行数据",
+        `CSV 最多包含 1 行表头和 ${MAX_CONFIGURED_PILES} 行数据`,
         rows.length + 1,
         1,
       );

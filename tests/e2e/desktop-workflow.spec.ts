@@ -194,7 +194,7 @@ test('queries protocol logs emitted by a real desktop pile runtime', async ({ ap
   })
 })
 
-test('settles, confirms, filters and exports a non-zero remotely started order', async ({ appPage, electronApp, dataRoot, platform }) => {
+test('settles, confirms, filters and exports a non-zero remotely started order', async ({ appPage, electronApp, dataRoot, platform }, testInfo) => {
   const pileCode = createPileCode('10000000000005')
   const gunCode = createGunCode('01')
   const config = pile(pileCode, 'AC', platform.port)
@@ -296,6 +296,21 @@ test('settles, confirms, filters and exports a non-zero remotely started order',
   const bill = transactionRecordCodec.decode(billFrame.body)
   expect(bill.totalEnergyTenThousandths).toBeGreaterThan(0n)
 
+  await appPage.setViewportSize({ width: 960, height: 640 })
+  await appPage.getByRole('link', { name: '订单中心', exact: true }).click()
+  const orderRow = appPage.locator(`[data-order-id="${orderId}"]`)
+  const table = appPage.getByRole('table', { name: '订单记录' })
+  const search = appPage.getByRole('search', { name: '查询订单' })
+  await expect(orderRow.getByRole('rowheader')).toHaveText(orderId)
+  await expect(orderRow.getByText('待确认')).toBeVisible()
+  await expect(orderRow.getByRole('button', { name: '补传' })).toBeEnabled()
+  const hasHorizontalOverflow = await table.evaluate((element) => {
+    const scrollArea = element.parentElement!
+    const cell = element.querySelector<HTMLElement>('tbody th')!
+    return scrollArea.scrollWidth > scrollArea.clientWidth + 1 || cell.scrollWidth > cell.clientWidth + 1
+  })
+  expect(hasHorizontalOverflow).toBe(false)
+
   const billsBeforeResend = platform.server.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD).length
   const resent = await appPage.evaluate(async (id) => window.ykc.manualResend({ orderId: id }), orderId)
   expect(resent.ok && (resent.value as { accepted?: boolean }).accepted, JSON.stringify(resent)).toBe(true)
@@ -306,6 +321,11 @@ test('settles, confirms, filters and exports a non-zero remotely started order',
     const order = await window.ykc.orderQuery({ orderId: id })
     return order.ok ? (order.value as { status?: string }).status : `error:${order.error.code}`
   }, orderId), { timeout: 5_000 }).toBe('confirmed')
+  await search.getByRole('textbox', { name: '订单号' }).fill(orderId)
+  await search.getByRole('textbox', { name: '订单号' }).press('Enter')
+  await expect(orderRow.getByText('已确认')).toBeVisible()
+  await expect(orderRow.getByRole('button', { name: '补传' })).toBeDisabled()
+  await appPage.screenshot({ path: testInfo.outputPath('orders-with-record-960x640.png') })
   const ineligible = await appPage.evaluate(async (id) => window.ykc.manualResend({ orderId: id }), orderId)
   expect(ineligible).toMatchObject({ ok: false, error: { code: 'ORDER_NOT_RESENDABLE' } })
 

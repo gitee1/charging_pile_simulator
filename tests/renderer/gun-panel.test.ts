@@ -1,5 +1,5 @@
-import { mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus, { ElDropdown, ElDropdownItem } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 
 import GunGrid from '../../src/renderer/src/components/GunGrid.vue'
@@ -7,7 +7,7 @@ import GunPanel from '../../src/renderer/src/components/GunPanel.vue'
 import { createDrawersStore } from '../../src/renderer/src/stores/drawers'
 import { createGunsStore } from '../../src/renderer/src/stores/guns'
 
-const success = (operation: string, value: unknown) => ({ contractVersion: 'v1', operation, ok: true as const, value })
+const success = (operation: string, value: unknown) => ({ contractVersion: 'v1' as const, operation, ok: true as const, value })
 const baseGun = {
   gunCode: '01', phase: 'charging', orderStatus: 'active', atHome: false, pluggedIn: true, startSource: 'remote',
   transactionId: '12345678901234567890123456789012', voltageV: '750.0', currentA: '120.0', powerKw: '90.000',
@@ -60,6 +60,7 @@ describe('gun operation panels', () => {
     expect(wrapper.text()).toContain('急停中')
     expect(wrapper.text()).toContain('平台远程启动')
     expect(wrapper.find('[aria-label="平台远程启动"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="切换功率档位"]').exists()).toBe(false)
     const take = wrapper.find('[aria-label="取枪"]')
     expect(take.attributes('disabled')).toBeDefined()
     expect(take.attributes('title')).toBe('主进程：充电枪已经取出')
@@ -108,6 +109,41 @@ describe('gun operation panels', () => {
     expect(wrapper.find('[data-metric="soc"]').exists()).toBe(false)
   })
 
+  it('switches the charging port to a configured gear and displays the confirmed power', async () => {
+    const pileCode = '1234567890123456'
+    const twoWheelSnapshot = (revision: number, gear: number, instantaneousPower: number) => ({ revision, piles: [{
+      pileCode, pileType: 'AC', protocolFamily: 'TWO_WHEEL', status: 'RUNNING', activeGearPower: [900, 1800, 2455, 3605, 4100],
+      guns: [
+        { portNo: 1, phase: 'idle', gear: 1, instantaneousPower: 0 },
+        { portNo: 3, phase: 'charging', orderNo: '2026121016320443', gear, instantaneousPower, chargedEnergy: 50 },
+      ],
+    }] })
+    const setTwoWheelGear = vi.fn(async () => success('setTwoWheelGear', { accepted: true }))
+    const store = createGunsStore({ setTwoWheelGear, getSnapshot: async () => success('getSnapshot', twoWheelSnapshot(2, 4, 3605)) })
+    store.consumeSnapshot(twoWheelSnapshot(1, 1, 900))
+    const wrapper = mount(GunGrid, { props: { store, pileCode }, global: { plugins: [ElementPlus] }, attachTo: document.body })
+    try {
+      const [idle, charging] = wrapper.findAllComponents(GunPanel)
+      const selector = 'button[aria-label="切换功率档位"]'
+      expect(idle.get(selector).attributes('disabled')).toBeDefined()
+      expect(charging.get(selector).attributes('disabled')).toBeUndefined()
+      await charging.get(selector).trigger('click')
+      const dropdown = charging.findAllComponents(ElDropdown).find((item) => item.find(selector).exists())!
+      const options = dropdown.findAllComponents(ElDropdownItem)
+      expect(options.map((option) => option.text())).toEqual(['1 档 · 90 W（当前）', '2 档 · 180 W', '3 档 · 245.5 W', '4 档 · 360.5 W', '5 档 · 410 W'])
+      expect(options[0].props('disabled')).toBe(true)
+      await options[3].get('li').trigger('click')
+      await flushPromises()
+
+      expect(setTwoWheelGear).toHaveBeenCalledExactlyOnceWith({ pileId: pileCode, gunId: '03', gear: 4 })
+      expect(charging.text()).toContain('360.5 W')
+      expect(charging.text()).toContain('0.050 kWh')
+      expect(idle.text()).toContain('0.0 W')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('forwards fresh gun snapshots to the global selection store so the inspector refreshes with workbench updates', () => {
     const globalSelection = { mergeSnapshot: vi.fn() }
     const store = createGunsStore({} as never, globalSelection)
@@ -120,10 +156,11 @@ describe('gun operation panels', () => {
     })
   })
 
-  it('consumes live snapshot updates so charging status, transaction and metrics refresh without manual reload', async () => {
+  it('refreshes start method, order status and charging metrics from live snapshots', async () => {
     let live: ((event: unknown) => void) | undefined
+    const idleGun = { gunCode: '01', phase: 'idle', atHome: false, pluggedIn: true }
     const api = {
-      getSnapshot: vi.fn(async () => success('getSnapshot', snapshot('AC', { ...baseGun, phase: 'idle', transactionId: '', outputVoltageTenths: 0, outputCurrentTenths: 0, effectivePowerWatts: '0', reportedAt: undefined }))),
+      getSnapshot: vi.fn(async () => success('getSnapshot', snapshot('AC', idleGun))),
       subscribe: vi.fn(async (_request: unknown, callback?: (event: unknown) => void) => {
         live = callback
         return success('subscribe', { subscriptionId: 'guns-live' })
@@ -132,7 +169,10 @@ describe('gun operation panels', () => {
     }
     const store = createGunsStore(api as never)
     const wrapper = mount(GunGrid, { props: { store, pileCode: '12345678901234' }, global: { plugins: [ElementPlus] } })
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('启动方式：未启动')
+    expect(wrapper.text()).toContain('订单：暂无订单')
 
     live?.({ snapshot: { ...snapshot('AC', {
       ...baseGun,
@@ -148,11 +188,19 @@ describe('gun operation panels', () => {
     await wrapper.vm.$nextTick()
 
     expect(wrapper.text()).toContain('充电中')
+    expect(wrapper.text()).toContain('启动方式：平台远程启动')
+    expect(wrapper.text()).toContain('订单：进行中')
     expect(wrapper.text()).toContain('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     expect(wrapper.text()).toContain('220.0 V')
     expect(wrapper.text()).toContain('32.0 A')
     expect(wrapper.text()).toContain('7.040 kW')
     expect(wrapper.text()).toContain('最近上报：2026-07-21 14:13:49')
+
+    live?.({ snapshot: snapshot('AC', idleGun, 3) })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('启动方式：未启动')
+    expect(wrapper.text()).toContain('订单：暂无订单')
     await store.stopLive()
     expect(api.unsubscribe).toHaveBeenCalledWith({ subscriptionId: 'guns-live' })
   })

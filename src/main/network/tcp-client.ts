@@ -14,7 +14,12 @@ import {
   type PileCode,
 } from '../../core/protocol/messages'
 import { FrameStreamDecoder } from '../../core/protocol/stream-decoder'
-import { TransportFaultAdapter, type TransportFault, type TransportWriteContext } from '../runtime/scenario-runner'
+import {
+  TransportFaultAdapter,
+  type TransportFault,
+  type TransportFaultProvider,
+  type TransportWriteContext,
+} from '../runtime/scenario-runner'
 
 export type TcpClientState =
   | 'disconnected'
@@ -105,6 +110,7 @@ export class TcpClient extends EventEmitter {
   private connectionLifecycle = new AbortController()
   private socketListeners?: SocketListeners
   private connectionIsRecovery = false
+  private transportFaultProvider?: TransportFaultProvider
   private readonly heartbeatIntervalMs: number
   private readonly loginTimeoutMs: number
   private readonly reconnectDelaysMs: readonly number[]
@@ -168,6 +174,10 @@ export class TcpClient extends EventEmitter {
 
   setPostLoginRecovery(recovery: (signal: AbortSignal) => Promise<void>): void {
     this.postLoginRecovery = recovery
+  }
+
+  setTransportFaultProvider(provider: TransportFaultProvider): void {
+    this.transportFaultProvider = provider
   }
 
   async stop(): Promise<void> {
@@ -433,7 +443,10 @@ export class TcpClient extends EventEmitter {
     }
     const adapter = this.wireFaultAdapter
     if (!adapter) return Promise.reject(new Error('TCP wire adapter is unavailable'))
-    return adapter.send(wire, context, fault, signal)
+    const selectedFault = fault ?? (suppliedContext === undefined
+      ? this.transportFaultProvider?.(context)
+      : undefined)
+    return adapter.send(wire, context, selectedFault, signal)
   }
 
   private writeWireChunk(

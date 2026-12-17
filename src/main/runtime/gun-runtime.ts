@@ -15,6 +15,7 @@ import {
   type GunEffect,
   type GunFault,
   type GunState,
+  type StartSource,
   type SupportedMessage,
 } from '../../core/domain/gun-machine'
 import {
@@ -368,6 +369,8 @@ export class GunRuntime {
     readonly gunCode: GunCode
     readonly charging: boolean
     readonly transactionId?: string
+    readonly startSource?: StartSource
+    readonly orderStatus?: 'active'
     readonly fault?: GunFault
     readonly faults: readonly GunFault[]
     readonly phase: GunState['phase']
@@ -392,10 +395,12 @@ export class GunRuntime {
     readonly effectivePowerWatts: string
   } {
     const realtime = this.realtime()
+    const startAttempt = this.state.startAttempt
     return {
       gunCode: this.options.gunCode,
       charging: this.state.phase === 'charging',
-      transactionId: this.state.startAttempt?.transactionId.toString('hex'),
+      transactionId: startAttempt?.transactionId.toString('hex'),
+      ...(startAttempt ? { startSource: startAttempt.source, orderStatus: 'active' as const } : {}),
       fault: this.state.fault,
       faults: this.state.fault ? [this.state.fault] : [],
       phase: this.state.phase,

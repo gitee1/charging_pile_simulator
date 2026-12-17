@@ -37,7 +37,10 @@ class Transport extends EventEmitter {
   async writeActive(type: number, _body: Buffer, _signal?: AbortSignal, fault?: ScenarioFault, context?: TransportWriteContext): Promise<number> {
     this.writes.push({ type, body: Buffer.from(_body), fault, context }); return this.writes.length
   }
-  async writeResponse(sequence: number, type: number, body: Buffer): Promise<void> {
+  async writeResponse(
+    sequence: number, type: number, body: Buffer, _signal?: AbortSignal, fault?: ScenarioFault,
+  ): Promise<void> {
+    if (fault?.type === 'OMIT_FRAME') return
     this.responses.push({ sequence, type, body: Buffer.from(body) })
   }
   async writeActiveBatch(
@@ -861,6 +864,45 @@ describe('Task11 production runtime integration', () => {
     await vi.advanceTimersByTimeAsync(1_000)
     expect(await lateWrite).toBe('RESOLVED')
     expect(events).toHaveLength(writesAtClose)
+  })
+
+  it('omits the remote-start response while continuing local charging', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ykc-task11-omit-start-response-'))
+    const services = await createTask11Services({ dataRoot: root })
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('01')
+    const target = { pileId: pileCode, gunId: gunCode, pileType: 'AC' as const }
+    const runner = services.createScenarioRunner({ targets: [target], mode: 'MANUAL', speed: 1 })
+    runner.applyScenario((await services.scenarioStore.load('ac-normal'))!, { kind: 'CURRENT_GUN', target })
+    const transport = new Transport()
+    const runtime = services.createPileRuntime({
+      pileCode, pileType: 'AC', gunCodes: [gunCode], billingModel: model, transport, scenarioController: runner,
+    })
+    try {
+      await runtime.start()
+      await runner.start({ kind: 'CURRENT_GUN', target })
+      transport.emit('frame', {
+        sequence: 1, encryption: 0, type: MessageType.BILLING_MODEL_VERIFY_RESPONSE,
+        body: billingModelVerifyResponseCodec.encode({ pileCode, modelCode: model.modelCode, result: 0 }),
+      })
+      await vi.waitFor(() => expect(runtime.billingModelValid).toBe(true))
+      await runtime.guns.get(gunCode)!.dispatch({ type: 'plugIn', now: Date.now() })
+      await runner.injectFault({ kind: 'CURRENT_GUN', target }, {
+        type: 'OMIT_FRAME', role: 'RESPONSE', messageType: MessageType.REMOTE_START_RESPONSE,
+      })
+      transport.emit('frame', {
+        sequence: 7, encryption: 0, type: MessageType.REMOTE_START_REQUEST,
+        body: remoteStartRequestCodec.encode({
+          transactionId: Buffer.alloc(16, 3), pileCode, gunCode,
+          logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 1_000n,
+        }),
+      })
+      await vi.waitFor(() => expect(runtime.guns.get(gunCode)!.gunState.phase).toBe('charging'))
+      expect(transport.responses.some(({ type }) => type === MessageType.REMOTE_START_RESPONSE)).toBe(false)
+    } finally {
+      await runtime.stop()
+      await services.close()
+    }
   })
 
   it.each([

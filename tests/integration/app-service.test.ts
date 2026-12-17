@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultPileConfig } from '../../src/core/domain/models'
 import { AppService } from '../../src/main/services/app-service'
 import { ToolSettingsRepository } from '../../src/main/persistence/tool-settings-repository'
+import { DesktopRuntimeComposition } from '../../src/main/services/desktop-runtime-composition'
 import { createPilesStore } from '../../src/renderer/src/stores/piles'
+import { FakePlatform } from './fake-platform'
 
 const roots: string[] = []
 afterEach(async () => Promise.all(roots.splice(0).map((value) => rm(value, { recursive: true, force: true }))))
@@ -35,6 +37,44 @@ describe('AppService', () => {
     expect(store.revision).toBeGreaterThan(0)
     expect(store.piles.map(({ pileCode }) => pileCode)).toEqual(['00000000000007'])
     await app.close()
+  })
+
+  it('imports, reorders, starts and stops eleven piles through the desktop service', async () => {
+    const dataRoot = await root()
+    const platform = new FakePlatform()
+    const composition = new DesktopRuntimeComposition({ dataRoot })
+    const port = await platform.listen()
+    const piles = Array.from({ length: 11 }, (_, index) => ({
+      ...createDefaultPileConfig(index % 2 === 0 ? 'AC' : 'DC'),
+      pileCode: String(index + 1).padStart(14, '0'),
+      host: '127.0.0.1',
+      port,
+      gunCount: 1,
+    }))
+    const app = new AppService({
+      dataRoot,
+      operationPorts: composition.operationPorts,
+      snapshotSource: () => composition.snapshot(),
+      approvedFilePort: {
+        requestContent: async () => ({ content: JSON.stringify({ schemaVersion: 1, piles, scenarios: [], rateSettings: [] }) }),
+        requestDestination: async () => null,
+      },
+    })
+    try {
+      expect(await app.execute('configurationImportJson', { kind: 'configuration', format: 'json' })).toMatchObject({ ok: true })
+      const pileIds = piles.map(({ pileCode }) => pileCode).reverse()
+      expect(await app.execute('pileReorder', { pileIds })).toMatchObject({ ok: true, value: pileIds.map((pileCode) => ({ pileCode })) })
+      expect(await app.execute('batchStart', { pileIds })).toMatchObject({ ok: true, value: { started: pileIds } })
+      await vi.waitFor(async () => {
+        expect((await composition.snapshot()).piles).toMatchObject(pileIds.map((pileCode) => ({
+          pileCode, status: 'RUNNING', connected: true, loggedIn: true,
+        })))
+      }, { timeout: 2_000 })
+      expect(await app.execute('batchStop', { pileIds })).toMatchObject({ ok: true, value: { stopped: pileIds } })
+      expect((await composition.snapshot()).piles).toMatchObject(pileIds.map((pileCode) => ({ pileCode, status: 'STOPPED' })))
+    } finally {
+      await Promise.allSettled([composition.close(), app.close(), platform.close()])
+    }
   })
 
   it('keeps runtime gun snapshots when a pile name is updated', async () => {

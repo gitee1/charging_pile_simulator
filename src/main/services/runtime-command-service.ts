@@ -8,6 +8,7 @@ type Pile = {
   takeGun(gun: string): Promise<boolean>; returnGun(gun: string): Promise<boolean>
   plugIn(gun: string): Promise<boolean>; unplug(gun: string): Promise<boolean>
   localStart?(gun: string): Promise<boolean>
+  setGear?(gun: string, gear: number): Promise<boolean>
   beginAuthorization(gun: string, method: 'card' | 'vin', credential: Buffer | string): Promise<boolean>
   localStop(gun: string): Promise<boolean>; emergencyStop(gun: string): Promise<boolean>
   resetEmergencyStop(gun: string): Promise<boolean>; setFault(gun: string, fault: string): Promise<boolean>
@@ -58,6 +59,10 @@ export class RuntimeCommandService {
           ? Buffer.from(command.credential, 'hex')
           : command.credential
         return applied(await pile.beginAuthorization(gun, command.method, credential))
+      }
+      if (command.command === 'set-two-wheel-gear') {
+        if (!pile.setGear) return disabled('仅两轮桩支持切换功率档位')
+        return await pile.setGear(gun, command.gear) ? applied(true) : disabled('仅充电中的端口可切换功率档位')
       }
       if (command.command === 'local-stop') return applied(await pile.localStop(gun))
       if (command.command === 'emergency-stop') return applied(await pile.emergencyStop(gun))

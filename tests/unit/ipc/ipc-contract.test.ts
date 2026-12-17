@@ -49,6 +49,14 @@ describe('typed IPC contract', () => {
     expect(parseRequest('pileReorder', { pileIds: [] })).toMatchObject({ ok: false })
   })
 
+  it('validates standard power gears on a single two-wheel port', () => {
+    const target = { pileId: '1000000000000001', gunId: '03' }
+    expect(parseRequest('setTwoWheelGear', { ...target, gear: 5 })).toMatchObject({ ok: true, value: { ...target, gear: 5 } })
+    for (const gear of [undefined, 0, 6, 2.5, '3']) {
+      expect(parseRequest('setTwoWheelGear', { ...target, gear })).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    }
+  })
+
   it('keeps import and export requests path-free', () => {
     expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json', path: 'x.json' })).toMatchObject({ ok: false })
     expect(parseRequest('configurationImportJson', { kind: 'configuration', format: 'json' })).toMatchObject({ ok: true })

@@ -12,7 +12,7 @@ const scope = { kind: 'CURRENT_GUN' as const, target }
 const validFaults = [
   { type: 'START_FAILURE', timing: 'IMMEDIATE' }, { type: 'CHARGING_ABORT', reason: 'device-fault' }, { type: 'EMERGENCY_STOP' },
   { type: 'BMS_TIMEOUT', durationMs: 0 }, { type: 'CRC_CORRUPTION' }, { type: 'SPLIT_WRITE', parts: 2 }, { type: 'MERGE_FRAME' },
-  { type: 'OMIT_HEARTBEAT' }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 0 }, { type: 'BILL_DELAY', delayMs: 0 },
+  { type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03 }, { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 0 }, { type: 'BILL_DELAY', delayMs: 0 },
   { type: 'DUPLICATE_BILL' }, { type: 'WRONG_TRANSACTION_ID', value: '12345678901234567890123456789012' },
   { type: 'WRONG_STOP_REASON', value: 0x40 }, { type: 'ILLEGAL_PERIOD_TOTALS', energyKwh: 0, amount: 0 },
 ] as const
@@ -63,7 +63,7 @@ describe('fault drawer', () => {
     expect(store.notice).toContain('已应用')
     await store.injectFault({ kind: 'ALL_SAME_TYPE', target }, { type: 'DUPLICATE_BILL' })
     expect(store.notice).toContain('已排队')
-    await store.injectFault(scope, { type: 'OMIT_HEARTBEAT' })
+    await store.injectFault(scope, { type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03 })
     expect(store.error).toContain('当前阶段不允许')
     expect(injectFault).toHaveBeenNthCalledWith(1, { scope, fault: { type: 'CRC_CORRUPTION' } })
     expect(injectFault).toHaveBeenNthCalledWith(2, { scope: { kind: 'ALL_SAME_TYPE', target }, fault: { type: 'DUPLICATE_BILL' } })

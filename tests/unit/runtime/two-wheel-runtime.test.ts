@@ -3,12 +3,14 @@ import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createGunCode, createTwoWheelPileCode } from '../../../src/core/protocol/message-types'
+import { decodeTwoWheelFrame, encodeTwoWheelFrame } from '../../../src/core/protocol/two-wheel-frame'
 import {
   TwoWheelCommand,
   twoWheelAllPortStatusCodec,
   twoWheelCardBalanceCodec,
   twoWheelCardStartCodec,
   twoWheelCardBalanceResponseCodec,
+  twoWheelHeartbeatCodec,
   twoWheelLocalStartCodec,
   twoWheelLocalStartResponseCodec,
   twoWheelParametersCodec,
@@ -20,11 +22,12 @@ import {
   twoWheelRemoteStopResponseCodec,
   twoWheelSettlementCodec,
   twoWheelSettlementResponseCodec,
+  twoWheelStageReportCodec,
   twoWheelPortStatusCodec,
   twoWheelIntervalCodec,
   twoWheelIntervalResponseCodec,
 } from '../../../src/core/protocol/two-wheel-messages'
-import { TwoWheelRuntime } from '../../../src/main/runtime/two-wheel-runtime'
+import { TwoWheelRuntime, type TwoWheelRuntimeOptions } from '../../../src/main/runtime/two-wheel-runtime'
 import type { TwoWheelTransport } from '../../../src/main/network/two-wheel-tcp-client'
 
 class FakeTwoWheelTransport extends EventEmitter implements TwoWheelTransport {
@@ -40,7 +43,7 @@ class FakeTwoWheelTransport extends EventEmitter implements TwoWheelTransport {
   setHeartbeatIntervalSeconds(seconds: number): void { this.heartbeatIntervals.push(seconds) }
 }
 
-function runtime(transport: FakeTwoWheelTransport, now?: () => number) {
+function runtime(transport: FakeTwoWheelTransport, now?: () => number, overrides?: Partial<Pick<TwoWheelRuntimeOptions, 'gunCodes' | 'frameLog'>>) {
   return new TwoWheelRuntime({
     pileCode: createTwoWheelPileCode('1234567890123456'),
     gunCodes: [createGunCode('01'), createGunCode('02')],
@@ -52,6 +55,7 @@ function runtime(transport: FakeTwoWheelTransport, now?: () => number) {
     transport,
     now,
     onRealtimeReported: vi.fn(),
+    ...overrides,
   })
 }
 
@@ -60,6 +64,61 @@ async function flushRuntime(): Promise<void> {
 }
 
 describe('TwoWheelRuntime', () => {
+  it('logs the port number instead of the upload flag from a captured port 3 settlement', async () => {
+    const transport = new FakeTwoWheelTransport()
+    const appendFrameEvent = vi.fn().mockResolvedValue(undefined)
+    const instance = runtime(transport, undefined, { gunCodes: ['01', '02', '03'].map(createGunCode), frameLog: { appendFrameEvent } })
+    const rawHex = 'ee34bb00000000000001032612101632044322261210163203261210163216ef002f0000000d02000000000000000000000701e803df'
+    const frame = decodeTwoWheelFrame(Buffer.from(rawHex, 'hex'))
+    expect(twoWheelSettlementCodec.decode(frame.data)).toMatchObject({ uploadFlag: 1, portNo: 3, stopReason: 7 })
+    await instance.start()
+    try {
+      transport.emit('protocolFrame', { at: 0, direction: 'tx', rawHex, command: frame.command })
+      expect(appendFrameEvent).toHaveBeenCalledWith(expect.objectContaining({ gunId: '03', type: TwoWheelCommand.SETTLEMENT, hex: rawHex }))
+    } finally {
+      await instance.stop()
+    }
+  })
+
+  it.each([
+    {
+      name: 'A4 heartbeat', command: TwoWheelCommand.HEARTBEAT, direction: 'tx', gunId: '-',
+      data: twoWheelHeartbeatCodec.encode({ mainboardId: '1234567890123456', moduleId: '6543210987654321', signal: 31 }),
+    },
+    { name: 'A5 heartbeat response', command: TwoWheelCommand.HEARTBEAT_RESPONSE, direction: 'rx', data: Buffer.from([1]), gunId: '-' },
+    { name: 'B0 full query', command: TwoWheelCommand.ALL_PORT_STATUS_REQUEST, direction: 'rx', data: Buffer.from([0]), gunId: '-' },
+    { name: 'B0 short query', command: TwoWheelCommand.ALL_PORT_STATUS_REQUEST, direction: 'rx', data: Buffer.from([0xfe]), gunId: '-' },
+    {
+      name: 'B1 all-port status with only port 3 charging', command: TwoWheelCommand.ALL_PORT_STATUS, direction: 'tx', gunId: '-',
+      data: twoWheelAllPortStatusCodec.encode({
+        overallStatus: 0, inputVoltage: 2200, temperature: 20, portCount: 3, portStates: [0, 0, 1], chargingPortCount: 1,
+        ports: [{ portNo: 3, remainingMinutes: 30, remainingSeconds: 0, elapsedMinutes: 1, elapsedSeconds: 0, remainingEnergy: 0, chargedEnergy: 2, instantaneousPower: 1200 }],
+      }),
+    },
+    {
+      name: 'B3 port 3 with FF status', command: TwoWheelCommand.PORT_STATUS, direction: 'tx', gunId: '03',
+      data: Buffer.concat([Buffer.from([3, 0xff]), Buffer.alloc(34)]),
+    },
+    { name: 'B6 invalid port', command: TwoWheelCommand.CARD_START, direction: 'tx', data: Buffer.from('ff000000010000000000', 'hex'), gunId: '-' },
+    { name: 'B6 card start on port 3', command: TwoWheelCommand.CARD_START, direction: 'tx', data: Buffer.from('03000000010000000000', 'hex'), gunId: '03' },
+    { name: 'C0 whole-pile fault', command: TwoWheelCommand.FAULT, direction: 'tx', data: Buffer.from([0xff, 3, 70, 0, 0]), gunId: '-' },
+    { name: 'C0 fault on port 3', command: TwoWheelCommand.FAULT, direction: 'tx', data: Buffer.from([3, 3, 70, 0, 0]), gunId: '03' },
+    { name: 'C1 whole-pile fault response', command: TwoWheelCommand.FAULT_RESPONSE, direction: 'rx', data: Buffer.from([0, 0xff]), gunId: '-' },
+    { name: 'C1 fault response for port 3', command: TwoWheelCommand.FAULT_RESPONSE, direction: 'rx', data: Buffer.from([0, 3]), gunId: '03' },
+  ])('logs $name with gun $gunId', async ({ command, direction, data, gunId }) => {
+    const transport = new FakeTwoWheelTransport()
+    const appendFrameEvent = vi.fn().mockResolvedValue(undefined)
+    const instance = runtime(transport, undefined, { gunCodes: ['01', '02', '03'].map(createGunCode), frameLog: { appendFrameEvent } })
+    const rawHex = encodeTwoWheelFrame({ command, sessionId: Buffer.alloc(6), data }).toString('hex')
+    await instance.start()
+    try {
+      transport.emit('protocolFrame', { at: 0, direction, rawHex, command })
+      expect(appendFrameEvent).toHaveBeenCalledWith(expect.objectContaining({ gunId, type: command, hex: rawHex }))
+    } finally {
+      await instance.stop()
+    }
+  })
+
   it('sends local start and settlement frames for independent ports', async () => {
     const transport = new FakeTwoWheelTransport()
     let now = Date.parse('2026-09-17T08:00:00.000Z')
@@ -75,6 +134,13 @@ describe('TwoWheelRuntime', () => {
 
       now += 1_800_000
       expect(await instance.setGear('01', 2)).toBe(true)
+      expect(await instance.setGear('01', 2)).toBe(true)
+      expect(await instance.setGear('01', 6)).toBe(false)
+      expect(await instance.setGear('02', 2)).toBe(false)
+      const stageReports = transport.active.filter((entry) => entry.command === TwoWheelCommand.STAGE_REPORT)
+      expect(stageReports.map((entry) => twoWheelStageReportCodec.decode(entry.data))).toEqual([
+        { portNo: 1, currentStageMinutes: 30, currentGear: 1, nextStageMinutes: 30, nextGear: 2, stagePower: 2000 },
+      ])
       transport.emit('frame', { command: TwoWheelCommand.ALL_PORT_STATUS_REQUEST, sessionId: Buffer.alloc(6), data: Buffer.from([0xfe]) })
       await flushRuntime()
       const shortStatus = [...transport.responses].reverse().find((entry) => entry.command === TwoWheelCommand.ALL_PORT_STATUS)
@@ -84,14 +150,34 @@ describe('TwoWheelRuntime', () => {
       await flushRuntime()
       const statusResponse = [...transport.responses].reverse().find((entry) => entry.command === TwoWheelCommand.PORT_STATUS)
       expect(statusResponse).toBeDefined()
-      expect(twoWheelPortStatusCodec.decode(statusResponse!.data)).toMatchObject({ portNo: 1, chargedEnergy: 100, amount: 0 })
+      expect(twoWheelPortStatusCodec.decode(statusResponse!.data)).toMatchObject({ portNo: 1, gear: 1, instantaneousPower: 2000, chargedEnergy: 50, amount: 0 })
 
+      now += 900_000
       expect(await instance.localStart('02')).toBe(true)
       expect(instance.snapshot().guns).toHaveLength(2)
       expect(await instance.localStop('01')).toBe(true)
       const settlement = [...transport.active].reverse().find((entry) => entry.command === TwoWheelCommand.SETTLEMENT)
       expect(settlement).toBeDefined()
-      expect(twoWheelSettlementCodec.decode(settlement!.data)).toMatchObject({ portNo: 1, stopReason: 1, chargedEnergy: 100, amount: 0 })
+      expect(twoWheelSettlementCodec.decode(settlement!.data)).toMatchObject({ portNo: 1, stopReason: 1, gear: 2, endPower: 2000, chargedEnergy: 100, amount: 0 })
+    } finally {
+      await instance.stop()
+    }
+  })
+
+  it('changes measured power without sending C2 or starting a countdown for platform billing', async () => {
+    const transport = new FakeTwoWheelTransport()
+    const instance = runtime(transport)
+    await instance.start()
+    try {
+      transport.emit('frame', {
+        command: TwoWheelCommand.REMOTE_START, sessionId: Buffer.alloc(6),
+        data: twoWheelRemoteStartCodec.encode({ portNo: 2, orderNo: '2026121016320443', chargeType: 4, consumptionType: 2, durationOrEnergy: 0, cardNo: 0, cardBalance: 0 }),
+      })
+      await flushRuntime()
+      expect(await instance.setGear('02', 5)).toBe(true)
+      expect(transport.active.some((entry) => entry.command === TwoWheelCommand.STAGE_REPORT)).toBe(false)
+      const realtime = transport.active.filter((entry) => entry.command === TwoWheelCommand.ALL_PORT_STATUS).at(-1)!
+      expect(twoWheelAllPortStatusCodec.decode(realtime.data)).toMatchObject({ ports: [{ portNo: 2, instantaneousPower: 5000 }] })
     } finally {
       await instance.stop()
     }
@@ -181,6 +267,7 @@ describe('TwoWheelRuntime', () => {
       expect(parameterResponse?.sessionId).toEqual(Buffer.from('010203040506', 'hex'))
       expect(twoWheelParameterControlResponseCodec.decode(twoWheelParameterControlResponseCodec.encode(parameters))).toEqual(parameters)
       expect(instance.snapshot().guns[0]).toMatchObject({ instantaneousPower: 500 })
+      expect(instance.activeGearPower).toEqual(parameters.gearPower)
     } finally {
       await instance.stop()
     }

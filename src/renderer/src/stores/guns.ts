@@ -41,7 +41,7 @@ export interface GunSnapshot {
   readonly reportedAt?: string
   readonly actions: Readonly<Record<string, ActionAvailability>>
 }
-export interface GunPileSnapshot { readonly id: string; readonly pileCode: string; readonly pileType: 'AC' | 'DC'; readonly protocolFamily: ProtocolFamily; readonly status: string; readonly guns: readonly GunSnapshot[] }
+export interface GunPileSnapshot { readonly id: string; readonly pileCode: string; readonly pileType: 'AC' | 'DC'; readonly protocolFamily: ProtocolFamily; readonly status: string; readonly guns: readonly GunSnapshot[]; readonly activeGearPower: readonly number[] }
 
 type GunApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
   & Partial<Pick<PreloadApi, 'subscribe' | 'unsubscribe'>>
@@ -145,7 +145,9 @@ function normalizePile(value: unknown): GunPileSnapshot {
   const protocolFamily: ProtocolFamily = source.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : 'V16'
   const pileCode = String(source.pileCode ?? source.id ?? '')
   const guns = Array.isArray(source.guns) ? source.guns.map((gun, index) => normalizeGun(gun, index, protocolFamily)) : []
-  return Object.freeze({ id: String(source.id ?? pileCode), pileCode, pileType: source.pileType === 'AC' ? 'AC' : 'DC', protocolFamily, status: String(source.status ?? 'STOPPED'), guns: Object.freeze(guns) })
+  const powers = source.activeGearPower
+  const activeGearPower = protocolFamily === 'TWO_WHEEL' && Array.isArray(powers) && powers.every((power) => typeof power === 'number' && Number.isInteger(power) && power >= 0 && power <= 0xffff) ? powers : []
+  return Object.freeze({ id: String(source.id ?? pileCode), pileCode, pileType: source.pileType === 'AC' ? 'AC' : 'DC', protocolFamily, status: String(source.status ?? 'STOPPED'), guns: Object.freeze(guns), activeGearPower: Object.freeze([...activeGearPower]) })
 }
 
 function validResult(operation: string, value: unknown): value is OperationResult<unknown> {
@@ -244,6 +246,7 @@ export function createGunsStore(api: GunApi = rendererApi(), globalSelection: Gl
     runGunAction<O extends GunOperation>(operation: O, pileId: string, gunId: string) { return call(operation, { pileId, gunId } as RequestOf<O>) },
     startByCard(pileId: string, gunId: string, card: string) { return call('startByCard', { pileId, gunId, card }) },
     startByVin(pileId: string, gunId: string, vin: string) { return call('startByVin', { pileId, gunId, vin }) },
+    setTwoWheelGear(pileId: string, gunId: string, gear: number) { return call('setTwoWheelGear', { pileId, gunId, gear }) },
     injectDeviceFault(pileId: string, gunId: string, fault: DeviceFault) { return call('deviceFault', { pileId, gunId, fault }) },
     runPileAction<O extends PileOperation>(operation: O, pileId: string) { return call(operation, { pileId } as RequestOf<O>) },
   }

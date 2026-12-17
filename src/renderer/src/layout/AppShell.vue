@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { inject } from 'vue'
+import { Calculator, ClipboardList, Gauge, PlugZap, ScrollText, Settings2, Workflow, Zap } from '@lucide/vue'
 import { RouterLink, RouterView, routerKey } from 'vue-router'
 import InspectorPanel from '../components/InspectorPanel.vue'
 import ProtocolDock from '../components/ProtocolDock.vue'
 const hasRouter = inject(routerKey, null) !== null
-const nav = [{ to: '/workbench', label: '工作台' }, { to: '/piles', label: '桩配置' }, { to: '/scenarios', label: '场景编排' }, { to: '/billing', label: '计费模型' }, { to: '/platform', label: '平台设置' }, { to: '/orders', label: '订单中心' }, { to: '/protocol', label: '协议日志' }]
+const nav = [
+  { to: '/workbench', label: '工作台', icon: Gauge },
+  { to: '/piles', label: '桩配置', icon: PlugZap },
+  { to: '/scenarios', label: '场景编排', icon: Workflow },
+  { to: '/billing', label: '计费模型', icon: Calculator },
+  { to: '/platform', label: '平台设置', icon: Settings2 },
+  { to: '/orders', label: '订单中心', icon: ClipboardList },
+  { to: '/protocol', label: '协议日志', icon: ScrollText },
+]
 </script>
 <template>
   <div class="shell">
@@ -13,15 +22,17 @@ const nav = [{ to: '/workbench', label: '工作台' }, { to: '/piles', label: '�
       class="left"
     >
       <h1 class="brand">
-        云快充桩模拟器
+        <span class="brand-mark" aria-hidden="true"><Zap :size="18" /></span>
+        <span class="brand-name">云快充桩<span>模拟器</span></span>
       </h1>
-      <nav>
+      <nav aria-label="主导航">
         <template v-if="hasRouter">
           <RouterLink
             v-for="item in nav"
             :key="item.to"
             :to="item.to"
           >
+            <component :is="item.icon" :size="16" aria-hidden="true" />
             {{ item.label }}
           </RouterLink>
         </template>
@@ -31,6 +42,7 @@ const nav = [{ to: '/workbench', label: '工作台' }, { to: '/piles', label: '�
             :key="item.to"
             :href="'#' + item.to"
           >
+            <component :is="item.icon" :size="16" aria-hidden="true" />
             {{ item.label }}
           </a>
         </template>
@@ -63,7 +75,91 @@ const nav = [{ to: '/workbench', label: '工作台' }, { to: '/piles', label: '�
   </div>
 </template>
 <style scoped>
-.shell { --protocol-dock-height: 42px; display: grid; grid-template-columns: 220px minmax(500px, 1fr) 280px; grid-template-rows: minmax(0, 1fr) var(--protocol-dock-height); width: 100%; height: 100%; gap: 1px; background: var(--color-border); }
-.left, .right, .center, .dock { background: var(--color-surface); min-width: 0; }
-.left { padding: 18px 12px; }.brand { font-size: 16px; font-weight: 700; margin: 0 8px 18px; }.left nav { display: grid; gap: 4px; }.left a { padding: 9px 10px; color: var(--color-muted); text-decoration: none; border-radius: var(--radius); }.center { overflow: auto; padding: 20px; }.right { padding: 18px; border-left: 1px solid var(--color-border); }.right h2 { font-size: 16px; margin: 0 0 8px; }.right p { color: var(--color-muted); font-size: 13px; }.dock { grid-column: 1 / -1; display: flex; align-items: center; gap: 18px; padding: 0 16px; border-top: 1px solid var(--color-border); font-size: 13px; }.dock span { color: var(--color-muted); }
+.shell {
+  --protocol-dock-height: 42px;
+  display: grid;
+  grid-template-columns: clamp(146px, 10vw, 174px) minmax(0, 1fr) clamp(244px, 16vw, 296px);
+  grid-template-rows: minmax(0, 1fr) var(--protocol-dock-height);
+  width: 100%;
+  height: 100%;
+  background: var(--surface-workspace);
+}
+.left, .right, .center, .dock { min-width: 0; min-height: 0; }
+.left {
+  overflow-y: auto;
+  padding: 20px 12px;
+  background: #182f46;
+  color: #c6d6e5;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 0 4px 17px;
+  border-bottom: 1px solid #34495e;
+  color: #f5f9ff;
+  font-size: 15px;
+  line-height: 1.35;
+}
+.brand-mark {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  place-items: center;
+  border-radius: 9px;
+  background: #b9deff;
+  color: #1c3f63;
+}
+.brand-name { white-space: nowrap; }
+.brand-name span {
+  display: block;
+  margin-top: 2px;
+  color: #c6d6e5;
+  font-size: 11px;
+  font-weight: 400;
+}
+.left nav { display: grid; gap: 4px; }
+.left a {
+  display: flex;
+  min-height: 38px;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: inherit;
+  font-size: 13px;
+  text-decoration: none;
+}
+.left a:hover { background: #243e57; color: #fff; }
+.left a.router-link-exact-active {
+  border-color: #436583;
+  background: #2b4b6a;
+  color: #fff;
+  font-weight: 600;
+}
+.left a.router-link-exact-active svg { color: #b9deff; }
+.left a:focus-visible { outline: 2px solid #b9deff; outline-offset: 2px; }
+.center { overflow: auto; padding: 20px; background: var(--color-surface); }
+.center:has(> :is([data-view="workbench"], .workspace-page)) { overflow: hidden; padding: 0; }
+.right {
+  overflow: auto;
+  padding: 18px clamp(12px, 1vw, 18px);
+  border-left: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+.dock {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-top: 1px solid var(--color-border);
+  background: var(--surface-muted);
+}
+@media (max-width: 1100px) {
+  .shell { grid-template-columns: 132px minmax(0, 1fr) 224px; }
+  .left, .right { padding-inline: 10px; }
+}
 </style>

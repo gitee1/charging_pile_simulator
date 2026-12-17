@@ -66,13 +66,13 @@ const validResult = (operation: string, value: unknown): value is OperationResul
 }
 const rendererApi = (): ScenarioApi => typeof window !== 'undefined' && window.ykc ? window.ykc : {}
 
-const STATUS_LABELS: Readonly<Record<string, string>> = { applied: '已应用', queued: '已排队', rejected: '已拒绝', accepted: '已接受' }
+const STATUS_LABELS: Readonly<Record<string, string>> = { applied: '已应用', queued: '已排队', partial: '部分完成', rejected: '已拒绝', accepted: '已接受' }
 
 export function createScenariosStore(api: ScenarioApi = rendererApi()) {
-  const state = reactive({ templates: [] as ScenarioDraft[], busy: false, error: '', notice: '', progress: {} as Record<string, ScenarioProgress> })
+  const state = reactive({ templates: [] as ScenarioDraft[], busy: false, error: '', notice: '', noticeType: 'success' as 'success' | 'warning' | 'info', progress: {} as Record<string, ScenarioProgress> })
 
   const call = async <O extends Operation>(operation: O, request: RequestOf<O>): Promise<unknown | null> => {
-    state.busy = true; state.error = ''; state.notice = ''
+    state.busy = true; state.error = ''; state.notice = ''; state.noticeType = 'success'
     try {
       const method = api[operation] as ((input: RequestOf<O>) => Promise<unknown>) | undefined
       if (!method) throw new Error('当前环境不支持该操作')
@@ -82,7 +82,10 @@ export function createScenariosStore(api: ScenarioApi = rendererApi()) {
       const value = record(result.value)
       if (value.accepted === false || value.status === 'rejected') { state.error = String(value.reason ?? '当前状态不允许执行该操作'); return null }
       const status = typeof value.status === 'string' ? value.status : ''
-      if (status) state.notice = `${STATUS_LABELS[status] ?? status}${value.reason ? `：${value.reason}` : ''}`
+      if (status) {
+        state.notice = `${STATUS_LABELS[status] ?? status}${value.reason ? `：${value.reason}` : ''}`
+        state.noticeType = status === 'partial' ? 'warning' : status === 'queued' ? 'info' : 'success'
+      }
       return result.value
     } catch (error) { state.error = error instanceof Error ? error.message : '操作失败'; return null } finally { state.busy = false }
   }
@@ -96,7 +99,7 @@ export function createScenariosStore(api: ScenarioApi = rendererApi()) {
 
   return {
     get templates() { return state.templates as readonly ScenarioDraft[] },
-    get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice },
+    get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice }, get noticeType() { return state.noticeType },
     refreshTemplates,
     async saveTemplate(scenario: ScenarioDraft) { const value = await call('scenarioSave', { scenarioId: scenario.id, scenario: cloneScenario(scenario) as unknown as Record<string, unknown> }); if (value !== null) await refreshTemplates(); return value !== null },
     async loadTemplate(id: string) { const value = await call('scenarioLoad', { scenarioId: id }); return value === null ? null : cloneScenario(value as ScenarioDraft) },

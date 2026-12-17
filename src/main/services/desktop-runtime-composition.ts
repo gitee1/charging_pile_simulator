@@ -2,7 +2,7 @@ import path from 'node:path'
 
 import type { PileConfig } from '../../core/domain/models'
 import type { BillRetryState } from '../../core/domain/bill-retry'
-import type { ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
+import type { ScenarioFault, ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
 import { createGunCode, createPileCode, createTwoWheelPileCode } from '../../core/protocol/messages'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
 import { JsonBillRetryRepository } from '../persistence/bill-retry-repository'
@@ -67,6 +67,7 @@ export class DesktopRuntimeComposition {
     pileRecover: (request: Record<string, unknown>) => this.pileRecover(request),
     pileRestart: (request: Record<string, unknown>) => this.pileRestart(request),
     scenarioApply: (request: Record<string, unknown>) => this.scenarioApply(request),
+    injectFault: (request: Record<string, unknown>) => this.injectFault(request),
     platformQuery: (request: Record<string, unknown>) => this.platformQuery(request),
     effectiveBillingQuery: (request: Record<string, unknown>) => this.effectiveBillingQuery(request),
     orderList: (request: Record<string, unknown>) => this.orderList(request),
@@ -141,6 +142,38 @@ export class DesktopRuntimeComposition {
     return { scenarioId: scenario.id, appliedTargets }
   }
 
+  async injectFault(request: Record<string, unknown>) {
+    const scope = request.scope as ScenarioScope
+    const target = scope.target
+    const runtime = this.runtimes.get(target.pileId)
+    if (!runtime) throw new Error('当前充电桩未运行')
+    if (isTwoWheelRuntime(runtime)) throw new Error('两轮充电桩不支持汽车充电故障注入')
+    if (runtime.options.pileType !== target.pileType) throw new Error('故障注入的桩型与当前充电桩不匹配')
+    const gunCode = createGunCode(target.gunId)
+    if (!runtime.guns.has(gunCode)) throw new Error('当前充电枪不存在')
+    const runner = this.runners.get(target.pileId)
+    if (!runner) throw new Error('场景运行器不可用')
+
+    const normalizedScope: ScenarioScope = { ...scope, target: { ...target, gunId: gunCode } }
+    const result = await runner.injectFaultWithResult(normalizedScope, request.fault as ScenarioFault)
+    await this.publish()
+
+    const rejectedAll = result.total === 0 || result.rejected === result.total
+    const partial = result.rejected > 0 || (result.applied > 0 && result.queued > 0)
+    const status = rejectedAll ? 'rejected' : partial ? 'partial' : result.queued > 0 ? 'queued' : 'applied'
+    const counts = `已应用 ${result.applied} 枪，已排队 ${result.queued} 枪，拒绝 ${result.rejected} 枪`
+    const reason = status === 'rejected'
+      ? result.total === 0 ? '没有找到可注入的充电枪' : `当前状态不允许注入该故障（${counts}）`
+      : status === 'queued'
+        ? `故障将在下次启动场景时应用（${result.queued} 枪）`
+        : status === 'partial' ? counts : undefined
+
+    return {
+      accepted: status !== 'rejected', status, ...(reason ? { reason } : {}),
+      total: result.total, applied: result.applied, queued: result.queued, rejected: result.rejected,
+    }
+  }
+
   platformQuery(request: Record<string, unknown>): Record<string, unknown> {
     const pileId = String(request.pileId); const runtime = this.runtimes.get(pileId)
     return { pileCode: pileId, ...(runtime?.platformSettingsSnapshot() ?? { workAllowed: true, ratedPowerPercent: 100, history: [], balances: [] }) }
@@ -148,6 +181,7 @@ export class DesktopRuntimeComposition {
 
   effectiveBillingQuery(request: Record<string, unknown>): Record<string, unknown> {
     const pileId = String(request.pileId); const runtime = this.runtimes.get(pileId); const settings = runtime?.platformSettingsSnapshot()
+    if (runtime && isTwoWheelRuntime(runtime)) return { pileCode: pileId, protocolFamily: 'TWO_WHEEL' }
     const settingsRecord = settings && typeof settings === 'object' ? settings as Record<string, unknown> : undefined
     const model = settingsRecord?.billingModel ?? cleanJson(billingModel)
     const modelRecord = model && typeof model === 'object' ? model as Record<string, unknown> : undefined
@@ -251,6 +285,7 @@ export class DesktopRuntimeComposition {
         })
         return {
           ...config,
+          ...(runtime && isTwoWheelRuntime(runtime) ? { activeGearPower: runtime.activeGearPower } : {}),
           protocolFamily: config.protocolFamily ?? 'V16',
           id: config.pileCode,
           status: runtime ? 'RUNNING' : 'STOPPED',

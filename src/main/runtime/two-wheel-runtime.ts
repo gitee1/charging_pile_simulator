@@ -1,8 +1,11 @@
 import { Buffer } from 'node:buffer'
 
+import { TWO_WHEEL_STANDARD_GEAR_COUNT } from '../../core/domain/pile-fields'
 import type { TwoWheelPileCode, GunCode } from '../../core/protocol/message-types'
+import { decodeTwoWheelFrame } from '../../core/protocol/two-wheel-frame'
 import {
   TwoWheelCommand,
+  twoWheelCodecMap,
   twoWheelAllPortStatusRequestCodec,
   twoWheelAllPortStatusCodec,
   twoWheelPortRequestCodec,
@@ -108,19 +111,7 @@ const DEFAULT_PARAMETERS: TwoWheelParameters = {
   extendedStageRatio: [100, 100, 100],
 }
 
-const DEFAULT_BILLING_MODEL = {
-  modelCode: '0001',
-  sharpElectricityRate: '1',
-  sharpServiceRate: '0',
-  peakElectricityRate: '1',
-  peakServiceRate: '0',
-  flatElectricityRate: '1',
-  flatServiceRate: '0',
-  valleyElectricityRate: '1',
-  valleyServiceRate: '0',
-  lossPercent: 0,
-  periods: Array(48).fill(0),
-}
+
 
 export class TwoWheelRuntime {
   readonly ports = new Map<number, TwoWheelPortMachine>()
@@ -165,7 +156,7 @@ export class TwoWheelRuntime {
     for (const gunCode of options.gunCodes) {
       const portNo = Number(gunCode)
       if (!Number.isInteger(portNo) || portNo < 1 || portNo > 255) throw new RangeError(`Invalid two-wheel port code: ${gunCode}`)
-      const machine = new TwoWheelPortMachine({ portNo, now: this.now, gearPower: allGearPower(this.parameters) })
+      const machine = new TwoWheelPortMachine({ portNo, now: this.now, gearPower: allGearPower(this.parameters), gearStageRatio: allGearStageRatio(this.parameters) })
       this.ports.set(portNo, machine)
       this.guns.set(gunCode, machine)
     }
@@ -174,6 +165,7 @@ export class TwoWheelRuntime {
   get state(): TwoWheelTcpClientState | 'stopped' { return this.started ? (this.transport.state ?? 'online') : 'stopped' }
   get connected(): boolean { return this.transport.state === 'online' }
   get loggedIn(): boolean { return this.connected }
+  get activeGearPower(): readonly number[] { return this.parameters.gearPower.slice(0, TWO_WHEEL_STANDARD_GEAR_COUNT) }
   get lastProtocolError(): Error | undefined { return this.protocolError }
 
   async start(signal?: AbortSignal): Promise<void> {
@@ -287,10 +279,19 @@ export class TwoWheelRuntime {
 
   async setGear(gunCode: string, gear: number): Promise<boolean> {
     const machine = this.machine(gunCode)
-    const accepted = machine.setGear(gear)
-    if (accepted && machine.isCharging) await this.sendStageReport(machine)
+    if (!machine.isCharging || !Number.isInteger(gear) || gear < 1 || gear > this.parameters.gearPower.length || gear > TWO_WHEEL_STANDARD_GEAR_COUNT) return false
+    const at = this.now()
+    const before = machine.snapshot(at)
+    if (!machine.setGear(gear, at)) {
+      await this.sendSettlementIfNeeded(machine)
+      await this.publishRealtime()
+      return false
+    }
+    if (before.gear === gear) return true
+    // Platform billing uses measured power, not device-side stage reporting.
+    if (this.connected && before.chargeType !== 4) await this.sendStageReport(before, machine.snapshot(at))
     await this.publishRealtime()
-    return accepted
+    return true
   }
 
   async takeGun(gunCode: string): Promise<boolean> { throw new Error(`两轮充电桩没有取枪操作（端口 ${gunCode}）`) }
@@ -300,10 +301,22 @@ export class TwoWheelRuntime {
 
   platformSettingsSnapshot(): Record<string, unknown> {
     return {
-      workAllowed: true,
-      ratedPowerPercent: 100,
-      effectivePowerCapKw: '0.500',
-      billingModel: DEFAULT_BILLING_MODEL,
+      protocolFamily: 'TWO_WHEEL',
+      twoWheelParameters: {
+        mode: this.parameters.mode,
+        volume: this.parameters.volume,
+        localCoinMinutes: this.parameters.localCoinMinutes,
+        localCardMinutes: this.parameters.localCardMinutes,
+        cardFee: this.parameters.cardFee,
+        cardRefund: this.parameters.cardRefund,
+        gearPower: this.parameters.gearPower.slice(0, TWO_WHEEL_STANDARD_GEAR_COUNT),
+        stageRatio: this.parameters.stageRatio.slice(0, TWO_WHEEL_STANDARD_GEAR_COUNT),
+        fullStop: this.parameters.fullStop,
+        floatPower: this.parameters.floatPower,
+        floatSeconds: this.parameters.floatSeconds,
+        deductionSeconds: this.parameters.deductionSeconds,
+        temperatureProtection: this.parameters.temperatureProtection,
+      },
       history: [],
       balances: [...this.cardBalances.entries()].map(([card, balance]) => ({ card: String(card), balanceCents: String(balance) })),
     }
@@ -361,7 +374,7 @@ export class TwoWheelRuntime {
   private readonly onProtocolFrame = (event: TwoWheelProtocolFrameEvent): void => {
     if (!this.options.frameLog) return
     const command = event.command
-    const gunId = inferGunId(command, event.rawHex) ?? this.options.gunCodes[0]
+    const gunId = inferGunId(event) ?? '-'
     void this.options.frameLog.appendFrameEvent({
       timestamp: event.at,
       pileId: this.options.pileCode,
@@ -443,8 +456,12 @@ export class TwoWheelRuntime {
           return
         }
         this.parameters = cloneParameters(parameters)
-        for (const machine of this.ports.values()) machine.updateGearPower(allGearPower(this.parameters))
+        for (const machine of this.ports.values()) {
+          machine.updateGearPower(allGearPower(this.parameters))
+          machine.updateGearStageRatio(allGearStageRatio(this.parameters))
+        }
         await this.sendResponse(TwoWheelCommand.SET_PARAMETERS_RESPONSE, twoWheelParametersResponseCodec.encode({ result: 0 }), frame.sessionId)
+        await this.options.onRealtimeReported?.(this)
         return
       }
       case TwoWheelCommand.READ_PARAMETERS:
@@ -608,8 +625,8 @@ export class TwoWheelRuntime {
     try { await this.sendActive(TwoWheelCommand.ALL_PORT_STATUS, encodeAllPortStatus(this.statusMessage())) } catch (error) { this.logError(error) }
   }
 
-  private async sendStageReport(machine: TwoWheelPortMachine): Promise<void> {
-    try { await this.sendActive(TwoWheelCommand.STAGE_REPORT, twoWheelStageReportCodec.encode(toStageReport(machine.snapshot()))) } catch (error) { this.logError(error) }
+  private async sendStageReport(before: TwoWheelPortSnapshot, after: TwoWheelPortSnapshot): Promise<void> {
+    try { await this.sendActive(TwoWheelCommand.STAGE_REPORT, twoWheelStageReportCodec.encode(toStageReport(before, after))) } catch (error) { this.logError(error) }
   }
 
   private async sendActive(command: number, data: Buffer): Promise<void> { await this.transport.sendActive(command, data) }
@@ -670,15 +687,21 @@ function toSettlement(snapshot: TwoWheelSettlementSnapshot): TwoWheelSettlement 
   }
 }
 
-function toStageReport(snapshot: TwoWheelPortSnapshot) {
-  const currentGear = localGear(snapshot.gear)
-  return { portNo: snapshot.portNo, currentStageMinutes: snapshot.elapsedMinutes, currentGear, nextStageMinutes: snapshot.remainingMinutes, nextGear: currentGear >= 5 ? currentGear : (currentGear + 1) as 1 | 2 | 3 | 4 | 5, stagePower: snapshot.instantaneousPower }
+function toStageReport(before: TwoWheelPortSnapshot, after: TwoWheelPortSnapshot) {
+  return {
+    portNo: after.portNo,
+    currentStageMinutes: before.remainingMinutes,
+    currentGear: localGear(before.gear),
+    nextStageMinutes: after.remainingMinutes,
+    nextGear: localGear(after.gear),
+    stagePower: after.instantaneousPower,
+  }
 }
 
 function b3ChargeType(value: number): 0 | 1 | 4 { return value === 0 || value === 1 || value === 4 ? value : 4 }
 function localChargeType(value: number): 0 | 1 | 4 { return value === 0 || value === 1 || value === 4 ? value : 0 }
 function localConsumptionType(value: number): 0 | 1 | 4 { return value === 0 || value === 1 || value === 4 ? value : 1 }
-function b3Gear(value: number): 0 | 1 | 2 | 3 | 4 { return value <= 0 ? 0 : Math.min(4, Math.max(1, value)) as 1 | 2 | 3 | 4 }
+function b3Gear(value: number): 0 | 1 | 2 | 3 | 4 { return (localGear(value) - 1) as 0 | 1 | 2 | 3 | 4 }
 function localGear(value: number): 1 | 2 | 3 | 4 | 5 { return Math.min(5, Math.max(1, value)) as 1 | 2 | 3 | 4 | 5 }
 
 function encodeAllPortStatus(value: TwoWheelAllPortStatus): Buffer { return twoWheelAllPortStatusCodec.encode(value) }
@@ -687,6 +710,10 @@ function cloneParameters(value: TwoWheelParameters): TwoWheelParameters { return
 
 function allGearPower(parameters: TwoWheelParameters): readonly number[] {
   return [...parameters.gearPower, ...parameters.extendedGearPower]
+}
+
+function allGearStageRatio(parameters: TwoWheelParameters): readonly number[] {
+  return [...parameters.stageRatio, ...parameters.extendedStageRatio.map((ratio) => ratio || 100)]
 }
 
 function normalizeFault(value: string): TwoWheelFaultKind {
@@ -701,13 +728,23 @@ function faultCode(value: TwoWheelFaultKind): number {
   return codes[value]
 }
 
-function inferGunId(command: number | undefined, rawHex: string): string | undefined {
-  if (command === undefined) return undefined
-  const bytes = Buffer.from(rawHex, 'hex')
-  const dataOffset = 9
-  if (command !== undefined && ([TwoWheelCommand.PORT_STATUS, TwoWheelCommand.LOCAL_START, TwoWheelCommand.CARD_START, TwoWheelCommand.REMOTE_START, TwoWheelCommand.REMOTE_STOP, TwoWheelCommand.FAULT, TwoWheelCommand.STAGE_REPORT, TwoWheelCommand.SETTLEMENT] as readonly number[]).includes(command)) {
-    const portNo = bytes[dataOffset + 0]
-    return Number.isInteger(portNo) && portNo > 0 ? String(portNo).padStart(2, '0') : undefined
+function inferGunId(event: TwoWheelProtocolFrameEvent): string | undefined {
+  if (event.error || event.command === undefined) return undefined
+  try {
+    const { command, data } = decodeTwoWheelFrame(Buffer.from(event.rawHex, 'hex'))
+    const message = twoWheelCodecMap[command]?.decode(data)
+    if (message && typeof message === 'object' && 'portNo' in message && typeof message.portNo === 'number') {
+      const { portNo } = message
+      // Protocol 5.8.5: FF means whole pile in C0/C1 and invalid port in B6.
+      if (portNo === 0xff && (
+        command === TwoWheelCommand.FAULT ||
+        command === TwoWheelCommand.FAULT_RESPONSE ||
+        command === TwoWheelCommand.CARD_START
+      )) return undefined
+      return String(portNo).padStart(2, '0')
+    }
+  } catch {
+    // Keep logging the raw frame even if its payload cannot be decoded.
   }
   return undefined
 }

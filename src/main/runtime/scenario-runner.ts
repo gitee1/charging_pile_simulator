@@ -108,6 +108,12 @@ export interface ScenarioRunnerOptions {
   readonly scheduler?: ScenarioScheduler
 }
 export type FaultApplicationResult = 'APPLIED' | 'QUEUED' | 'REJECTED'
+export interface FaultInjectionSummary {
+  readonly total: number
+  readonly applied: number
+  readonly queued: number
+  readonly rejected: number
+}
 export interface ScenarioRuntimePort {
   applyFault(target: ScenarioTarget, fault: ScenarioFault): Promise<Exclude<FaultApplicationResult, 'QUEUED'>>
   hasTarget?(target: ScenarioTarget): boolean
@@ -482,8 +488,16 @@ export class ScenarioRunner {
   async deleteTemplate(id: string): Promise<void> { await this.templateStore.delete(id) }
 
   async injectFault(scope: ScenarioScope, fault: ScenarioFault): Promise<void> {
+    await this.injectFaultWithResult(scope, fault)
+  }
+
+  async injectFaultWithResult(scope: ScenarioScope, fault: ScenarioFault): Promise<FaultInjectionSummary> {
     const command = injectFaultCommandSchema.parse({ scope, fault })
-    for (const target of this.resolveScope(command.scope)) {
+    const targets = this.resolveScope(command.scope)
+    let applied = 0
+    let queued = 0
+    let rejected = 0
+    for (const target of targets) {
       const ownedFault = structuredClone(command.fault)
       const state = this.states.get(targetKey(target))
       if (!state) {
@@ -491,8 +505,11 @@ export class ScenarioRunner {
         queue.push(ownedFault)
         this.pendingFaults.set(targetKey(target), queue)
         await this.logFault(target, ownedFault, 'QUEUED')
-      } else await this.applyFault(target, ownedFault)
+        queued += 1
+      } else if (await this.applyFault(target, ownedFault) === 'APPLIED') applied += 1
+      else rejected += 1
     }
+    return { total: targets.length, applied, queued, rejected }
   }
 
   shouldOmitBms(target: ScenarioTarget, at = this.options.now?.() ?? Date.now()): boolean {
@@ -517,6 +534,8 @@ export class ScenarioRunner {
       return undefined
     const state = this.states.get(targetKey(target))
     if (!state) return undefined
+    if (state.faults.some((fault) => isTransportFault(fault) && fault.type !== 'MERGE_FRAME' &&
+      contexts.some((context) => transportFaultMatches(fault, context)))) return undefined
     const index = state.faults.findIndex((fault) => fault.type === 'MERGE_FRAME')
     if (index < 0) return undefined
     return state.faults.splice(index, 1)[0] as Extract<TransportFault, { type: 'MERGE_FRAME' }>
@@ -619,7 +638,7 @@ export class ScenarioRunner {
     state.stopped = true
     state.failureReason = 'START_FAILURE'
   }
-  private async applyFault(target: ScenarioTarget, fault: ScenarioFault): Promise<void> {
+  private async applyFault(target: ScenarioTarget, fault: ScenarioFault): Promise<Exclude<FaultApplicationResult, 'QUEUED'>> {
     const state = this.requireState(target)
     const result = await this.options.runtimePort?.applyFault(target, structuredClone(fault)) ?? 'APPLIED'
     if (result === 'APPLIED') {
@@ -638,6 +657,7 @@ export class ScenarioRunner {
       if (fault.type === 'ILLEGAL_PERIOD_TOTALS') state.illegalPeriodTotals = structuredClone(fault)
     }
     await this.logFault(target, fault, result)
+    return result
   }
   private async logFault(target: ScenarioTarget, fault: ScenarioFault, result: FaultApplicationResult): Promise<void> {
     await this.options.eventLog?.appendBusinessEvent({
@@ -813,7 +833,7 @@ function isTransportFault(fault: ScenarioFault): fault is TransportFault {
   return TRANSPORT_FAULT_TYPES.includes(fault.type as TransportFault['type'])
 }
 function transportFaultMatches(fault: TransportFault, context: TransportWriteContext): boolean {
-  if (fault.type === 'OMIT_HEARTBEAT') return context.type === 0x03
+  if (fault.type === 'OMIT_FRAME') return context.role === fault.role && context.type === fault.messageType
   if (fault.type === 'PLATFORM_RESPONSE_DELAY') return context.role === 'RESPONSE'
   return true
 }
@@ -825,6 +845,7 @@ export interface TransportWriteContext {
   readonly role: 'ACTIVE' | 'RESPONSE'
   readonly sequence?: number
 }
+export type TransportFaultProvider = (context: TransportWriteContext) => TransportFault | undefined
 export interface TransportBatchFrame {
   readonly wire: Buffer
   readonly context: TransportWriteContext
@@ -860,7 +881,7 @@ export class TransportFaultAdapter {
       await this.write(Buffer.from(validFrame), signal, context)
       return
     }
-    if (fault?.type === 'OMIT_HEARTBEAT') return
+    if (fault?.type === 'OMIT_FRAME') return
     if (fault?.type === 'PLATFORM_RESPONSE_DELAY') await this.delay(fault.delayMs, signal)
     const wire = Buffer.from(validFrame)
     if (fault?.type === 'MERGE_FRAME') {

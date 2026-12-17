@@ -13,6 +13,8 @@ import {
   MessageType,
   pileStartRequestCodec,
   platformStartResponseCodec,
+  remoteStartRequestCodec,
+  remoteStartResponseCodec,
   remoteStopRequestCodec,
   remoteStopResponseCodec,
   transactionRecordCodec,
@@ -256,7 +258,7 @@ describe('desktop runtime composition', () => {
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 
-  it('publishes charging realtime metrics into desktop gun snapshots', async () => {
+  it.each(['remote', 'card'] as const)('publishes %s start, active order and realtime metrics into desktop gun snapshots', async (startSource) => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-charging-metrics-'))
     const platform = new FakePlatform(); const port = await platform.listen()
     const holder: { app?: AppService } = {}
@@ -280,17 +282,27 @@ describe('desktop runtime composition', () => {
       const startedRuntime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
       await vi.waitFor(() => expect(startedRuntime.billingModelValid).toBe(true))
       expect(await app.plugGun({ pileId: pileCode, gunId: gunCode })).toMatchObject({ ok: true, value: { accepted: true } })
-      expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
-      const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
-        ({ body }) => pileStartRequestCodec.decode(body).gunCode === gunCode)
-      platform.send(start.socket, start.sequence, MessageType.PLATFORM_START_RESPONSE,
-        platformStartResponseCodec.encode({
-          transactionId: Buffer.alloc(16, 0x13), pileCode, gunCode,
-          logicalCard: '0000000000000001' as never, balance: 1_000n, result: 1, failureReason: 1,
-        }))
+      const transactionId = Buffer.alloc(16, 0x13)
+      const logicalCard = '0000000000000001' as never
+      if (startSource === 'remote') {
+        platform.send(verify.socket, 100, MessageType.REMOTE_START_REQUEST,
+          remoteStartRequestCodec.encode({
+            transactionId, pileCode, gunCode, logicalCard,
+            physicalCard: Buffer.alloc(8, 0x01), balance: 1_000n,
+          }))
+        const response = await platform.waitForType(MessageType.REMOTE_START_RESPONSE)
+        expect(remoteStartResponseCodec.decode(response.body)).toMatchObject({ result: 1 })
+      } else {
+        expect(await app.startByCard({ pileId: pileCode, gunId: gunCode, card: '0011223344556677' })).toMatchObject({ ok: true, value: { accepted: true } })
+        const start = await platform.waitForType(MessageType.PILE_START_REQUEST,
+          ({ body }) => pileStartRequestCodec.decode(body).gunCode === gunCode)
+        platform.send(start.socket, start.sequence, MessageType.PLATFORM_START_RESPONSE,
+          platformStartResponseCodec.encode({
+            transactionId, pileCode, gunCode, logicalCard, balance: 1_000n, result: 1, failureReason: 1,
+          }))
+      }
 
-      const runtime = (composition as unknown as CompositionInternals).runtimes.get(pileCode)!
-      await vi.waitFor(() => expect(runtime.guns.get(gunCode)?.gunState.phase).toBe('charging'))
+      const activeOrder = { gunCode, phase: 'charging', transactionId: transactionId.toString('hex'), startSource, orderStatus: 'active' }
       await vi.waitFor(async () => {
         const snapshot = await app.execute('getSnapshot', {})
         expect(snapshot, JSON.stringify(snapshot)).toMatchObject({
@@ -300,9 +312,7 @@ describe('desktop runtime composition', () => {
               piles: [{
                 pileCode,
                 guns: [{
-                  gunCode,
-                  phase: 'charging',
-                  transactionId: Buffer.alloc(16, 0x13).toString('hex'),
+                  ...activeOrder,
                   outputVoltageTenths: 2200,
                   outputCurrentTenths: 160,
                   effectivePowerWatts: '7000',
@@ -314,9 +324,22 @@ describe('desktop runtime composition', () => {
           },
         })
       })
-      expect(published.length).toBeGreaterThan(0)
       await platform.waitForType(MessageType.REALTIME_DATA,
-        ({ body }) => body.subarray(0, 16).equals(Buffer.alloc(16, 0x13)))
+        ({ body }) => body.subarray(0, 16).equals(transactionId))
+      await vi.waitFor(() => expect(published.at(-1)).toMatchObject({
+        piles: [{ pileCode, guns: [activeOrder] }],
+      }))
+
+      platform.send(verify.socket, 101, MessageType.REMOTE_STOP_REQUEST,
+        remoteStopRequestCodec.encode({ pileCode, gunCode }))
+      const stop = await platform.waitForType(MessageType.REMOTE_STOP_RESPONSE)
+      expect(remoteStopResponseCodec.decode(stop.body)).toMatchObject({ result: 1 })
+      await vi.waitFor(() => {
+        const snapshot = published.at(-1)
+        expect(snapshot).toMatchObject({ piles: [{ pileCode, guns: [{ gunCode, phase: 'idle' }] }] })
+        expect(snapshot).not.toHaveProperty('piles.0.guns.0.startSource')
+        expect(snapshot).not.toHaveProperty('piles.0.guns.0.orderStatus')
+      })
     } finally { await composition.close(); await app.close(); await platform.close() }
   })
 

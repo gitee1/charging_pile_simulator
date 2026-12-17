@@ -64,6 +64,12 @@ describe('RuntimeCommandService', () => {
     expect(pile[method as keyof typeof pile]).toHaveBeenCalledWith('01')
   })
 
+  it('rejects two-wheel gear commands for a runtime without that control', async () => {
+    const { service } = harness()
+    const result = await service.execute(command({ pileCode: '12345678901234', gunCode: '01', command: 'set-two-wheel-gear', gear: 2 }))
+    expect(result).toMatchObject({ accepted: false, reason: '仅两轮桩支持切换功率档位' })
+  })
+
   it('returns the concrete runtime rejection reason instead of a generic state error', async () => {
     const { service, pile } = harness()
     pile.emergencyStop.mockRejectedValueOnce(new Error('急停已触发'))

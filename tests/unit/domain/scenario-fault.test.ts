@@ -23,7 +23,7 @@ const validFaults = [
   { type: 'CRC_CORRUPTION' },
   { type: 'SPLIT_WRITE', parts: 64 },
   { type: 'MERGE_FRAME' },
-  { type: 'OMIT_HEARTBEAT' },
+  { type: 'OMIT_FRAME', role: 'ACTIVE', messageType: 0x03 },
   { type: 'PLATFORM_RESPONSE_DELAY', delayMs: 300_000 },
   { type: 'BILL_DELAY', delayMs: 86_400_000 },
   { type: 'DUPLICATE_BILL' },
@@ -197,6 +197,8 @@ describe('transportFaultSchema', () => {
       ? { type, parts: 2 }
       : type === 'PLATFORM_RESPONSE_DELAY'
         ? { type, delayMs: 0 }
+        : type === 'OMIT_FRAME'
+          ? { type, role: 'ACTIVE', messageType: 0x03 }
         : { type }
     expect(transportFaultSchema.parse(fault)).toEqual(fault)
   })

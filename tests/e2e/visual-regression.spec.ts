@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures/electron-app'
 
-const viewports = [{ width: 1440, height: 900 }, { width: 1280, height: 720 }, { width: 1024, height: 768 }]
+const viewports = [{ width: 1440, height: 900 }, { width: 1280, height: 720 }, { width: 1024, height: 768 }, { width: 960, height: 640 }]
 const views = [
   { route: 'workbench', marker: 'workbench' }, { route: 'piles', marker: 'pile-config' },
   { route: 'scenarios', marker: 'scenario' }, { route: 'billing', marker: 'billing' },
@@ -121,16 +121,45 @@ for (const viewport of viewports) {
       expect(Math.abs(currentDock!.y + currentDock!.height - viewport.height)).toBeLessThanOrEqual(1)
       if (dockBox) expect(currentDock).toEqual(dockBox)
       else dockBox = currentDock!
+      const workspace = appPage.locator(`[data-view="${view.marker}"].workspace-page`)
+      if (await workspace.count()) {
+        const overflows = await workspace.evaluate((root) => {
+          const layoutRegions = root.querySelectorAll<HTMLElement>('.workspace-page__scroll, .scenario-fields, .order-results, .order-panel')
+          return [root.parentElement!, root, ...layoutRegions].filter((element) => element.scrollWidth > element.clientWidth + 1).map((element) => element.className)
+        })
+        expect(overflows, `${view.route} horizontal overflow at ${viewport.width}px`).toEqual([])
+      }
       await assertNoControlIntersections(appPage, `${view.route} ${viewport.width}x${viewport.height}`)
       const screenshot = await appPage.screenshot({ path: testInfo.outputPath(`${view.route}-${viewport.width}x${viewport.height}.png`), fullPage: false })
       expect(screenshot.byteLength).toBeGreaterThan(10_000)
       await assertScreenshotIsNonBlank(appPage, screenshot, `${view.route} ${viewport.width}x${viewport.height}`)
+      if (viewport.width === 960 && view.route === 'piles') {
+        const lastInput = workspace.locator('[data-field="defaultScenarioId"] input')
+        await lastInput.scrollIntoViewIfNeeded()
+        await expect(lastInput).toBeInViewport({ ratio: 1 })
+        await expect(workspace.getByRole('button', { name: '保存配置' })).toBeInViewport({ ratio: 1 })
+      }
+      if (viewport.width === 960 && view.route === 'scenarios') {
+        const bms = workspace.getByRole('heading', { name: 'BMS 参数' })
+        await bms.scrollIntoViewIfNeeded()
+        await expect(bms).toBeInViewport({ ratio: 1 })
+        await expect(workspace.getByRole('button', { name: '应用场景' })).toBeInViewport({ ratio: 1 })
+      }
+      if (viewport.width === 960 && view.route === 'billing') {
+        const slots = workspace.locator('[data-period-slot]')
+        await expect(slots).toHaveCount(48)
+        await expect(slots.last()).toHaveAttribute('data-period', '2')
+        await slots.last().click()
+        await expect(slots.last()).toHaveAttribute('data-period', '3')
+        await expect(workspace.getByRole('button', { name: '保存', exact: true })).toBeInViewport({ ratio: 1 })
+      }
     }
 
     await appPage.evaluate(() => { location.hash = '#/workbench' })
     await expect(appPage.locator('[data-view="workbench"]')).toBeVisible()
-    await expect(appPage.getByRole('button', { name: /交流桩 10000000000999/ })).toBeVisible()
-    await appPage.getByRole('button', { name: /交流桩 10000000000999/ }).click()
+    const selectedPile = appPage.locator('.pile-main').filter({ hasText: '10000000000999' })
+    await expect(selectedPile).toBeVisible()
+    await selectedPile.click()
     await expect(appPage.locator('[data-testid="gun-grid"] .gun-panel')).toHaveCount(2)
     const tracks = await appPage.locator('.gun-panel').evaluateAll((panels) => panels.map((panel) =>
       [...panel.querySelectorAll<HTMLElement>('[data-metric]')].map((metric) => {

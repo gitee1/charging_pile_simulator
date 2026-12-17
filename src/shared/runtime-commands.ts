@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { TWO_WHEEL_STANDARD_GEAR_COUNT } from '../core/domain/pile-fields'
 
 const pileCode = z.string().regex(/^(?:\d{14}|\d{16})$/, '桩编号必须是14位或16位数字')
 const gunCode = z.string().regex(/^\d{2}$/, '枪编号必须是2位数字')
@@ -26,6 +27,7 @@ export const GunActionCommandSchema = z.discriminatedUnion('command', [
   z.object({ ...base, command: z.enum(['take', 'return', 'plug', 'unplug']) }).strict(),
   startCommand,
   z.object({ ...base, command: z.enum(['local-start', 'local-stop', 'emergency-stop', 'reset', 'clear-fault']) }).strict(),
+  z.object({ ...base, command: z.literal('set-two-wheel-gear'), gear: z.number().int().min(1).max(TWO_WHEEL_STANDARD_GEAR_COUNT) }).strict(),
   z.object({ ...base, command: z.literal('fault'), reason: z.enum(['device-fault', 'module-fault', 'temperature', 'electronic-lock']) }).strict(),
   z.object({ pileCode, command: z.enum(['disconnect', 'recover', 'restart']) }).strict(),
   z.object({ ...base, command: z.literal('BMS_READY') }).strict(),

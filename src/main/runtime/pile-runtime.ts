@@ -42,7 +42,7 @@ import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-r
 import { PlatformSettingsState, type PlatformSettingsSnapshot } from './platform-settings-state'
 import type {
   ScenarioFault, ScenarioProgressSnapshot, ScenarioRunner, ScenarioRuntimeParameters,
-  ScenarioStopCause, ScenarioTarget, TransportFault, TransportWriteContext,
+  ScenarioStopCause, ScenarioTarget, TransportFault, TransportFaultProvider, TransportWriteContext,
 } from './scenario-runner'
 import { sensitiveRangesForFrame, type SessionLog } from '../persistence/session-log'
 
@@ -57,6 +57,7 @@ export interface PileTransport extends Pick<EventEmitter, 'on' | 'off'> {
     readonly context: TransportWriteContext
   }[], signal?: AbortSignal, fault?: TransportFault): Promise<readonly number[]>
   writeResponse(sequence: number, type: number, body: Buffer, signal?: AbortSignal, fault?: TransportFault, context?: TransportWriteContext): Promise<void>
+  setTransportFaultProvider?(provider: TransportFaultProvider): void
   setPostLoginRecovery?(recovery: (signal: AbortSignal) => Promise<void>): void
 }
 
@@ -279,6 +280,16 @@ export class PileRuntime {
       },
     })
     this.usesPostLoginRecovery = this.transport.setPostLoginRecovery !== undefined
+    if (options.scenarioController) {
+      this.transport.setTransportFaultProvider?.((context) => {
+        const target: ScenarioTarget = {
+          pileId: context.pileId, gunId: context.gunId, pileType: options.pileType,
+        }
+        const fault = options.scenarioController?.takeTransportFault(target, context)
+        if (fault?.type === 'OMIT_FRAME') this.recordOmittedFrame(context)
+        return fault
+      })
+    }
     this.transport.setPostLoginRecovery?.((signal) => this.trackRuntimeOperation(this.onOnline(signal)))
     for (const gunCode of options.gunCodes) {
       this.guns.set(gunCode, new GunRuntime({
@@ -1194,6 +1205,10 @@ export class PileRuntime {
     const fault = this.options.scenarioController?.takeTransportFault(target, context)
     await this.transport.writeResponse(sequence, message.type, codec.encode(message.body), this.lifecycleController.signal, fault, context)
     if (!this.started || generation !== this.lifecycleGeneration) return
+    if (fault?.type === 'OMIT_FRAME') {
+      this.recordOmittedFrame(context)
+      return
+    }
     if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
@@ -1369,7 +1384,9 @@ export class PileRuntime {
       message.type, codec.encode(message.body), signal ?? this.lifecycleController.signal, fault, context,
     )
     if (!this.started || generation !== this.lifecycleGeneration) return undefined
-    if (!this.transport.protocolFrameEvents) {
+    if (fault?.type === 'OMIT_FRAME') {
+      this.recordOmittedFrame({ ...context, sequence })
+    } else if (!this.transport.protocolFrameEvents) {
       this.recordEvent({ at: this.now(), direction: 'out', type: message.type, sequence })
     }
     if (message.type === MessageType.REALTIME_DATA && gunCode) this.notifyRealtimeReported(gunCode)
@@ -1378,6 +1395,16 @@ export class PileRuntime {
 
   private scenarioTarget(gunCode: GunCode) {
     return { pileId: this.options.pileCode, gunId: gunCode, pileType: this.options.pileType }
+  }
+
+  private recordOmittedFrame(context: TransportWriteContext): void {
+    const frameType = `0x${context.type.toString(16).toUpperCase().padStart(2, '0')}`
+    const direction = context.role === 'RESPONSE' ? '平台指令应答帧' : '桩主动发送帧'
+    this.recordEvent({
+      at: this.now(), direction: 'error', type: context.type, sequence: context.sequence,
+      pileCode: context.pileId as PileCode, gunCode: context.gunId as GunCode,
+      detail: `故障模拟漏发${direction} ${frameType}`,
+    })
   }
 
   private takeScenarioStartFailure(gunCode: GunCode) {

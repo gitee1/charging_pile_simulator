@@ -48,6 +48,7 @@ export interface TwoWheelPortMachineOptions {
   readonly portNo: number
   readonly now?: () => number
   readonly gearPower?: readonly number[]
+  readonly gearStageRatio?: readonly number[]
   readonly defaultDurationSeconds?: number
   readonly amountPerKwh?: number
 }
@@ -65,29 +66,36 @@ export const TWO_WHEEL_STOP_REASON = Object.freeze({
 const ZERO_TIME = '000000000000'
 const ZERO_ORDER = '0000000000000000'
 const DEFAULT_GEAR_POWER = [1000, 2000, 3000, 4000, 5000]
+const DEFAULT_GEAR_STAGE_RATIO_PERCENT = 100
 const DEFAULT_DURATION_SECONDS = 60 * 60
+const POWER_MILLISECONDS_PER_WH = 36_000_000 // Protocol power is in tenths of a watt.
 const MAX_PORT_NO = 0xff
 let orderSequence = 0
 
 export class TwoWheelPortMachine {
   private readonly now: () => number
   private gearPower: readonly number[]
+  private gearStageRatio: readonly number[]
   private readonly defaultDurationSeconds: number
   private readonly amountPerKwh: number
   private phase: TwoWheelPortPhase = 'idle'
   private emergencyStopped = false
   private faults: TwoWheelFaultKind[] = []
-  private currentGear = 1
   private session?: {
     source: TwoWheelStartSource
     orderNo: string
     startedAt: number
+    gear: number
+    powerSince: number
+    accumulatedPowerTime: number
     startTime: string
     chargeType: number
     consumptionType: number
     cardNo: number
     amountPerKwh: number
-    durationSeconds?: number
+    baseTimeRemainingMilliseconds?: number
+    baseTimeSince: number
+    stageRatioPercent: number
     energyTarget?: number
     amountTarget?: number
   }
@@ -98,8 +106,11 @@ export class TwoWheelPortMachine {
       throw new RangeError('Two-wheel port number must be from 1 to 255')
     this.now = options.now ?? Date.now
     this.gearPower = [...options.gearPower ?? DEFAULT_GEAR_POWER]
+    this.gearStageRatio = [...options.gearStageRatio ?? this.gearPower.map(() => DEFAULT_GEAR_STAGE_RATIO_PERCENT)]
     if (this.gearPower.length < 1 || this.gearPower.some((value) => !Number.isInteger(value) || value < 0 || value > 0xffff))
       throw new RangeError('Two-wheel gear power must contain unsigned 16-bit values')
+    if (this.gearStageRatio.length !== this.gearPower.length || this.gearStageRatio.some((value) => !Number.isInteger(value) || value < 1 || value > 100))
+      throw new RangeError('Two-wheel gear time ratios must be integers from 1 to 100 for each gear')
     this.defaultDurationSeconds = options.defaultDurationSeconds ?? DEFAULT_DURATION_SECONDS
     this.amountPerKwh = options.amountPerKwh ?? 1
     if (!Number.isSafeInteger(this.defaultDurationSeconds) || this.defaultDurationSeconds < 1)
@@ -127,20 +138,25 @@ export class TwoWheelPortMachine {
       : undefined
     const energyTarget = (chargeType === 1 || chargeType === 3) && durationOrEnergy > 0 ? durationOrEnergy : undefined
     const amountTarget = chargeType === 2 && durationOrEnergy > 0 ? durationOrEnergy : undefined
+    const startedAt = this.now()
     this.session = {
       source: options.source,
-      orderNo: options.orderNo && /^\d{16}$/.test(options.orderNo) ? options.orderNo : createOrderNo(this.now(), this.portNo),
-      startedAt: this.now(),
-      startTime: formatProtocolTime(this.now()),
+      orderNo: options.orderNo && /^\d{16}$/.test(options.orderNo) ? options.orderNo : createOrderNo(startedAt, this.portNo),
+      startedAt,
+      gear: 1,
+      powerSince: startedAt,
+      accumulatedPowerTime: 0,
+      baseTimeSince: startedAt,
+      stageRatioPercent: this.gearStageRatio[0] ?? 100,
+      startTime: formatProtocolTime(startedAt),
       chargeType,
       consumptionType,
       cardNo: options.cardNo ?? 0,
       amountPerKwh,
-      ...(durationSeconds === undefined ? {} : { durationSeconds }),
+      ...(durationSeconds === undefined ? {} : { baseTimeRemainingMilliseconds: durationSeconds * 1000 }),
       ...(energyTarget === undefined ? {} : { energyTarget }),
       ...(amountTarget === undefined ? {} : { amountTarget }),
     }
-    this.currentGear = clampGear(this.currentGear, this.gearPower.length)
     this.phase = 'charging'
     this.settlement = undefined
     return true
@@ -180,17 +196,37 @@ export class TwoWheelPortMachine {
     return true
   }
 
-  setGear(gear: number): boolean {
+  setGear(gear: number, at = this.now()): boolean {
     if (!Number.isInteger(gear) || gear < 1 || gear > this.gearPower.length) return false
-    this.currentGear = gear
+    this.advance(at)
+    if (!this.session || !this.isCharging) return false
+    if (gear !== this.session.gear) {
+      this.accrueTimedDuration(at)
+      this.accrueEnergy(at)
+      this.session.gear = gear
+      this.session.stageRatioPercent = this.gearStageRatio[gear - 1] ?? 100
+    }
     return true
   }
 
   updateGearPower(gearPower: readonly number[]): void {
     if (gearPower.length < 1 || gearPower.some((value) => !Number.isInteger(value) || value < 0 || value > 0xffff))
       throw new RangeError('Two-wheel gear power must contain unsigned 16-bit values')
+    this.accrueEnergy(this.now())
     this.gearPower = [...gearPower]
-    this.currentGear = clampGear(this.currentGear, this.gearPower.length)
+    if (this.session) this.session.gear = Math.min(this.session.gear, this.gearPower.length)
+  }
+
+  updateGearStageRatio(gearStageRatio: readonly number[]): void {
+    if (gearStageRatio.length !== this.gearPower.length || gearStageRatio.some((value) => !Number.isInteger(value) || value < 1 || value > 100))
+      throw new RangeError('Two-wheel gear time ratios must be integers from 1 to 100 for each gear')
+    const at = this.now()
+    this.advance(at)
+    if (this.session && this.phase === 'charging') {
+      this.accrueTimedDuration(at)
+      this.session.stageRatioPercent = gearStageRatio[this.session.gear - 1] ?? 100
+    }
+    this.gearStageRatio = [...gearStageRatio]
   }
 
   abortStart(): void {
@@ -198,13 +234,13 @@ export class TwoWheelPortMachine {
     if (this.faults.length === 0 && !this.emergencyStopped && this.phase === 'charging') this.phase = 'idle'
   }
 
-  advance(): void {
+  advance(at = this.now()): void {
     if (!this.session || this.phase !== 'charging') return
-    const snapshot = this.snapshot()
-    if (this.reachedTarget(snapshot)) this.finish(this.completionStopReason())
+    const snapshot = this.snapshot(at)
+    if (this.reachedTarget(snapshot, at)) this.finish(this.completionStopReason(), at)
   }
 
-  snapshot(): TwoWheelPortSnapshot {
+  snapshot(at = this.now()): TwoWheelPortSnapshot {
     const session = this.session
     if (!session || this.phase !== 'charging') {
       if (this.settlement) {
@@ -231,7 +267,7 @@ export class TwoWheelPortMachine {
         remainingEnergy: 0,
         chargedEnergy: 0,
         instantaneousPower: 0,
-        gear: this.currentGear,
+        gear: 1,
         amount: 0,
         cardNo: 0,
         stopReason: 0,
@@ -239,12 +275,12 @@ export class TwoWheelPortMachine {
         faults: [...this.faults],
       }
     }
-    const elapsedSeconds = Math.max(0, Math.floor((this.now() - session.startedAt) / 1000))
-    const power = this.gearPower[this.currentGear - 1] ?? 0
-    const chargedEnergy = Math.min(0xffff, Math.floor(power * elapsedSeconds / 36_000))
-    const remainingSeconds = session.durationSeconds === undefined
+    const elapsedSeconds = Math.max(0, Math.floor((at - session.startedAt) / 1000))
+    const power = this.gearPower[session.gear - 1] ?? 0
+    const chargedEnergy = Math.min(0xffff, Math.floor(this.powerTimeAt(at) / POWER_MILLISECONDS_PER_WH))
+    const remainingSeconds = session.baseTimeRemainingMilliseconds === undefined
       ? 0
-      : Math.max(0, session.durationSeconds - elapsedSeconds)
+      : Math.max(0, Math.floor(this.baseTimeRemainingAt(at) * session.stageRatioPercent / 100 / 1000))
     const remainingEnergy = session.energyTarget === undefined
       ? 0
       : Math.max(0, session.energyTarget - chargedEnergy)
@@ -264,7 +300,7 @@ export class TwoWheelPortMachine {
       remainingEnergy,
       chargedEnergy,
       instantaneousPower: power,
-      gear: this.currentGear,
+      gear: session.gear,
       amount,
       cardNo: session.cardNo,
       startSource: session.source,
@@ -272,6 +308,33 @@ export class TwoWheelPortMachine {
       emergencyStopped: this.emergencyStopped,
       faults: [...this.faults],
     }
+  }
+
+  private powerTimeAt(at: number): number {
+    const session = this.session
+    if (!session) return 0
+    return session.accumulatedPowerTime + (this.gearPower[session.gear - 1] ?? 0) * Math.max(0, at - session.powerSince)
+  }
+
+  private baseTimeRemainingAt(at: number): number {
+    const session = this.session
+    if (!session || session.baseTimeRemainingMilliseconds === undefined) return 0
+    const elapsedMilliseconds = Math.max(0, at - session.baseTimeSince)
+    return Math.max(0, session.baseTimeRemainingMilliseconds - elapsedMilliseconds * 100 / session.stageRatioPercent)
+  }
+
+  private accrueTimedDuration(at: number): void {
+    const session = this.session
+    if (!session || session.baseTimeRemainingMilliseconds === undefined || at <= session.baseTimeSince) return
+    session.baseTimeRemainingMilliseconds = this.baseTimeRemainingAt(at)
+    session.baseTimeSince = at
+  }
+
+  private accrueEnergy(at: number): void {
+    const session = this.session
+    if (!session || at <= session.powerSince) return
+    session.accumulatedPowerTime = this.powerTimeAt(at)
+    session.powerSince = at
   }
 
   drainSettlement(): TwoWheelSettlementSnapshot | undefined {
@@ -289,13 +352,13 @@ export class TwoWheelPortMachine {
     return true
   }
 
-  private reachedTarget(snapshot: TwoWheelPortSnapshot): boolean {
+  private reachedTarget(snapshot: TwoWheelPortSnapshot, at: number): boolean {
     const session = this.session
     if (!session) return false
     if (session.energyTarget !== undefined) return snapshot.chargedEnergy >= session.energyTarget
     if (session.amountTarget !== undefined) return snapshot.amount >= session.amountTarget
     if (session.chargeType !== 0) return false
-    return (snapshot.elapsedMinutes * 60 + snapshot.elapsedSeconds) >= (session.durationSeconds ?? this.defaultDurationSeconds)
+    return this.baseTimeRemainingAt(at) <= 0
   }
 
   private completionStopReason(): number {
@@ -306,11 +369,18 @@ export class TwoWheelPortMachine {
     return TWO_WHEEL_STOP_REASON.TIME_COMPLETE
   }
 
-  private finish(stopReason: number): void {
-    const snapshot = this.snapshot()
-    const endTime = formatProtocolTime(this.now())
+  private finish(stopReason: number, at = this.now()): void {
+    this.accrueTimedDuration(at)
+    const snapshot = this.snapshot(at)
+    const baseRemainingSeconds = snapshot.chargeType === 0
+      ? Math.ceil((this.session?.baseTimeRemainingMilliseconds ?? 0) / 1000)
+      : 0
+    const endTime = formatProtocolTime(at)
     this.settlement = {
       ...snapshot,
+      // BB reports un-discounted base time; B1/B3 show the live countdown.
+      remainingMinutes: Math.floor(baseRemainingSeconds / 60),
+      remainingSeconds: baseRemainingSeconds % 60,
       phase: 'settlement-pending',
       status: 0,
       endTime,
@@ -320,10 +390,6 @@ export class TwoWheelPortMachine {
     this.session = undefined
     if (this.faults.length === 0) this.phase = 'settlement-pending'
   }
-}
-
-function clampGear(value: number, length: number): number {
-  return Math.max(1, Math.min(length, value))
 }
 
 function formatProtocolTime(timestamp: number): string {

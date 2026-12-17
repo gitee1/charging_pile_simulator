@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 
-export interface Snapshot { readonly revision: number; readonly piles: readonly { readonly id: string }[] }
+export interface Snapshot { readonly revision: number; readonly piles: readonly ({ readonly id: string; readonly [key: string]: unknown })[] }
 type Result<T> = { ok: true; value: T } | { ok: false; error: { message: string } }
 type EmptyRequest = Record<string, never>
 type RendererApi = { bootstrap(request: EmptyRequest): Promise<Result<unknown>>; getSnapshot(request: EmptyRequest): Promise<Result<unknown>>; subscribe(request: EmptyRequest, callback?: (event: unknown) => void): Promise<Result<{ subscriptionId: string }>>; unsubscribe(request: { subscriptionId: string }): Promise<unknown> }

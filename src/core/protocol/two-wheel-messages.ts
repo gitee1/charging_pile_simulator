@@ -252,6 +252,7 @@ function u16Range(value: number, minimum: number, maximum: number, field: string
   return value
 }
 function parameterRatio(value: number, field: string): number { return u8Range(value, 1, 100, field) }
+function parameterOptionalRatio(value: number, field: string): number { return u8Range(value, 0, 100, field) }
 function validatePrimaryGearPower(values: readonly number[]): readonly number[] {
   for (let index = 1; index < values.length; index += 1) {
     if (values[index] <= values[index - 1]) invalidField('gearPower.order', values)
@@ -445,7 +446,7 @@ export const twoWheelParametersCodec = codec<TwoWheelParameters>(TwoWheelCommand
       floatSeconds: parameterFloatSeconds(readU16(data, 26), 'floatSeconds'), deductionSeconds: parameterDeductionSeconds(readU16(data, 28), 'deductionSeconds'), password: readU16(data, 30),
       temperatureProtection: parameterTemperature(data[32], 'temperatureProtection'),
       extendedGearPower: [0, 1, 2].map((index) => parameterPower(readU16(data, 33 + index * 2), `extendedGearPower[${index}]`)),
-      extendedStageRatio: [0, 1, 2].map((index) => parameterRatio(data[39 + index], `extendedStageRatio[${index}]`)),
+      extendedStageRatio: [0, 1, 2].map((index) => parameterOptionalRatio(data[39 + index], `extendedStageRatio[${index}]`)),
     }
   },
   encode: (message) => {
@@ -453,7 +454,7 @@ export const twoWheelParametersCodec = codec<TwoWheelParameters>(TwoWheelCommand
     const stageRatio = fixedParameterArray(message.stageRatio, 5, 'stageRatio').map((value, index) => parameterRatio(value, `stageRatio[${index}]`))
     if (stageRatio[0] !== 100) invalidField('stageRatio[0]', stageRatio[0])
     const extendedGearPower = fixedParameterArray(message.extendedGearPower, 3, 'extendedGearPower').map((value, index) => u16(parameterPower(value, `extendedGearPower[${index}]`), `extendedGearPower[${index}]`))
-    const extendedStageRatio = fixedParameterArray(message.extendedStageRatio, 3, 'extendedStageRatio').map((value, index) => parameterRatio(value, `extendedStageRatio[${index}]`))
+    const extendedStageRatio = fixedParameterArray(message.extendedStageRatio, 3, 'extendedStageRatio').map((value, index) => parameterOptionalRatio(value, `extendedStageRatio[${index}]`))
     return Buffer.concat([
       Buffer.from([oneOf(message.mode, [0, 1, 2] as const, 'mode'), oneOf(message.volume, [0, 1, 2, 3, 4, 5, 6, 7, 8] as const, 'volume')]),
       u16(parameterMinutes(message.localCoinMinutes, 'localCoinMinutes'), 'localCoinMinutes'), u16(parameterMinutes(message.localCardMinutes, 'localCardMinutes'), 'localCardMinutes'),
@@ -462,7 +463,7 @@ export const twoWheelParametersCodec = codec<TwoWheelParameters>(TwoWheelCommand
       Buffer.from([oneOf(message.fullStop, [0, 1] as const, 'fullStop')]),
       u16(parameterFloatPower(message.floatPower, 'floatPower'), 'floatPower'), u16(parameterFloatSeconds(message.floatSeconds, 'floatSeconds'), 'floatSeconds'), u16(parameterDeductionSeconds(message.deductionSeconds, 'deductionSeconds'), 'deductionSeconds'), u16(message.password, 'password'),
       Buffer.from([parameterTemperature(message.temperatureProtection, 'temperatureProtection')]), ...extendedGearPower,
-      ...extendedStageRatio.map((value, index) => Buffer.from([parameterRatio(value, `extendedStageRatio[${index}]`)])),
+      ...extendedStageRatio.map((value, index) => Buffer.from([parameterOptionalRatio(value, `extendedStageRatio[${index}]`)])),
     ])
   },
 })

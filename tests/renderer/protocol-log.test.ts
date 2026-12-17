@@ -25,6 +25,27 @@ describe('protocol log views', () => {
     expect(store.rolledFileCount).toBe(3)
   })
 
+  it('keeps filtered results stable while the dock displays new and resumed logs', async () => {
+    const logQuery = vi.fn(async () => success('logQuery', { items: [frame(1)] }))
+    const store = createLogsStore({ logQuery } as never)
+    await store.refresh({ type: 0x31 })
+
+    store.pushLive({ ...frame(2), type: 0x03 })
+    expect(store.entries.map((entry) => entry.type)).toEqual([0x31])
+    expect(store.dockEntry?.type).toBe(0x03)
+
+    store.pause()
+    store.pushLive({ ...frame(3), type: 0x04 })
+    expect(store.dockEntry?.type).toBe(0x03)
+    await store.resume()
+    expect(store.dockEntry?.type).toBe(0x04)
+    expect(logQuery).toHaveBeenLastCalledWith({ pageSize: 100, type: 0x31 })
+
+    await store.refresh({})
+    store.pushLive({ ...frame(4), type: 0x07 })
+    expect(store.entries[0].type).toBe(0x07)
+  })
+
   it('pauses rendering while counting backlog and refreshes on resume', async () => {
     const logQuery = vi.fn(async () => success('logQuery', { items: [frame(1)], malformed: [], rolledFileCount: 1 }))
     const store = createLogsStore({ logQuery } as never)

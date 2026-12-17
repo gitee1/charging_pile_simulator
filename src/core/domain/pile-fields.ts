@@ -1,5 +1,8 @@
+export const MAX_CONFIGURED_PILES = 1_000
+
 export type FieldControl = 'text' | 'number' | 'decimal' | 'select' | 'number-list'
 export type ProtocolFamily = 'V16' | 'TWO_WHEEL'
+export const TWO_WHEEL_STANDARD_GEAR_COUNT = 5
 
 interface ConnectionPileInput {
   gunQrCodeLinks?: Record<string, string>
