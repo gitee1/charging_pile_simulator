@@ -61,6 +61,7 @@ export interface GunRuntimeOptions {
   readonly chargingRealtimeIntervalSeconds?: number
   readonly scheduler?: RuntimeScheduler
   readonly scenarioParameters?: () => ScenarioRuntimeParameters | undefined
+  readonly scenarioAmountLimit4?: () => bigint | undefined
   readonly settlementTimeoutMs?: number
   readonly onStartAttemptChanged?: () => void
   readonly onAuthAttemptChanged?: (attempt: AuthAttempt | undefined) => void
@@ -331,6 +332,7 @@ export class GunRuntime {
       transactionId: attempt.transactionId.toString('hex'),
       totalEnergyTenThousandths: snapshot.totalEnergy4,
       totalAmountTenThousandths: snapshot.totalAmount4,
+      reachedAmountLimit4: this.billingEngine?.reachedAmountLimit4,
       socPercent: snapshot.socPercent,
       elapsedMilliseconds: this.simulatedElapsedMilliseconds,
       capturedAt: snapshot.endTime.getTime(),
@@ -753,7 +755,8 @@ export class GunRuntime {
     const snapshot = this.currentBillingSnapshot(now)
     if (!snapshot) return false
     const balanceTenThousandths = balance * 100n
-    if (snapshot.totalAmount4 < balanceTenThousandths) return false
+    if (snapshot.totalAmount4 < balanceTenThousandths &&
+      this.billingEngine?.reachedAmountLimit4 !== balanceTenThousandths) return false
     await this.dispatch({ type: 'stopCharging', now, cause: 'amount-target', snapshot })
     return true
   }
@@ -763,11 +766,15 @@ export class GunRuntime {
     const at = Math.max(now, this.billingAt)
     if (at === this.billingAt) return
     const speed = this.scenarioParameters()?.speed ?? this.options.billingSpeed ?? 1
+    const balance4 = this.state.startAttempt ? this.state.startAttempt.balance * 100n : undefined
+    const target4 = this.options.scenarioAmountLimit4?.()
+    const amountLimit4 = target4 !== undefined && (balance4 === undefined || target4 < balance4) ? target4 : balance4
     this.updatePowerSnapshot()
     this.billingEngine.advance({
       systemTimeMs: at,
       powerWatts: this.effectivePowerWatts,
       speed,
+      amountLimit4,
     })
     this.simulatedElapsedMilliseconds += BigInt(at - this.billingAt) * BigInt(speed)
     this.billingAt = at

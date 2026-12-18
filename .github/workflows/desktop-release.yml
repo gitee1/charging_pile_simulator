@@ -1,0 +1,171 @@
+name: Publish desktop release
+run-name: Package ${{ github.ref_name }} for Windows and macOS
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+concurrency:
+  group: desktop-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+  ASSET_PREFIX: charging-pile-simulator-${{ github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Verify the package version and install pnpm
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(node -p 'require("./package.json").version')" = "${RELEASE_TAG#v}"
+          npm install --global --ignore-scripts pnpm@10.33.2
+          pnpm_bin="$(npm prefix --global)"
+          if [[ "$RUNNER_OS" != Windows ]]; then pnpm_bin="$pnpm_bin/bin"; fi
+          echo "$pnpm_bin" >> "$GITHUB_PATH"
+      - name: Compile the tagged app
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          # The ignored protocol reference is verified locally; it is not an app build input.
+          pnpm exec electron-vite build
+      - name: Package and verify Windows executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $config = @{
+            directories = @{ output = 'release-ci' }
+            files = @('out/**/*', 'package.json')
+            npmRebuild = $false
+            nsis = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-setup.${ext}' }
+            portable = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-portable.${ext}' }
+          }
+          $config | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 release-win.json
+          pnpm exec electron-builder --config release-win.json --win nsis portable --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = $env:RELEASE_TAG.Substring(1)
+          $app = Get-Item -LiteralPath 'release-ci/win-unpacked/ykc-charger-simulator.exe'
+          if ($app.VersionInfo.ProductVersion -notin @($version, "$version.0")) { throw 'Incorrect Windows app version' }
+          if (!(Test-Path -LiteralPath 'release-ci/win-unpacked/resources/app.asar')) { throw 'App archive not found' }
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          foreach ($kind in @('setup', 'portable')) {
+            $file = Get-Item -LiteralPath "release-ci/$env:ASSET_PREFIX-windows-x64-$kind.exe"
+            if ($file.Length -lt 10000000) { throw "Invalid installer size: $($file.Name)" }
+            Copy-Item -LiteralPath $file.FullName -Destination release-assets
+          }
+      - name: Package and verify the macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          jq -n --arg name "$ASSET_PREFIX-macos-$ARCH.dmg" '{
+            directories: {output:"release-ci"}, files:["out/**/*", "package.json"], npmRebuild:false,
+            mac: {identity:"-", hardenedRuntime:false, notarize:false}, dmg:{artifactName:$name}
+          }' > release-mac.json
+          pnpm exec electron-builder --config release-mac.json --mac dmg "--$ARCH" --publish never
+          image="release-ci/$ASSET_PREFIX-macos-$ARCH.dmg"
+          hdiutil verify "$image"
+          mount_dir="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$(find "$mount_dir" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          plist="$app/Contents/Info.plist"
+          binary="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "${RELEASE_TAG#v}"
+          target="$ARCH"; if [[ "$ARCH" == x64 ]]; then target=x86_64; fi
+          test "$(lipo -archs "$app/Contents/MacOS/$binary")" = "$target"
+          test -s "$app/Contents/Resources/app.asar"
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -F 'Signature=adhoc'
+          mkdir release-assets
+          cp "$image" release-assets/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installers-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Publish and verify the GitHub Release
+    needs: build
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.build.result == 'success'
+        with:
+          path: release-assets
+          pattern: installers-*
+          merge-multiple: true
+      - name: Upload and publish only verified assets
+        if: needs.build.result == 'success'
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-desktop-release.sh
+      - name: Record the result on the release status branch
+        if: always()
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ref="refs/heads/codex/release-$RELEASE_TAG-packages"
+          result="$RUNNER_TEMP/release-result.json"
+          source="$(git rev-parse HEAD)"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [[ "$PUBLISH_RESULT" != success ]]; then
+            phase="$(cat "$RUNNER_TEMP/release-phase.txt" 2>/dev/null || true)"
+            jq -n --arg run "$run" --arg source "$source" --arg build "$BUILD_RESULT" \
+              --arg publish "$PUBLISH_RESULT" --arg phase "$phase" \
+              '{status:"not_verified", run:$run, source_commit:$source, build:$build, publish:$publish, phase:$phase}' > "$result"
+          fi
+          cat "$result"
+          if [[ -n "$(git ls-remote origin "$ref")" ]]; then
+            git fetch --no-tags origin "$ref"
+            git switch --detach FETCH_HEAD
+          fi
+          cp "$result" .github/release-result.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .github/release-result.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "chore: record $RELEASE_TAG release result"
+          git push origin "HEAD:$ref"

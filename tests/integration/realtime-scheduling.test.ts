@@ -12,12 +12,14 @@ import {
   createGunCode,
   createPileCode,
   MessageType,
+  platformStartResponseCodec,
   realtimeDataCodec,
   remoteStartRequestCodec,
   remoteStartResponseCodec,
   remoteStopRequestCodec,
   remoteStopResponseCodec,
   realtimeRequestCodec,
+  transactionRecordCodec,
   type GunCode,
 } from '../../src/core/protocol/messages'
 import { GunRuntime } from '../../src/main/runtime/gun-runtime'
@@ -169,51 +171,134 @@ describe('real-time scheduling', () => {
     })
   })
 
-  it('automatically stops charging when the billed amount reaches the platform balance', async () => {
+  it('does not report or settle over CNY 20 when a charging tick crosses the platform balance', async () => {
     vi.useFakeTimers()
     let now = Date.parse('2026-07-21T06:00:00Z')
     vi.setSystemTime(now)
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')
-    const sent: number[] = []
-    const bills: BillRecord[] = []
+    const bills: ReturnType<typeof transactionRecordCodec.decode>[] = []
     const runtime = new GunRuntime({
       pileCode, gunCode, pileType: 'AC',
       billingModel: {
         modelCode: '0001' as never,
-        sharpElectricityRate: 100_000n as never, sharpServiceRate: 0n as never,
+        sharpElectricityRate: 100_000n as never, sharpServiceRate: 25_000n as never,
         peakElectricityRate: 100_000n as never, peakServiceRate: 0n as never,
         flatElectricityRate: 100_000n as never, flatServiceRate: 0n as never,
         valleyElectricityRate: 100_000n as never, valleyServiceRate: 0n as never,
         lossPercent: 0 as never, periods: Array(48).fill(0) as never,
       },
+      ratedPowerWatts: 7_000n,
       billingSpeed: 3600,
       chargingRealtimeIntervalSeconds: 1,
-      send: async (message) => { sent.push(message.type) },
-      onBill: (bill) => { bills.push(bill) },
+      send: async (message) => {
+        if (message.type === MessageType.TRANSACTION_RECORD) {
+          bills.push(transactionRecordCodec.decode(transactionRecordCodec.encode(message.body)))
+        }
+      },
       now: () => now,
     })
     runtime.startPeriodic()
     await runtime.dispatch({ type: 'plugIn', now })
-    await runtime.dispatch({ type: 'remoteStart', now, request: {
+    const request = remoteStartRequestCodec.decode(remoteStartRequestCodec.encode({
       transactionId: Buffer.alloc(16, 0x71), pileCode, gunCode,
       logicalCard: '0000000000000001' as never,
-      physicalCard: Buffer.alloc(8), balance: 1n,
-    } })
+      physicalCard: Buffer.alloc(8), balance: 2_000n,
+    }))
+    await runtime.dispatch({ type: 'remoteStart', now, request })
     await runtime.dispatch({ type: 'enterCharging', now })
-    sent.length = 0
+
+    for (let tick = 0; tick < 2; tick += 1) {
+      now += 1_000
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    expect(runtime.gunState.phase).toBe('charging')
+    expect(bills).toHaveLength(0)
+    const beforeLimit = realtimeDataCodec.decode(realtimeDataCodec.encode(runtime.realtimeMessage().body))
+    expect(beforeLimit.amountTenThousandths).toBe(175_000n)
 
     now += 1_000
-    vi.setSystemTime(now)
+    // A 0x12 poll can read current billing before the next periodic callback runs.
+    const atLimit = realtimeDataCodec.decode(realtimeDataCodec.encode(runtime.realtimeMessage().body))
     await vi.advanceTimersByTimeAsync(1_000)
 
     expect(runtime.gunState.phase).toBe('idle')
     expect(bills).toHaveLength(1)
-    expect(bills[0]?.record.stopReason).toBe(0x43)
-    expect(bills[0]?.record.totalAmountTenThousandths).toBeGreaterThanOrEqual(100n)
-    expect(sent).toContain(MessageType.REALTIME_DATA)
-    expect(sent).toContain(MessageType.TRANSACTION_RECORD)
+    expect(bills[0]).toMatchObject({
+      stopReason: 0x43,
+      totalAmountTenThousandths: 200_000n,
+      totalEnergyTenThousandths: 160_000n,
+      meterEndTenThousandths: 160_000n,
+      sharp: { energyTenThousandths: 160_000n, lossEnergyTenThousandths: 160_000n, amountTenThousandths: 200_000n },
+    })
+    expect(atLimit).toMatchObject({ amountTenThousandths: 200_000n, energyTenThousandths: 160_000n })
   })
+
+  it('caps a 0x32 VIN order even if rounded protocol energy would otherwise reprice over CNY 20', async () => {
+    vi.useFakeTimers()
+    let now = Date.parse('2026-12-18T07:13:59Z')
+    vi.setSystemTime(now)
+    const pileCode = createPileCode('10000000000001')
+    const gunCode = createGunCode('02')
+    const bills: ReturnType<typeof transactionRecordCodec.decode>[] = []
+    const reports: ReturnType<typeof realtimeDataCodec.decode>[] = []
+    const runtime = new GunRuntime({
+      pileCode, gunCode, pileType: 'DC', ratedPowerWatts: 10_000n,
+      billingModel: {
+        modelCode: '0001' as never,
+        sharpElectricityRate: 0n as never, sharpServiceRate: 0n as never,
+        peakElectricityRate: 1_500_000n as never, peakServiceRate: 200_000n as never,
+        flatElectricityRate: 0n as never, flatServiceRate: 0n as never,
+        valleyElectricityRate: 0n as never, valleyServiceRate: 0n as never,
+        lossPercent: 0 as never, periods: Array(48).fill(1) as never,
+      },
+      chargingRealtimeIntervalSeconds: 15,
+      send: async (message) => {
+        if (message.type === MessageType.REALTIME_DATA) {
+          reports.push(realtimeDataCodec.decode(realtimeDataCodec.encode(message.body)))
+        } else if (message.type === MessageType.TRANSACTION_RECORD) {
+          bills.push(transactionRecordCodec.decode(transactionRecordCodec.encode(message.body)))
+        }
+      },
+      now: () => now,
+    })
+    runtime.startPeriodic()
+    await runtime.dispatch({ type: 'plugIn', now })
+    await runtime.dispatch({ type: 'beginAuthorization', now, method: 'vin', request: {
+      pileCode, gunCode, startMethod: 3, passwordRequired: 0, physicalCard: Buffer.alloc(8),
+      passwordMd5: Buffer.alloc(16), vin: 'LDC123456789ABCDE',
+    } })
+    const response = platformStartResponseCodec.decode(platformStartResponseCodec.encode({
+      transactionId: Buffer.alloc(16, 0x72), pileCode, gunCode,
+      logicalCard: '0000000000000001' as never, balance: 2_000n, result: 1, failureReason: 0,
+    }))
+    await runtime.dispatch({ type: 'authorizationResponse', now, response, generation: runtime.gunState.authAttempt!.generation })
+    await runtime.dispatch({ type: 'enterCharging', now })
+
+    // Replay the amounts on either side of the cap from a 10 kW VIN session.
+    now += 420_254
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(reports.at(-1)?.amountTenThousandths).toBe(198_453n)
+    expect(bills).toHaveLength(0)
+
+    now += 15_009
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(runtime.gunState.phase).toBe('idle')
+    expect(bills).toHaveLength(1)
+    expect(bills[0]).toMatchObject({
+      transactionType: 5, stopReason: 0x43,
+      totalAmountTenThousandths: 199_996n,
+      totalEnergyTenThousandths: 11_764n,
+      totalLossEnergyTenThousandths: 11_764n,
+    })
+    expect(reports.at(-1)).toMatchObject({
+      status: 2, amountTenThousandths: 199_996n, energyTenThousandths: 11_764n,
+    })
+    expect(reports.every((report) => report.amountTenThousandths <= 200_000n)).toBe(true)
+    const peak = bills[0]!.peak
+    expect(peak.lossEnergyTenThousandths * peak.priceHundredThousandths).toBeLessThanOrEqual(200_000n * 100_000n)
+  })
+
   it('preserves state and diagnostics when local bill persistence itself fails', async () => {
     const pileCode = createPileCode('10000000000001')
     const gunCode = createGunCode('01')

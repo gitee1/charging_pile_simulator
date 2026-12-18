@@ -70,6 +70,7 @@ describe('Task11 production runtime integration', () => {
       ratedPowerWatts: 120_000n,
       scenarioController: {
         runtimeParameters: () => parameters,
+        activeAmountLimit4: () => undefined,
         takeTransportFault: () => undefined,
         shouldOmitBms: () => false,
         prepareBillRecords: async (_target: unknown, bill: unknown) => [bill],
@@ -949,7 +950,7 @@ describe('Task11 production runtime integration', () => {
     } finally { await services.close() }
   })
 
-  it('uses the real non-unit cross-period bill amount for the AMOUNT target', async () => {
+  it('settles a cross-tariff AMOUNT target even when protocol precision leaves it just below the cap', async () => {
     vi.useFakeTimers()
     const base = new Date(2026, 0, 1, 0, 29, 59).getTime()
     vi.setSystemTime(base)
@@ -962,12 +963,12 @@ describe('Task11 production runtime integration', () => {
     const scenario = (await services.scenarioStore.load('ac-normal'))!
     runner.applyScenario({
       ...scenario, mode: 'AUTO', powerKw: '1', speed: 3600,
-      endCondition: 'AMOUNT', endTarget: '2.0000', realtimeReportIntervalSeconds: 300,
+      endCondition: 'AMOUNT', endTarget: '20.0000', realtimeReportIntervalSeconds: 300,
     }, { kind: 'CURRENT_GUN', target })
     const crossPeriodModel = {
       ...model,
-      sharpElectricityRate: 100_000n as never, sharpServiceRate: 0n as never,
-      peakElectricityRate: 300_000n as never, peakServiceRate: 0n as never,
+      sharpElectricityRate: 400_000n as never, sharpServiceRate: 0n as never,
+      peakElectricityRate: 1_700_000n as never, peakServiceRate: 0n as never,
       periods: [0, 1, ...Array(46).fill(1)] as never,
     }
     const repository = new InMemoryBillRetryRepository()
@@ -990,9 +991,9 @@ describe('Task11 production runtime integration', () => {
       expect(runner.snapshot(target)).toMatchObject({ stage: 'COMPLETE', stopped: true })
       const bill = repository.list()[0]!.bill.record
       expect(bill.stopReason).toBe(0x43)
-      expect(bill.sharp.energyTenThousandths).toBeGreaterThan(0n)
-      expect(bill.peak.energyTenThousandths).toBeGreaterThan(0n)
-      expect(bill.totalAmountTenThousandths).toBeGreaterThanOrEqual(20_000n)
+      expect(bill.sharp).toMatchObject({ energyTenThousandths: 10_000n, amountTenThousandths: 40_000n })
+      expect(bill.peak).toMatchObject({ energyTenThousandths: 9_411n, amountTenThousandths: 159_995n })
+      expect(bill.totalAmountTenThousandths).toBe(199_995n)
       expect(runner.snapshot(target).amountTenThousandths).toBe(bill.totalAmountTenThousandths)
     } finally { await services.close() }
   })

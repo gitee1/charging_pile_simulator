@@ -47,6 +47,8 @@ type Category = (typeof CATEGORIES)[number];
 const ENERGY_DENOMINATOR = 3_600_000_000n;
 const AMOUNT_RATE_SCALE = 100_000n;
 const PROTOCOL_SCALE = 10_000n;
+const LOSS_ENERGY_DENOMINATOR = ENERGY_DENOMINATOR * 100n;
+const AMOUNT_DENOMINATOR = LOSS_ENERGY_DENOMINATOR * AMOUNT_RATE_SCALE;
 
 const RATE_FIELDS = {
   sharp: ["sharpElectricityRate", "sharpServiceRate"],
@@ -173,7 +175,12 @@ export class BillingEngine {
   private readonly batteryCapacityDeciWh: bigint;
   private readonly initialSocPercent: number;
   private previousSystemTimeMs: number;
-  private readonly wattMilliseconds = emptyAccumulation();
+  private wattMilliseconds = emptyAccumulation();
+  private exhaustedAmountLimit4?: bigint;
+
+  get reachedAmountLimit4(): bigint | undefined {
+    return this.exhaustedAmountLimit4;
+  }
 
   constructor(input: {
     attempt: FrozenStartAttempt<BillingModel>;
@@ -238,6 +245,7 @@ export class BillingEngine {
     powerWatts: bigint;
     speed: number;
     paused?: boolean;
+    amountLimit4?: bigint;
   }): void {
     validateSystemTime(input.systemTimeMs);
     if (input.systemTimeMs < this.previousSystemTimeMs) {
@@ -259,49 +267,87 @@ export class BillingEngine {
       invalidBillingField("orderTimeMs", currentOrderTimeMs);
     }
 
-    const increments = emptyAccumulation();
+    const amountLimit4 = input.amountLimit4;
+    if (amountLimit4 !== undefined) validateNonnegativeBigint(amountLimit4, "amountLimit4");
+    const accumulation = { ...this.wattMilliseconds };
+    // A rounded-down final reading can be below the limit even after accrual must stop.
+    let limitReached = amountLimit4 !== undefined && (
+      (this.exhaustedAmountLimit4 !== undefined && amountLimit4 <= this.exhaustedAmountLimit4) ||
+      this.compareAmountLimit(accumulation, amountLimit4) >= 0
+    );
     if (!input.paused && input.powerWatts !== 0n) {
       let cursor = previousOrderTimeMs;
-      while (cursor < currentOrderTimeMs) {
+      while (!limitReached && cursor < currentOrderTimeMs) {
         const boundary = nextHalfHourBoundary(cursor);
         const sliceEnd = Math.min(currentOrderTimeMs, boundary);
         const elapsedMs = BigInt(sliceEnd - cursor);
         const category = categoryAt(cursor, this.model.periods);
-        increments[category] +=
-          input.powerWatts * elapsedMs * BigInt(input.speed);
+        const before = accumulation[category];
+        accumulation[category] += input.powerWatts * elapsedMs * BigInt(input.speed);
+        if (amountLimit4 !== undefined) {
+          const status = this.compareAmountLimit(accumulation, amountLimit4);
+          limitReached = status >= 0;
+          if (status > 0) {
+            // Limit the energy in this tariff slice, not just the displayed amount.
+            let fit = before;
+            let excess = accumulation[category];
+            while (fit + 1n < excess) {
+              const candidate = (fit + excess) / 2n;
+              accumulation[category] = candidate;
+              if (this.compareAmountLimit(accumulation, amountLimit4) > 0) excess = candidate;
+              else fit = candidate;
+            }
+            accumulation[category] = fit;
+          }
+        }
         cursor = sliceEnd;
       }
     }
 
-    for (const category of CATEGORIES) {
-      this.wattMilliseconds[category] += increments[category];
-    }
+    this.wattMilliseconds = accumulation;
+    this.exhaustedAmountLimit4 = limitReached ? amountLimit4 : undefined;
     this.previousSystemTimeMs = input.systemTimeMs;
+  }
+
+  private billingBucket(category: Category, wattMilliseconds: bigint): BillingSnapshot["buckets"][Category] {
+    const [electricityField, serviceField] = RATE_FIELDS[category];
+    const price5 =
+      (this.model[electricityField] as RawRate) +
+      (this.model[serviceField] as RawRate);
+    const energyWithLoss = wattMilliseconds * BigInt(100 + this.model.lossPercent);
+    return {
+      price5,
+      energy4: new Fraction(wattMilliseconds, ENERGY_DENOMINATOR).roundHalfUp(PROTOCOL_SCALE),
+      lossEnergy4: new Fraction(energyWithLoss, LOSS_ENERGY_DENOMINATOR).roundHalfUp(PROTOCOL_SCALE),
+      amount4: new Fraction(energyWithLoss * price5, AMOUNT_DENOMINATOR).roundHalfUp(PROTOCOL_SCALE),
+    };
+  }
+
+  private compareAmountLimit(accumulation: Record<Category, bigint>, amountLimit4: bigint): -1 | 0 | 1 {
+    let exactCostNumerator = 0n;
+    let transmittedAmount4 = 0n;
+    let repricedCostNumerator = 0n;
+    for (const category of CATEGORIES) {
+      const wattMilliseconds = accumulation[category];
+      if (wattMilliseconds === 0n) continue;
+      const { price5, lossEnergy4, amount4 } = this.billingBucket(category, wattMilliseconds);
+      exactCostNumerator += wattMilliseconds * price5;
+      transmittedAmount4 += amount4;
+      repricedCostNumerator += lossEnergy4 * price5;
+    }
+    // Guard both rounding paths: our summed 0x3B amounts and a platform repricing its rounded energy.
+    const exact = exactCostNumerator * BigInt(100 + this.model.lossPercent) * PROTOCOL_SCALE;
+    const exactLimit = amountLimit4 * AMOUNT_DENOMINATOR;
+    const repricedLimit = amountLimit4 * AMOUNT_RATE_SCALE;
+    if (exact > exactLimit || transmittedAmount4 > amountLimit4 || repricedCostNumerator > repricedLimit) return 1;
+    if (exact === exactLimit || transmittedAmount4 === amountLimit4 || repricedCostNumerator === repricedLimit) return 0;
+    return -1;
   }
 
   snapshot(): BillingSnapshot {
     const buckets = {} as BillingSnapshot["buckets"];
     for (const category of CATEGORIES) {
-      const wattMilliseconds = this.wattMilliseconds[category];
-      const [electricityField, serviceField] = RATE_FIELDS[category];
-      const price5 =
-        (this.model[electricityField] as RawRate) +
-        (this.model[serviceField] as RawRate);
-      const lossMultiplier = BigInt(100 + this.model.lossPercent);
-      buckets[category] = {
-        price5,
-        energy4: new Fraction(wattMilliseconds, ENERGY_DENOMINATOR).roundHalfUp(
-          PROTOCOL_SCALE,
-        ),
-        lossEnergy4: new Fraction(
-          wattMilliseconds * lossMultiplier,
-          ENERGY_DENOMINATOR * 100n,
-        ).roundHalfUp(PROTOCOL_SCALE),
-        amount4: new Fraction(
-          wattMilliseconds * lossMultiplier * price5,
-          ENERGY_DENOMINATOR * 100n * AMOUNT_RATE_SCALE,
-        ).roundHalfUp(PROTOCOL_SCALE),
-      };
+      buckets[category] = this.billingBucket(category, this.wattMilliseconds[category]);
     }
 
     const totalEnergy4 = CATEGORIES.reduce(

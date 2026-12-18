@@ -311,6 +311,37 @@ describe("billing input and output fixed-point conversion", () => {
   });
 });
 
+describe("billing amount limits", () => {
+  it("stops accrual within the first tariff slice and keeps rounded loss energy affordable", () => {
+    const periods = Array(48).fill(2) as PeriodValue[];
+    periods[18] = 0;
+    const model = billingModel({
+      periods,
+      rates: [1_500_000n, 200_000n, 0n, 0n, 0n, 0n, 0n, 0n],
+      lossPercent: 5,
+    });
+    const start = localTime(9, 29, 59);
+    const engine = engineAt(start, { model, meterStart4: 75n });
+    const input = { powerWatts: 2_000n, speed: 3600, amountLimit4: 200_000n };
+
+    engine.advance({ ...input, systemTimeMs: start + 2_000 });
+    expect(engine.reachedAmountLimit4).toBe(200_000n);
+    const snapshot = engine.snapshot();
+    expect(snapshot).toMatchObject({
+      totalEnergy4: 11_204n,
+      totalLossEnergy4: 11_764n,
+      totalAmount4: 199_996n,
+      meterEnd4: 11_279n,
+    });
+    expect(snapshot.buckets.flat.energy4).toBe(0n);
+    const { lossEnergy4, price5 } = snapshot.buckets.sharp;
+    expect(lossEnergy4 * price5).toBeLessThanOrEqual(200_000n * 100_000n);
+
+    engine.advance({ ...input, systemTimeMs: start + 3_000 });
+    expect(engine.snapshot().buckets).toEqual(snapshot.buckets);
+  });
+});
+
 describe("billing fixed vectors", () => {
   it("serializes exact half energy directly to energy4=1", () => {
     const start = localTime(9, 0);

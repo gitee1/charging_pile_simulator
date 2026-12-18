@@ -41,6 +41,7 @@ export interface ScenarioProgressSnapshot {
   readonly transactionId?: string
   readonly totalEnergyTenThousandths: bigint
   readonly totalAmountTenThousandths: bigint
+  readonly reachedAmountLimit4?: bigint
   readonly socPercent: number
   readonly elapsedMilliseconds: bigint
   readonly capturedAt: number
@@ -464,6 +465,15 @@ export class ScenarioRunner {
     return scenario ? structuredClone(scenario) : undefined
   }
 
+  activeAmountLimit4(target: ScenarioTarget): bigint | undefined {
+    const state = this.states.get(targetKey(target))
+    if (!state || state.stopped || state.mode !== 'AUTO') return undefined
+    const condition = state.endCondition
+    return condition?.kind === 'AMOUNT' && condition.autoStop
+      ? condition.exactTarget ?? decimalToScaled(condition.target, 4)
+      : undefined
+  }
+
   runtimeParameters(target: ScenarioTarget): ScenarioRuntimeParameters {
     const live = this.states.get(targetKey(target))?.runtimeParameters
     if (live) return structuredClone(live)
@@ -622,9 +632,12 @@ export class ScenarioRunner {
       case 'ENERGY': return state.progress
         ? state.progress.totalEnergyTenThousandths >= (condition.exactTarget ?? decimalToScaled(condition.target, 4))
         : state.energyWattMilliseconds >= (condition.exactTarget ?? decimalToScaled(condition.target, 4)) * 360_000n
-      case 'AMOUNT': return state.progress
-        ? state.progress.totalAmountTenThousandths >= (condition.exactTarget ?? decimalToScaled(condition.target, 4))
-        : state.amountNumerator >= (condition.exactTarget ?? decimalToScaled(condition.target, 4)) * 3_600_000_000n
+      case 'AMOUNT': {
+        const target4 = condition.exactTarget ?? decimalToScaled(condition.target, 4)
+        return state.progress
+          ? state.progress.reachedAmountLimit4 === target4 || state.progress.totalAmountTenThousandths >= target4
+          : state.amountNumerator >= target4 * 3_600_000_000n
+      }
       case 'DURATION': return (state.progress?.elapsedMilliseconds ?? state.elapsedMilliseconds) >=
         (condition.exactTarget ?? decimalToScaled(condition.target, 0) * 1_000n)
     }

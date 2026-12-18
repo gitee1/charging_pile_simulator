@@ -322,6 +322,7 @@ export class PileRuntime {
           }
         },
         scenarioParameters: () => options.scenarioController?.runtimeParameters(this.scenarioTarget(gunCode)),
+        scenarioAmountLimit4: () => options.scenarioController?.activeAmountLimit4(this.scenarioTarget(gunCode)),
         send: async (message) => {
           const authorization = message.type === MessageType.PILE_START_REQUEST
             ? this.gun(gunCode).gunState.authAttempt
