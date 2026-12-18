@@ -1,0 +1,242 @@
+name: Package charging pile simulator v1.0
+run-name: Package v1.0 for Windows and macOS
+
+on:
+  push:
+    branches: [codex/release-v1.0-packages]
+    paths: [.github/workflows/release-v1.0.yml]
+
+concurrency: release-v1-0-packages
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v1.0
+  RELEASE_COMMIT: dc19c648e19254bec0f5c87108320326925c471e
+  RELEASE_VERSION: '1.0.0'
+  ASSET_PREFIX: charging-pile-simulator-v1.0
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/v1.0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Verify source and install pnpm
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(node -p 'require("./package.json").version')" = "$RELEASE_VERSION"
+          npm install --global --ignore-scripts pnpm@10.33.2
+          pnpm_bin="$(npm prefix --global)"
+          if [[ "$RUNNER_OS" != Windows ]]; then pnpm_bin="$pnpm_bin/bin"; fi
+          echo "$pnpm_bin" >> "$GITHUB_PATH"
+      - name: Compile the tagged app
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          # The Windows build checked the local-only protocol PDF. It is not an app build input.
+          pnpm exec electron-vite build
+      - name: Package and verify Windows executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $config = @{
+            directories = @{ output = 'release-ci' }
+            files = @('out/**/*', 'package.json')
+            npmRebuild = $false
+            nsis = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-setup.${ext}' }
+            portable = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-portable.${ext}' }
+          }
+          $config | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 release-win.json
+          pnpm exec electron-builder --config release-win.json --win nsis portable --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Get-Item -LiteralPath 'release-ci/win-unpacked/ykc-charger-simulator.exe'
+          if ($app.VersionInfo.ProductVersion -ne $env:RELEASE_VERSION) { throw 'Incorrect Windows app version' }
+          if (!(Test-Path -LiteralPath 'release-ci/win-unpacked/resources/app.asar')) { throw 'App archive not found' }
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          foreach ($kind in @('setup', 'portable')) {
+            $file = Get-Item -LiteralPath "release-ci/$env:ASSET_PREFIX-windows-x64-$kind.exe"
+            if ($file.Length -lt 10000000) { throw "Invalid installer size: $($file.Name)" }
+            Get-AuthenticodeSignature -LiteralPath $file.FullName | Format-List Path,Status
+            Copy-Item -LiteralPath $file.FullName -Destination release-assets
+          }
+      - name: Package and verify macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cat > release-mac.json <<'JSON'
+          {
+            "directories": { "output": "release-ci" },
+            "files": ["out/**/*", "package.json"],
+            "npmRebuild": false,
+            "mac": { "identity": "-", "hardenedRuntime": false, "notarize": false },
+            "dmg": { "artifactName": "charging-pile-simulator-v1.0-macos-${arch}.${ext}" }
+          }
+          JSON
+          pnpm exec electron-builder --config release-mac.json --mac dmg "--$ARCH" --publish never
+          image="release-ci/$ASSET_PREFIX-macos-$ARCH.dmg"
+          hdiutil verify "$image"
+          mount_dir="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$(find "$mount_dir" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          plist="$app/Contents/Info.plist"
+          binary="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$RELEASE_VERSION"
+          target="$ARCH"; if [[ "$ARCH" == x64 ]]; then target=x86_64; fi
+          test "$(lipo -archs "$app/Contents/MacOS/$binary")" = "$target"
+          test -s "$app/Contents/Resources/app.asar"
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -F 'Signature=adhoc'
+          mkdir release-assets
+          cp "$image" release-assets/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installers-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  release:
+    name: Attach and verify assets on v1.0
+    needs: build
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/heads/codex/release-v1.0-packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.build.result == 'success'
+        with:
+          path: release-assets
+          pattern: installers-*
+          merge-multiple: true
+      - name: Upload assets without replacing any existing file
+        id: publish
+        if: needs.build.result == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RELEASE_COMMIT"
+          cd release-assets
+          files=(
+            "$ASSET_PREFIX-windows-x64-setup.exe"
+            "$ASSET_PREFIX-windows-x64-portable.exe"
+            "$ASSET_PREFIX-macos-arm64.dmg"
+            "$ASSET_PREFIX-macos-x64.dmg"
+          )
+          checksums="$ASSET_PREFIX-SHA256SUMS.txt"
+          sha256sum "${files[@]}" > "$checksums"
+          files+=("$checksums")
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          by_tag() {
+            gh api --paginate --slurp "$releases?per_page=100" | jq -ce --arg tag "$RELEASE_TAG" '
+              flatten(1) | map(select(.tag_name == $tag)) |
+              if length > 1 then error("multiple releases use the v1.0 tag") else .[0] end' || return $?
+          }
+          # A private repository's unauthenticated 404 is not evidence that a release is missing.
+          release_json="$(gh api --paginate --slurp "$releases?per_page=100" | jq -c --arg tag "$RELEASE_TAG" '
+            flatten(1) | map(select(.tag_name == $tag)) |
+            if length > 1 then error("multiple releases use the v1.0 tag") else .[0] end')"
+          created=false
+          if [[ "$release_json" == null ]]; then
+            cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          充电桩模拟器 v1.0，支持 YKC 汽车充电桩和 YMEB 两轮车充电桩。
+
+          - Windows x64：安装版（`setup.exe`）和便携版（`portable.exe`）。
+          - macOS：Apple 芯片（`arm64.dmg`）和 Intel 芯片（`x64.dmg`）。
+          - Windows 包未做 Authenticode 签名；macOS 应用为 ad-hoc 签名，未做 Apple 公证。系统可能提示无法验证发布者。
+          - 下载后可使用 `SHA256SUMS.txt` 核对文件。
+          NOTES
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title '充电桩模拟器 v1.0' --notes-file "$RUNNER_TEMP/release-notes.md"
+            release_json="$(by_tag)"
+            created=true
+          fi
+          release_id="$(jq -er '.id' <<< "$release_json")"
+          assets_endpoint="$releases/$release_id/assets?per_page=100"
+          list_assets() { gh api --paginate --slurp "$assets_endpoint" | jq -ce 'flatten(1)'; }
+          remote_assets="$(list_assets)"
+          for filename in "${files[@]}"; do
+            count="$(jq --arg name "$filename" '[.[] | select(.name == $name)] | length' <<< "$remote_assets")"
+            if [[ "$count" == 0 ]]; then
+              gh release upload "$RELEASE_TAG" "$filename"
+            elif [[ "$count" != 1 ]]; then
+              echo "Unexpected duplicate asset: $filename" >&2; exit 1
+            fi
+          done
+          verify_assets() {
+            local current filename digest size
+            current="$(list_assets)"
+            for filename in "${files[@]}"; do
+              digest="sha256:$(sha256sum "$filename" | cut -d ' ' -f 1)"
+              size="$(stat -c %s "$filename")"
+              jq -ce --arg name "$filename" --arg digest "$digest" --argjson size "$size" \
+                '.[] | select(.name == $name and .state == "uploaded" and .digest == $digest and .size == $size) |
+                 {name,size,digest,browser_download_url}' <<< "$current" || return 1
+            done
+          }
+          # Only publish a newly created draft after all five files have been confirmed on GitHub.
+          verify_assets > "$RUNNER_TEMP/verified-assets.jsonl"
+          if [[ "$created" == true ]]; then gh release edit "$RELEASE_TAG" --draft=false; fi
+          release_json="$(gh api "$releases/$release_id")"
+          verify_assets > "$RUNNER_TEMP/verified-assets.jsonl"
+          jq -e --arg tag "$RELEASE_TAG" --arg commit "$RELEASE_COMMIT" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --slurpfile assets "$RUNNER_TEMP/verified-assets.jsonl" \
+            'select(.tag_name == $tag) | {status:"verified", run:$run, source_commit:$commit, id, tag_name, html_url, draft, prerelease, assets:$assets}' \
+            <<< "$release_json" > "$RUNNER_TEMP/release-result.json"
+          cat "$RUNNER_TEMP/release-result.json"
+      - name: Record release result on the packaging branch
+        if: always()
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        shell: bash
+        run: |
+          if [[ "$PUBLISH_OUTCOME" == success ]]; then
+            cp "$RUNNER_TEMP/release-result.json" .github/release-v1.0-result.json
+          else
+            jq -n --arg build "$BUILD_RESULT" --arg release "$PUBLISH_OUTCOME" \
+              --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '{status:"not_verified", run:$run, build:$build, release:$release}' > .github/release-v1.0-result.json
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .github/release-v1.0-result.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'chore: record v1.0 installer release result'
+          git push origin HEAD:refs/heads/codex/release-v1.0-packages
