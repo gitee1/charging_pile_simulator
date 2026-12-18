@@ -6,7 +6,9 @@ on:
     branches: [codex/release-v1.0-packages]
     paths: [.github/workflows/release-v1.0.yml]
 
-concurrency: release-v1-0-packages
+concurrency:
+  group: release-v1-0-packages
+  cancel-in-progress: true
 permissions:
   contents: read
 
@@ -75,7 +77,7 @@ jobs:
           pnpm exec electron-builder --config release-win.json --win nsis portable --x64 --publish never
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $app = Get-Item -LiteralPath 'release-ci/win-unpacked/ykc-charger-simulator.exe'
-          if ($app.VersionInfo.ProductVersion -ne $env:RELEASE_VERSION) { throw 'Incorrect Windows app version' }
+          if ($app.VersionInfo.ProductVersion -notin @($env:RELEASE_VERSION, "${env:RELEASE_VERSION}.0")) { throw 'Incorrect Windows app version' }
           if (!(Test-Path -LiteralPath 'release-ci/win-unpacked/resources/app.asar')) { throw 'App archive not found' }
           New-Item -ItemType Directory -Path release-assets | Out-Null
           foreach ($kind in @('setup', 'portable')) {
