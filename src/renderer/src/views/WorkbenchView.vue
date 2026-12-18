@@ -87,5 +87,5 @@ async function exportConfiguration() { const result = await store.exportConfigur
   overflow: auto;
   padding: clamp(12px, 1.15vw, 22px);
 }
-.drawer-host { position: absolute; right: 0; bottom: var(--protocol-dock-height); }
+.drawer-host { position: absolute; right: 12px; bottom: calc(var(--protocol-dock-height) + 12px); }
 </style>

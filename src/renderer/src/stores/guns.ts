@@ -3,6 +3,7 @@ import { reactive } from 'vue'
 import type { PreloadApi } from '../../../preload/api'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
 import type { ProtocolFamily } from '../../../core/domain/pile-fields'
+import { isHttpQrCodeLink, type PlatformGunQrCode } from '../../../shared/qr-code'
 import { getAppStore } from './app-singleton'
 
 export type GunOperation = 'take' | 'return' | 'plug' | 'unplug' | 'localStart' | 'localStop' | 'emergencyStop' | 'reset' | 'clearFault'
@@ -13,6 +14,7 @@ export interface GunSnapshot {
   readonly gunCode: string
   readonly displayName?: string
   readonly qrCodeLink?: string
+  readonly platformQrCode?: PlatformGunQrCode
   readonly portNo?: number
   readonly phase: string
   readonly orderStatus?: string
@@ -106,6 +108,12 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
   const chargedEnergyKwh = twoWheel ? fixed(source.chargedEnergy, 1000, 3) : fixed(source.energyTenThousandths, 10000, 4)
   const amountYuan = twoWheel ? fixed(source.amount, 100, 2) : fixed(source.amountTenThousandths, 10000, 4)
   const phase = text(source.phase) ?? (twoWheel ? twoWheelPhase(source.status) : 'idle')
+  const platformQr = record(source.platformQrCode)
+  const platformQrCode = !twoWheel && (platformQr.qrType === 0 || platformQr.qrType === 1) &&
+    typeof platformQr.link === 'string' && isHttpQrCodeLink(platformQr.link) &&
+    typeof platformQr.receivedAt === 'number' && Number.isFinite(platformQr.receivedAt)
+    ? Object.freeze({ link: platformQr.link, qrType: platformQr.qrType, receivedAt: platformQr.receivedAt })
+    : undefined
   return Object.freeze({
     gunCode: String(source.gunCode ?? (twoWheel ? source.portNo : source.id) ?? index + 1).padStart(2, '0'),
     ...(portNo !== undefined && Number.isInteger(portNo) && portNo >= 1 && portNo <= 255 ? { portNo } : {}),
@@ -118,6 +126,7 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
     ...(source.startSource === 'local' || source.startSource === 'remote' || source.startSource === 'card' || source.startSource === 'vin' ? { startSource: source.startSource } : {}),
     ...(transactionId ? { transactionId } : {}),
     ...(text(source.qrCodeLink) ? { qrCodeLink: text(source.qrCodeLink) } : {}),
+    ...(platformQrCode ? { platformQrCode } : {}),
     ...(twoWheel ? {} : text(source.voltageV) ? { voltageV: text(source.voltageV) } : fixed(source.outputVoltageTenths, 10, 1) ? { voltageV: fixed(source.outputVoltageTenths, 10, 1) } : {}),
     ...(twoWheel ? {} : text(source.currentA) ? { currentA: text(source.currentA) } : fixed(source.outputCurrentTenths, 10, 1) ? { currentA: fixed(source.outputCurrentTenths, 10, 1) } : {}),
     ...(twoWheel ? {} : text(source.powerKw) ? { powerKw: text(source.powerKw) } : fixed(source.effectivePowerWatts, 1000, 3) ? { powerKw: fixed(source.effectivePowerWatts, 1000, 3) } : {}),

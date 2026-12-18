@@ -281,7 +281,13 @@ export class DesktopRuntimeComposition {
           const gunCode = String(normalized.gunCode ?? normalized.id ?? index + 1).padStart(2, '0')
           const link = gunQrCodeLinks[gunCode]
           const displayName = gunDisplayNames[gunCode]
-          return { ...normalized, ...(displayName ? { displayName } : {}), ...(link ? { qrCodeLink: link } : {}) }
+          const platformQrCode = runtime && !isTwoWheelRuntime(runtime) ? runtime.platformQrCodeForGun(gunCode) : undefined
+          return {
+            ...normalized,
+            ...(displayName ? { displayName } : {}),
+            ...(link ? { qrCodeLink: link } : {}),
+            ...(platformQrCode ? { platformQrCode } : {}),
+          }
         })
         return {
           ...config,

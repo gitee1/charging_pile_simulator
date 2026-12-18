@@ -14,6 +14,8 @@ import {
   MessageType,
   pileBalanceResponseCodec,
   platformBalanceUpdateCodec,
+  qrCodeResponseCodec,
+  qrCodeSettingCodec,
   timeSettingCodec,
   timeResponseCodec,
   workResponseCodec,
@@ -35,6 +37,13 @@ import {
 const SAMPLE_PILE_CODE = createPileCode(RAW_SAMPLE_PILE_CODE)
 const SAMPLE_GUN_CODE = createGunCode(RAW_SAMPLE_GUN_CODE)
 const SAMPLE_MODEL_CODE = createModelCode(RAW_SAMPLE_MODEL_CODE)
+
+// Sanitized Weipai Cloud extension vectors; these frames are not in the V1.6 PDF.
+const QR_PREFIX = 'https://qr.example.test/?no='
+const QR_SAMPLES = [
+  { type: 0xf0, bodyHex: `${SAMPLE_PILE_CODE}001c68747470733a2f2f71722e6578616d706c652e746573742f3f6e6f3d` },
+  { type: 0xf1, bodyHex: `${SAMPLE_PILE_CODE}00` },
+] as const
 
 const exhaustiveRegistry: Record<MessageTypeValue, unknown> = codecMap
 void exhaustiveRegistry
@@ -352,6 +361,37 @@ describe('work, time, and model settings', () => {
   })
 })
 
+describe('Weipai Cloud QR downlink extension', () => {
+  it('round-trips the length-prefixed setting and the result (0 = success)', () => {
+    const settingBody = Buffer.from(QR_SAMPLES[0].bodyHex, 'hex')
+    const responseBody = Buffer.from(QR_SAMPLES[1].bodyHex, 'hex')
+    const setting = { pileCode: SAMPLE_PILE_CODE, qrType: 0, prefix: QR_PREFIX } as const
+    expect(qrCodeSettingCodec.decode(settingBody)).toEqual(setting)
+    expect(qrCodeSettingCodec.encode(setting)).toEqual(settingBody)
+    expect(qrCodeResponseCodec.decode(responseBody)).toEqual({ pileCode: SAMPLE_PILE_CODE, result: 0 })
+    expect(qrCodeResponseCodec.encode({ pileCode: SAMPLE_PILE_CODE, result: 1 })).toEqual(Buffer.from(`${SAMPLE_PILE_CODE}01`, 'hex'))
+
+    const perGun = { ...setting, qrType: 1, prefix: 'https://qr.example.test/充电/' } as const
+    const encoded = qrCodeSettingCodec.encode(perGun)
+    expect(encoded[8]).toBe(Buffer.byteLength(perGun.prefix))
+    expect(qrCodeSettingCodec.decode(encoded)).toEqual(perGun)
+  })
+
+  it('rejects inconsistent length, unknown QR type, invalid text and oversize prefixes', () => {
+    const body = Buffer.from(QR_SAMPLES[0].bodyHex, 'hex')
+    expectMessageError(() => qrCodeSettingCodec.decode(body.subarray(0, 8)), 'INVALID_BODY_LENGTH')
+    expectMessageError(() => qrCodeSettingCodec.decode(body.subarray(0, -1)), 'INVALID_BODY_LENGTH')
+    expectMessageError(() => qrCodeSettingCodec.decode(Buffer.concat([body, Buffer.alloc(1)])), 'INVALID_BODY_LENGTH')
+    body[7] = 2
+    expectMessageError(() => qrCodeSettingCodec.decode(body), 'INVALID_FIELD')
+    body[7] = 1
+    body[9] = 0xff
+    expectMessageError(() => qrCodeSettingCodec.decode(body), 'INVALID_FIELD')
+    expectMessageError(() => qrCodeSettingCodec.encode({ pileCode: SAMPLE_PILE_CODE, qrType: 0, prefix: 'a'.repeat(188) }), 'INVALID_FIELD')
+    expectMessageError(() => qrCodeResponseCodec.decode(Buffer.from(`${SAMPLE_PILE_CODE}02`, 'hex')), 'INVALID_FIELD')
+  })
+})
+
 describe('message registry', () => {
   it('contains and dispatches every supported message type', () => {
     const supportedTypes = Object.values(MessageType).sort(
@@ -363,7 +403,7 @@ describe('message registry', () => {
 
     expect(registeredTypes).toEqual(supportedTypes)
     for (const type of supportedTypes) {
-      const sample = Object.values(PROTOCOL_SAMPLES).find(
+      const sample = [...Object.values(PROTOCOL_SAMPLES), ...QR_SAMPLES].find(
         (candidate) => candidate.type === type,
       )
       expect(sample).toBeDefined()

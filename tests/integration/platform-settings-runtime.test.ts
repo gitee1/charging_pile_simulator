@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   billingModelSettingCodec, billingModelSettingResponseCodec, billingModelVerifyResponseCodec, createGunCode, createModelCode,
   createPileCode, MessageType, pileBalanceResponseCodec, platformBalanceUpdateCodec,
-  platformStartResponseCodec, timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
+  platformStartResponseCodec, qrCodeResponseCodec, qrCodeSettingCodec, timeResponseCodec, timeSettingCodec, workResponseCodec, workSettingCodec,
 } from '../../src/core/protocol/messages'
 import { PileRuntime } from '../../src/main/runtime/pile-runtime'
 import { InMemoryBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
@@ -48,10 +48,52 @@ describe('platform setting runtime', () => {
     expect(workResponseCodec.decode(transport.responses[1]!.body).result).toBe(0)
     expect(timeResponseCodec.decode(transport.responses[2]!.body).time.getTime()).toBe(BASE + 5_000)
     expect(billingModelSettingResponseCodec.decode(transport.responses[3]!.body).result).toBe(0)
-    expect(runtime.platformSettingsSnapshot()).toMatchObject({ powerPercent: 50, platformClockOffsetMs: 5_000 })
+    expect(runtime.platformSettingsSnapshot()).toMatchObject({
+      powerPercent: 50, platformClockOffsetMs: 5_000, effectiveClock: BASE + 5_000,
+      lastTimeSync: { platformTimeMs: BASE + 5_000, receivedAt: BASE, offsetMs: 5_000 },
+    })
     expect(settingChanged).toHaveBeenCalledTimes(4)
     expect(() => JSON.stringify(runtime.platformSettingsSnapshot())).not.toThrow()
     await runtime.stop()
+  })
+
+  it('applies pile-wide and per-gun QR codes, then keeps the last good setting after rejected frames', async () => {
+    const transport = new Transport()
+    const secondGun = createGunCode('02')
+    const changed = vi.fn()
+    const runtime = new PileRuntime({ pileCode, pileType: 'AC', gunCodes: [gunCode, secondGun], billingModel: model, transport, now: () => BASE, onPlatformSettingsChanged: changed })
+    await runtime.start()
+    try {
+      const prefix = 'https://qr.example.test/?no='
+      const setting = { pileCode, prefix, qrType: 0 } as const
+      const send = (sequence: number, body: Buffer) => transport.emit('frame', { sequence, encryption: 0, type: 0xf0, body })
+      expect(runtime.platformQrCodeForGun(gunCode)).toBeUndefined()
+      send(11, qrCodeSettingCodec.encode(setting))
+      await vi.waitFor(() => expect(transport.responses).toHaveLength(1))
+      expect(runtime.platformQrCodeForGun(gunCode)).toEqual({ link: `${prefix}${pileCode}`, qrType: 0, receivedAt: BASE })
+      expect(runtime.platformQrCodeForGun(secondGun)).toEqual(runtime.platformQrCodeForGun(gunCode))
+
+      const perGun = qrCodeSettingCodec.encode({ ...setting, qrType: 1 })
+      send(12, perGun)
+      send(13, qrCodeSettingCodec.encode({ ...setting, pileCode: createPileCode('10000000000002') }))
+      send(14, perGun.subarray(0, -1))
+      send(15, qrCodeSettingCodec.encode({ ...setting, prefix: 'ftp://qr.example.test/?no=' }))
+      await vi.waitFor(() => expect(transport.responses).toHaveLength(5))
+      expect(transport.responses.map(({ sequence, type, body }) => [sequence, type, qrCodeResponseCodec.decode(body)])).toEqual(
+        [11, 12, 13, 14, 15].map((sequence, index) => [sequence, 0xf1, { pileCode, result: index < 2 ? 0 : 1 }]),
+      )
+      expect(runtime.platformQrCodeForGun(gunCode)?.link).toBe(`${prefix}${pileCode}01`)
+      expect(runtime.platformQrCodeForGun(secondGun)?.link).toBe(`${prefix}${pileCode}02`)
+      expect(runtime.platformQrCodeForGun('03')).toBeUndefined()
+      const snapshot = runtime.platformSettingsSnapshot()
+      expect(snapshot.qrCode).toEqual({ prefix, qrType: 1, receivedAt: BASE })
+      expect(snapshot.history.map(({ frameType, result }) => [frameType, result])).toEqual(
+        ['applied', 'applied', 'failure', 'failure', 'failure'].map((result) => [0xf0, result]),
+      )
+      expect(changed).toHaveBeenCalledTimes(5)
+    } finally {
+      await runtime.stop()
+    }
   })
 
   it('rejects mismatched identities without changing effective settings', async () => {

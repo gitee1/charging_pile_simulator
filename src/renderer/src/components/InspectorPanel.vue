@@ -6,8 +6,11 @@ import { getDetailsStore, RATE_FIELD_KEYS, type BillingModelDraft, type DetailsS
 import { getAppStore } from '../stores/app-singleton'
 const props = defineProps<{ store?: DetailsStore; selection?: { readonly selectedPileId: string | null; readonly revision?: number; readonly piles?: readonly { readonly id: string; readonly [key: string]: unknown }[] } }>()
 const store = props.store ?? getDetailsStore()
-const detail = computed(() => store.inspector)
 const selection = props.selection ?? getAppStore()
+const detail = computed(() => {
+  const details = store.inspector
+  return !selection || details?.pileCode === selection.selectedPileId ? details : null
+})
 const selectedPileConfig = computed(() => selection?.piles?.find((pile) => pile.id === selection.selectedPileId))
 const rateLabels: Record<(typeof RATE_FIELD_KEYS)[number], string> = {
   sharpElectricityRate: '尖电费', sharpServiceRate: '尖服务费', peakElectricityRate: '峰电费', peakServiceRate: '峰服务费',
@@ -25,6 +28,7 @@ const watts = (deciWatts: number) => (deciWatts / 10).toFixed(1).replace(/[.]0$/
 const minutes = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2).replace(/0+$/, '').replace(/[.]$/, '')) + ' 分钟'
 const referenceMinutes = (baseMinutes: number, ratio: number) => minutes(baseMinutes * ratio / 100)
 const yuanFromTenths = (value: number) => (value / 10).toFixed(1).replace(/[.]0$/, '') + ' 元'
+const clockOffset = (offsetMs: number) => offsetMs === 0 ? '0 ms' : `${offsetMs > 0 ? '快' : '慢'} ${Math.abs(offsetMs).toLocaleString('zh-CN')} ms`
 </script>
 
 <template>
@@ -81,8 +85,38 @@ const yuanFromTenths = (value: number) => (value / 10).toFixed(1).replace(/[.]0$
           </dd>
         </div>
         <div><dt>功率限制</dt><dd>额定功率 {{ detail.ratedPowerPercent ?? 100 }}%<br>有效上限 {{ detail.effectivePowerCapKw || '--' }} kW</dd></div>
-        <div><dt>有效时钟</dt><dd>{{ detail.effectiveClock || '--' }}</dd></div>
       </dl>
+      <section
+        v-if="detail.protocolFamily !== 'TWO_WHEEL'"
+        class="downlink-detail"
+        data-testid="platform-downlinks"
+      >
+        <h3>平台下发</h3>
+        <dl>
+          <div>
+            <dt>平台对时</dt>
+            <dd v-if="detail.lastTimeSync">
+              <strong>{{ detail.lastTimeSync.platformTime }}</strong>
+              <small>接收<br>{{ detail.lastTimeSync.receivedAt }}</small>
+              <small>相对本机 {{ clockOffset(detail.lastTimeSync.offsetMs) }}</small>
+            </dd>
+            <dd v-else class="downlink-empty">未收到对时</dd>
+          </div>
+          <div v-if="detail.effectiveClock">
+            <dt>协议时钟</dt>
+            <dd title="运行快照时间，包含已生效的本地测试偏移，不修改系统时间">{{ detail.effectiveClock }}</dd>
+          </div>
+          <div>
+            <dt>二维码</dt>
+            <dd v-if="detail.qrCode">
+              <strong>{{ detail.qrCode.qrType === 0 ? '整桩共用' : '每枪独立' }}</strong>
+              <small>接收 {{ detail.qrCode.receivedAt }}</small>
+              <small>在枪卡片查看</small>
+            </dd>
+            <dd v-else class="downlink-empty">未收到平台二维码</dd>
+          </div>
+        </dl>
+      </section>
       <section
         v-if="detail.protocolFamily !== 'TWO_WHEEL' && detail.billingModel"
         class="billing-model-detail"
@@ -119,8 +153,8 @@ const yuanFromTenths = (value: number) => (value / 10).toFixed(1).replace(/[.]0$
       </section>
       <section v-if="detail.history.length">
         <h3>平台设置历史</h3><div
-          v-for="entry in detail.history"
-          :key="`${entry.at}:${entry.summary}`"
+          v-for="(entry, index) in detail.history"
+          :key="`${entry.at}:${index}`"
           class="history-row"
         >
           <time>{{ entry.at }}</time><span>{{ entry.summary }}</span>
@@ -176,6 +210,10 @@ dd :deep(.el-tag--success) { --el-tag-text-color: var(--text-success); }
 dd :deep(.el-tag--danger) { --el-tag-text-color: var(--text-danger); }
 .inspector-panel section { margin-top: 15px; }
 .inspector-panel h3 { margin: 0 0 6px; color: var(--text-workspace); font-size: 13px; overflow-wrap: anywhere; }
+.downlink-detail dl { margin-top: 0; }
+.downlink-detail dl div { grid-template-columns: 48px minmax(0, 1fr); }
+.downlink-detail small { display: block; color: var(--text-secondary); font-size: 11px; }
+.downlink-detail .downlink-empty { color: var(--text-secondary); }
 .billing-model-detail, .two-wheel-detail { display: grid; gap: 7px; }
 .billing-model-detail p, .tw-caption, .tw-note {
   margin: 0;

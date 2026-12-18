@@ -85,12 +85,12 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
       </div>
       <ElButton
         class="qr-code-button"
-        aria-label="设置二维码"
-        :type="gun.qrCodeLink ? 'primary' : 'default'"
+        :aria-label="gun.platformQrCode ? '查看平台二维码' : gun.qrCodeLink ? '设置本地二维码' : '设置二维码'"
+        :type="gun.platformQrCode || gun.qrCodeLink ? 'primary' : 'default'"
         plain
         @click="qrCodeOpen = true"
       >
-        <QrCode :size="14" />{{ gun.qrCodeLink ? '二维码' : '设置二维码' }}
+        <QrCode :size="14" />{{ gun.platformQrCode ? '平台二维码' : gun.qrCodeLink ? '本地二维码' : '设置二维码' }}
       </ElButton>
     </header>
     <div class="transaction-line">
@@ -339,6 +339,7 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
       :pile-code="pileCode"
       :gun-code="gun.gunCode"
       :qr-code-link="gun.qrCodeLink"
+      :platform-qr-code="gun.platformQrCode"
       :piles="piles"
     />
     <GunNameDialog

@@ -65,10 +65,17 @@ test('keeps workbench drawers above the persistent protocol dock', async ({}, te
           dockTop: dockBox!.y,
         })
 
-        const content = panel.locator('.drawer-content')
-        await content.evaluate((element) => { element.scrollTop = element.scrollHeight })
-        await expect(panel.getByRole('button', { name: drawer.action })).toBeVisible()
-        await expect(panel.getByRole('button', { name: '关闭抽屉' })).toBeVisible()
+        const action = panel.getByRole('button', { name: drawer.action })
+        await expect(action).toBeInViewport({ ratio: 1 })
+        await expect(panel.getByRole('button', { name: '关闭抽屉' })).toBeFocused()
+        if (drawer.action === '注入故障' && viewport.width === 1280) {
+          await panel.locator('[data-fault-type="ILLEGAL_PERIOD_TOTALS"]').click()
+          const lastField = panel.locator('[data-period-bucket]').last()
+          await lastField.scrollIntoViewIfNeeded()
+          await expect(lastField).toBeInViewport({ ratio: 1 })
+          expect(await panel.locator('.workspace-drawer-scroll').evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+          await expect(action).toBeInViewport({ ratio: 1 })
+        }
         const overflow = await page.evaluate(() => {
           const shell = document.querySelector<HTMLElement>('.shell')!.getBoundingClientRect()
           const bodyStyle = getComputedStyle(document.body)
@@ -87,13 +94,16 @@ test('keeps workbench drawers above the persistent protocol dock', async ({}, te
           shellBottom: viewport.height,
           viewportBottom: viewport.height,
         })
+        await page.mouse.move(120, 76)
         const screenshot = await page.screenshot({
           path: testInfo.outputPath(`${drawer.label}-${viewport.width}x${viewport.height}.png`),
           fullPage: false,
+          animations: 'disabled',
         })
         expect(screenshot.byteLength).toBeGreaterThan(10_000)
-        await panel.getByRole('button', { name: '关闭抽屉' }).click()
+        await page.keyboard.press('Escape')
         await expect(panel).toBeHidden()
+        await expect(page.getByRole('button', { name: drawer.button }).first()).toBeFocused()
       }
     }
     console.log(JSON.stringify(measurements))

@@ -5,6 +5,7 @@ import { crc16Modbus } from './crc16'
 const FRAME_START = 0x68
 const FRAME_FIELDS_LENGTH = 4
 const MAX_DATA_LENGTH = 200
+export const MAX_FRAME_BODY_LENGTH = MAX_DATA_LENGTH - FRAME_FIELDS_LENGTH
 
 export type FrameErrorCode =
   | 'BAD_START'

@@ -77,8 +77,10 @@ const nav = [
 <style scoped>
 .shell {
   --protocol-dock-height: 42px;
+  --shell-left-width: clamp(146px, 10vw, 174px);
+  --shell-right-width: clamp(244px, 16vw, 296px);
   display: grid;
-  grid-template-columns: clamp(146px, 10vw, 174px) minmax(0, 1fr) clamp(244px, 16vw, 296px);
+  grid-template-columns: var(--shell-left-width) minmax(0, 1fr) var(--shell-right-width);
   grid-template-rows: minmax(0, 1fr) var(--protocol-dock-height);
   width: 100%;
   height: 100%;
@@ -159,7 +161,10 @@ const nav = [
   background: var(--surface-muted);
 }
 @media (max-width: 1100px) {
-  .shell { grid-template-columns: 132px minmax(0, 1fr) 224px; }
+  .shell {
+    --shell-left-width: 132px;
+    --shell-right-width: 224px;
+  }
   .left, .right { padding-inline: 10px; }
 }
 </style>

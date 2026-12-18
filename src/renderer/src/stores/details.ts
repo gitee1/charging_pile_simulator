@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 
 import type { PreloadApi } from '../../../preload/api'
+import type { PlatformQrCodeType } from '../../../shared/qr-code'
 import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
 
 export const RATE_FIELD_KEYS = [
@@ -27,6 +28,8 @@ export interface InspectorDetails {
   twoWheelParameters?: TwoWheelParametersDetail
   activeOrder?: { orderId: string; modelCode?: string; clockOffsetMs?: number; ratedPowerKw?: string }
   workAllowed?: boolean; ratedPowerPercent?: number; effectivePowerCapKw?: string; effectiveClock?: string
+  lastTimeSync?: { platformTime: string; receivedAt: string; offsetMs: number }
+  qrCode?: { qrType: PlatformQrCodeType; receivedAt: string }
   balances: readonly { card: string; balanceCents: string; balanceYuan: string }[]
   history: readonly { at: string; summary: string }[]
 }
@@ -87,6 +90,10 @@ function normalizeTwoWheelParameters(value: unknown): TwoWheelParametersDetail |
   }
 }
 
+const PLATFORM_HISTORY_LABELS: Readonly<Partial<Record<number, string>>> = {
+  0x0a: '计费模型', 0x42: '卡余额更新', 0x52: '工作参数设置', 0x56: '平台对时', 0x58: '计费模型设置', 0xf0: '二维码下发',
+}
+
 function normalizeInspector(value: unknown): InspectorDetails {
   const source = record(value); const order = record(source.activeOrder)
   const protocolFamily = source.protocolFamily === 'TWO_WHEEL' ? 'TWO_WHEEL' : source.protocolFamily === 'V16' ? 'V16' : undefined
@@ -97,8 +104,52 @@ function normalizeInspector(value: unknown): InspectorDetails {
     : undefined
   const billingModel = protocolFamily === 'TWO_WHEEL' ? undefined : normalizeBillingModel(source.billingModel ?? source.effectiveBillingModel)
   const balances = Array.isArray(source.balances) ? source.balances.map((entry) => { const item = record(entry); const cents = text(item.balanceCents ?? item.balance); return { card: text(item.card ?? item.physicalCardHex), balanceCents: cents, balanceYuan: yuan(cents) } }) : []
-  const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => { const item = record(entry); return { at: readableTime(item.at ?? item.receivedAt), summary: text(item.summary ?? item.kind) } })
-  return { pileCode: text(source.pileCode), ...(protocolFamily ? { protocolFamily } : {}), ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}), ...(protocolFamily === 'TWO_WHEEL' ? {} : { ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}), ...(text(source.effectiveModelCode ?? source.modelCode) ? { effectiveModelCode: text(source.effectiveModelCode ?? source.modelCode) } : {}) }), ...(billingModel ? { billingModel } : {}), ...(twoWheelParameters ? { twoWheelParameters } : {}), ...(Object.keys(order).length ? { activeOrder: { orderId: text(order.orderId), ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}), ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}), ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}) } } : {}), ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}), ...(Number.isFinite(Number(source.ratedPowerPercent)) ? { ratedPowerPercent: Number(source.ratedPowerPercent) } : {}), ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}), ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}), balances, history }
+  const history = (Array.isArray(source.history) ? source.history : []).slice(-20).reverse().map((entry) => {
+    const item = record(entry)
+    const label = PLATFORM_HISTORY_LABELS[Number(item.frameType)]
+    return {
+      at: readableTime(item.at ?? item.receivedAt),
+      summary: text(item.summary ?? item.kind) || (label ? `${label} · ${item.result === 'applied' ? '已生效' : '未生效'}` : '平台设置'),
+    }
+  })
+  const sync = record(source.lastTimeSync)
+  const lastTimeSync = typeof sync.offsetMs === 'number' && Number.isSafeInteger(sync.offsetMs) &&
+    typeof sync.platformTimeMs === 'number' && Number.isFinite(sync.platformTimeMs) &&
+    typeof sync.receivedAt === 'number' && Number.isFinite(sync.receivedAt)
+    ? { platformTime: readableTime(sync.platformTimeMs), receivedAt: readableTime(sync.receivedAt), offsetMs: sync.offsetMs }
+    : undefined
+  const receivedQr = record(source.qrCode)
+  const qrCode: InspectorDetails['qrCode'] = (receivedQr.qrType === 0 || receivedQr.qrType === 1) &&
+    typeof receivedQr.receivedAt === 'number' && Number.isFinite(receivedQr.receivedAt)
+    ? { qrType: receivedQr.qrType, receivedAt: readableTime(receivedQr.receivedAt) }
+    : undefined
+  const powerPercent = source.powerPercent ?? source.ratedPowerPercent
+  const effectiveModelCode = text(source.effectiveModelCode ?? source.modelCode)
+  return {
+    pileCode: text(source.pileCode),
+    ...(protocolFamily ? { protocolFamily } : {}),
+    ...(text(source.gunCode) ? { gunCode: text(source.gunCode) } : {}),
+    ...(protocolFamily === 'TWO_WHEEL' ? {} : {
+      ...(text(source.localModelCode) ? { localModelCode: text(source.localModelCode) } : {}),
+      ...(effectiveModelCode ? { effectiveModelCode } : {}),
+      ...(lastTimeSync ? { lastTimeSync } : {}),
+      ...(qrCode ? { qrCode } : {}),
+    }),
+    ...(billingModel ? { billingModel } : {}),
+    ...(twoWheelParameters ? { twoWheelParameters } : {}),
+    ...(Object.keys(order).length ? { activeOrder: {
+      orderId: text(order.orderId),
+      ...(text(order.modelCode) ? { modelCode: text(order.modelCode) } : {}),
+      ...(Number.isFinite(Number(order.clockOffsetMs)) ? { clockOffsetMs: Number(order.clockOffsetMs) } : {}),
+      ...(text(order.ratedPowerKw) ? { ratedPowerKw: text(order.ratedPowerKw) } : {}),
+    } } : {}),
+    ...(typeof source.workAllowed === 'boolean' ? { workAllowed: source.workAllowed } : {}),
+    ...(Number.isFinite(Number(powerPercent)) ? { ratedPowerPercent: Number(powerPercent) } : {}),
+    ...(text(source.effectivePowerCapKw) ? { effectivePowerCapKw: text(source.effectivePowerCapKw) } : {}),
+    ...(text(source.effectiveClock) ? { effectiveClock: readableTime(source.effectiveClock) } : {}),
+    balances,
+    history,
+  }
 }
 
 function normalizeOrder(value: unknown): OrderDetails {

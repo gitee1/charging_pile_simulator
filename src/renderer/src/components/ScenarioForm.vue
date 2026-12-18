@@ -11,6 +11,7 @@ const emit = defineEmits<{ 'mode-change': [value: 'AUTO' | 'MANUAL'] }>()
 const form = reactive<ScenarioDraft>(cloneScenario(props.initialScenario ?? createDefaultScenario(props.target.pileType)))
 const scope = ref<'CURRENT_GUN' | 'ALL_SAME_TYPE'>('CURRENT_GUN')
 const validationError = ref('')
+const endUnits = { NONE: '', SOC: '%', ENERGY: 'kWh', AMOUNT: '元', DURATION: '秒' } as const
 watch(() => props.initialScenario, (value) => { if (value) Object.assign(form, cloneScenario(value)) })
 watch(() => form.mode, (value) => emit('mode-change', value))
 
@@ -42,19 +43,36 @@ defineExpose({ form, scope, save, apply, changePileType })
 <template>
   <ElForm
     class="scenario-form"
-    :class="{ 'scenario-form--page': pageLayout }"
+    :class="pageLayout ? 'scenario-form--page' : 'scenario-form--drawer'"
     label-position="top"
+    @submit.prevent
   >
-    <div class="scenario-fields">
+    <div
+      class="scenario-fields"
+      :class="{ 'workspace-drawer-scroll': !pageLayout }"
+    >
       <ElAlert
-        v-if="validationError || store.error"
+        v-if="pageLayout && (validationError || store.error)"
         :title="validationError || store.error"
         type="error"
         show-icon
         :closable="false"
       />
-      <section class="form-section" :class="{ 'workspace-card': pageLayout }">
-        <h2 v-if="pageLayout" class="workspace-card__title">模板信息与推进方式</h2>
+      <section
+        v-if="$slots['runtime-actions']"
+        class="workspace-card runtime-action-card"
+      >
+        <h3 class="workspace-card__title">
+          BMS 操作
+        </h3>
+        <div class="command-group">
+          <slot name="runtime-actions" />
+        </div>
+      </section>
+      <section class="form-section workspace-card">
+        <h3 class="workspace-card__title">
+          模板信息与推进方式
+        </h3>
         <div class="form-grid">
           <ElFormItem
             label="场景 ID"
@@ -138,8 +156,10 @@ defineExpose({ form, scope, save, apply, changePileType })
           </ElFormItem>
         </div>
       </section>
-      <section class="form-section" :class="{ 'workspace-card': pageLayout }">
-        <h2 v-if="pageLayout" class="workspace-card__title">充电参数与结束条件</h2>
+      <section class="form-section workspace-card">
+        <h3 class="workspace-card__title">
+          充电参数与结束条件
+        </h3>
         <div class="form-grid metrics">
           <ElFormItem
             label="充电功率 (kW)"
@@ -222,43 +242,64 @@ defineExpose({ form, scope, save, apply, changePileType })
             />
           </ElFormItem>
         </div>
-        <ElFormItem
-          label="结束条件"
-          data-scenario-field="endCondition"
-        >
-          <ElRadioGroup v-model="form.endCondition">
-            <ElRadioButton value="NONE">
-              不自动停止
-            </ElRadioButton><ElRadioButton value="SOC">
-              SOC
-            </ElRadioButton><ElRadioButton value="ENERGY">
-              电量
-            </ElRadioButton><ElRadioButton value="AMOUNT">
-              金额
-            </ElRadioButton><ElRadioButton value="DURATION">
-              时长
-            </ElRadioButton>
-          </ElRadioGroup>
-        </ElFormItem>
-        <ElFormItem
-          v-if="form.endCondition !== 'NONE'"
-          label="结束目标"
-          data-scenario-field="endTarget"
-        >
-          <ElInput
-            v-model="form.endTarget"
-            inputmode="decimal"
-          />
-        </ElFormItem>
+        <div class="end-rule">
+          <ElFormItem
+            label="结束条件"
+            data-scenario-field="endCondition"
+          >
+            <ElRadioGroup v-model="form.endCondition">
+              <ElRadioButton value="NONE">
+                不自动停止
+              </ElRadioButton><ElRadioButton value="SOC">
+                SOC
+              </ElRadioButton><ElRadioButton value="ENERGY">
+                电量
+              </ElRadioButton><ElRadioButton value="AMOUNT">
+                金额
+              </ElRadioButton><ElRadioButton value="DURATION">
+                时长
+              </ElRadioButton>
+            </ElRadioGroup>
+          </ElFormItem>
+          <ElFormItem
+            v-if="form.endCondition !== 'NONE'"
+            :label="`结束目标 (${endUnits[form.endCondition]})`"
+            data-scenario-field="endTarget"
+          >
+            <ElInput
+              v-model="form.endTarget"
+              inputmode="decimal"
+            />
+          </ElFormItem>
+        </div>
       </section>
-      <section v-if="form.bms" class="form-section" :class="{ 'workspace-card': pageLayout }">
-        <h2 v-if="pageLayout" class="workspace-card__title">BMS 参数</h2>
+      <section
+        v-if="form.bms"
+        class="form-section workspace-card"
+      >
+        <h3 class="workspace-card__title">
+          BMS 参数
+        </h3>
         <BmsFields v-model="form.bms" />
       </section>
     </div>
-    <div class="form-actions" :class="{ 'workspace-card': pageLayout }">
+    <div
+      class="form-actions"
+      :class="pageLayout ? 'workspace-card' : 'workspace-drawer-footer'"
+    >
+      <ElAlert
+        v-if="!pageLayout && (validationError || store.error || store.notice)"
+        class="drawer-feedback"
+        :title="validationError || store.error || store.notice"
+        :type="validationError || store.error ? 'error' : store.noticeType"
+        show-icon
+        :closable="false"
+      />
       <ElFormItem label="作用范围">
-        <ElRadioGroup v-model="scope">
+        <ElRadioGroup
+          v-model="scope"
+          aria-label="场景作用范围"
+        >
           <ElRadioButton value="CURRENT_GUN">
             当前枪
           </ElRadioButton><ElRadioButton value="ALL_SAME_TYPE">
@@ -267,33 +308,52 @@ defineExpose({ form, scope, save, apply, changePileType })
         </ElRadioGroup>
       </ElFormItem>
       <div class="commands">
+        <div
+          class="command-group"
+          role="group"
+          aria-label="阶段操作"
+        >
+          <ElButton @click="store.pause(target.pileId)">
+            <Pause
+              :size="15"
+              aria-hidden="true"
+            />暂停
+          </ElButton>
+          <ElButton @click="store.resume(target.pileId)">
+            <Play
+              :size="15"
+              aria-hidden="true"
+            />继续
+          </ElButton>
+          <ElButton
+            v-if="form.mode === 'MANUAL'"
+            @click="store.nextStage(target.pileId, target.gunId)"
+          >
+            <SkipForward
+              :size="15"
+              aria-hidden="true"
+            />下一阶段
+          </ElButton>
+        </div>
         <div class="command-group">
           <ElButton
             data-testid="scenario-save"
             @click="save"
           >
-            <Save :size="15" />保存模板
+            <Save
+              :size="15"
+              aria-hidden="true"
+            />保存模板
           </ElButton>
           <ElButton
             type="primary"
             data-testid="scenario-apply"
             @click="apply"
           >
-            <Play :size="15" />应用场景
-          </ElButton>
-        </div>
-        <div class="command-group">
-          <ElButton @click="store.pause(target.pileId)">
-            <Pause :size="15" />暂停
-          </ElButton>
-          <ElButton @click="store.resume(target.pileId)">
-            <Play :size="15" />继续
-          </ElButton>
-          <ElButton
-            v-if="form.mode === 'MANUAL'"
-            @click="store.nextStage(target.pileId, target.gunId)"
-          >
-            <SkipForward :size="15" />下一阶段
+            <Play
+              :size="15"
+              aria-hidden="true"
+            />应用场景
           </ElButton>
         </div>
       </div>
@@ -306,65 +366,64 @@ defineExpose({ form, scope, save, apply, changePileType })
   container: scenario-form / inline-size;
   display: flex;
   min-width: 0;
+  min-height: 0;
+  flex: 1;
   flex-direction: column;
-  gap: 10px;
 }
-
-.scenario-fields, .form-section, .command-group { display: contents; }
-.form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
-.segmented-row { display: flex; flex-wrap: wrap; gap: 12px; }
-.segmented-row :deep(.el-form-item) { margin-bottom: 4px; }
-.metrics :deep(.el-input-number), .form-grid :deep(.el-select) { width: 100%; }
-.form-actions {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 0;
-  background: var(--color-surface);
-}
-
-.form-actions :deep(.el-form-item) { margin: 0; }
-.commands { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.commands :deep(.el-button) { margin: 0; }
-.commands :deep(svg) { margin-right: 4px; }
-
-.scenario-form--page { min-height: 0; flex: 1; gap: var(--workspace-gap); }
-.scenario-form--page .scenario-fields {
+.scenario-form--page { gap: var(--workspace-gap); }
+.scenario-fields {
   display: grid;
   min-height: 0;
   flex: 1;
   align-content: start;
-  gap: var(--workspace-gap);
+  gap: var(--workspace-gap, 12px);
+}
+.scenario-form--page .scenario-fields {
   overflow: auto;
   padding-right: 4px;
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
-
-.scenario-form--page .form-section { display: block; }
-.scenario-form--page .workspace-card__title { margin-bottom: 14px; }
-.scenario-form--page .segmented-row { gap: 12px 20px; }
-.scenario-form--page :deep(.el-form-item__label) { height: auto; margin-bottom: 6px; line-height: 1.4; }
-.scenario-form--page .form-section > :deep(.el-form-item:last-child) { margin-bottom: 0; }
-.scenario-form--page .form-actions { flex: none; flex-wrap: wrap; padding: 12px 14px; }
-.scenario-form--page .command-group { display: flex; min-width: 0; flex-wrap: wrap; gap: 6px; }
-.scenario-form--page .commands :deep(.el-button) { min-height: 34px; }
-
-@container scenario-form (max-width: 540px) {
-  .scenario-form--page .form-grid, .scenario-form--page :deep(.bms-grid) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.scenario-form--drawer .workspace-card { padding: 14px; }
+.form-section .workspace-card__title { margin-bottom: 12px; }
+.form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
+.scenario-form :deep(.el-form-item) { min-width: 0; margin-bottom: 12px; }
+.scenario-form :deep(.el-form-item__label) { height: auto; margin-bottom: 6px; color: var(--text-secondary); line-height: 1.4; }
+.form-grid :deep(.el-select), .metrics :deep(.el-input-number) { width: 100%; }
+.segmented-row { display: flex; flex-wrap: wrap; column-gap: 14px; }
+.segmented-row > :deep(.el-form-item) { margin-bottom: 0; }
+.end-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-quiet);
 }
+.end-rule > :deep(.el-form-item) { margin-bottom: 0; }
+.end-rule [data-scenario-field="endTarget"] { width: 134px; }
+.runtime-action-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.form-actions { background: var(--color-surface); }
+.form-actions.workspace-card {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 12px 14px;
+}
+.form-actions > :deep(.el-form-item) { margin: 0; }
+.commands, .command-group { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px; }
+.commands { flex: 1 1 auto; justify-content: flex-end; column-gap: 12px; }
+.command-group :deep(.el-button) { min-height: 34px; margin: 0; }
+.command-group :deep(.el-button > span) { gap: 5px; }
 
+@container scenario-form (max-width: 560px) {
+  .form-grid, .scenario-form :deep(.bms-grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @container scenario-form (max-width: 420px) {
-  .scenario-form--page .commands :deep(.el-button) { padding-inline: 9px; }
-  .scenario-form--page .segmented-row { column-gap: 12px; }
-  .scenario-form--page .segmented-row :deep(.el-radio-button__inner) { padding-inline: 10px; }
-}
-
-@container scenario-form (max-width: 400px) {
-  .form-actions { align-items: stretch; flex-direction: column; }
   .commands { justify-content: flex-start; }
+  .commands :deep(.el-button), .segmented-row :deep(.el-radio-button__inner), .end-rule :deep(.el-radio-button__inner) { padding-inline: 9px; }
 }
 </style>

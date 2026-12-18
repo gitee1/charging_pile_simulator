@@ -42,6 +42,8 @@ import {
   billingModelSettingResponseCodec,
   pileBalanceResponseCodec,
   platformBalanceUpdateCodec,
+  qrCodeResponseCodec,
+  qrCodeSettingCodec,
   timeResponseCodec,
   timeSettingCodec,
   workResponseCodec,
@@ -95,6 +97,8 @@ export const codecMap = {
   [MessageType.BILLING_MODEL_SETTING_RESPONSE]:
     billingModelSettingResponseCodec,
   [MessageType.BILLING_MODEL_SETTING]: billingModelSettingCodec,
+  [MessageType.QR_CODE_SETTING]: qrCodeSettingCodec,
+  [MessageType.QR_CODE_RESPONSE]: qrCodeResponseCodec,
 } as const satisfies Record<MessageTypeValue, RegistryCodec>
 
 export type KnownMessageType = keyof typeof codecMap

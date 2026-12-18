@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import type { PlatformQrCodeType } from '../../shared/qr-code'
 
 export const MessageType = {
   LOGIN_REQUEST: 0x01,
@@ -35,6 +36,9 @@ export const MessageType = {
   TIME_SETTING: 0x56,
   BILLING_MODEL_SETTING_RESPONSE: 0x57,
   BILLING_MODEL_SETTING: 0x58,
+  // Weipai Cloud extension, not part of YKC V1.6.
+  QR_CODE_SETTING: 0xf0,
+  QR_CODE_RESPONSE: 0xf1,
 } as const
 
 export type MessageTypeValue = (typeof MessageType)[keyof typeof MessageType]
@@ -241,6 +245,13 @@ export interface ResultResponse {
 
 export type WorkResponse = ResultResponse
 export type BillingModelSettingResponse = ResultResponse
+export type QrCodeResponse = ResultResponse
+
+export interface QrCodeSetting {
+  pileCode: PileCode
+  qrType: PlatformQrCodeType
+  prefix: string
+}
 
 export interface TimeMessage {
   pileCode: PileCode

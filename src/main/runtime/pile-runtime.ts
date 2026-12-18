@@ -23,6 +23,7 @@ import {
   MessageType,
   platformStartResponseCodec,
   platformBalanceUpdateCodec,
+  qrCodeSettingCodec,
   realtimeRequestCodec,
   remoteStartRequestCodec,
   remoteStopRequestCodec,
@@ -358,8 +359,15 @@ export class PileRuntime {
     return this.billTimers.size
   }
 
-  platformSettingsSnapshot(): PlatformSettingsSnapshot & { readonly localSettings: LocalSettingsSnapshot } {
-    return Object.freeze({ ...this.platformSettings.snapshot(), localSettings: this.localSettingsSnapshot() })
+  platformSettingsSnapshot(): PlatformSettingsSnapshot & { readonly localSettings: LocalSettingsSnapshot; readonly effectiveClock: number } {
+    const settings = this.platformSettings.snapshot()
+    const localSettings = this.localSettingsSnapshot()
+    const effectiveClock = this.now() + settings.platformClockOffsetMs + localSettings.effective.testClockOffsetMs
+    return Object.freeze({ ...settings, localSettings, effectiveClock })
+  }
+
+  platformQrCodeForGun(gunCode: string) {
+    return this.platformSettings.qrCodeForGun(gunCode)
   }
 
   updateLocalSettings(input: { readonly ratedPowerWatts?: bigint; readonly testClockOffsetMs?: number }): LocalSettingsSnapshot {
@@ -372,7 +380,7 @@ export class PileRuntime {
       ratedPowerWatts: input.ratedPowerWatts ?? base.ratedPowerWatts,
       testClockOffsetMs: input.testClockOffsetMs ?? base.testClockOffsetMs,
     }
-    validateCombinedClockOffset(this.now(), this.platformSettingsSnapshot().platformClockOffsetMs, next.testClockOffsetMs)
+    validateCombinedClockOffset(this.now(), this.platformSettings.platformClockOffsetMs, next.testClockOffsetMs)
     if ([...this.guns.values()].some((gun) => gun.hasActiveAttemptOrSettlementEffects)) {
       this.pendingLocalSettings = next
     } else {
@@ -861,14 +869,15 @@ export class PileRuntime {
   }
 
   private async onFrame(frame: DecodedFrame): Promise<void> {
+    const receivedAt = this.now()
     if (!this.transport.protocolFrameEvents) {
-      this.recordEvent({ at: this.now(), direction: 'in', type: frame.type, sequence: frame.sequence })
+      this.recordEvent({ at: receivedAt, direction: 'in', type: frame.type, sequence: frame.sequence })
     }
     if ([
       MessageType.PLATFORM_BALANCE_UPDATE, MessageType.WORK_SETTING,
-      MessageType.TIME_SETTING, MessageType.BILLING_MODEL_SETTING,
+      MessageType.TIME_SETTING, MessageType.BILLING_MODEL_SETTING, MessageType.QR_CODE_SETTING,
     ].includes(frame.type as never)) {
-      const current = this.platformSettingTail.catch(() => undefined).then(() => this.onPlatformSettingFrame(frame))
+      const current = this.platformSettingTail.catch(() => undefined).then(() => this.onPlatformSettingFrame(frame, receivedAt))
       this.platformSettingTail = current.then(() => undefined, () => undefined)
       await current
       return
@@ -990,25 +999,24 @@ export class PileRuntime {
     }
   }
 
-  private async onPlatformSettingFrame(frame: DecodedFrame): Promise<void> {
-    const receivedAt = this.now()
+  private async onPlatformSettingFrame(frame: DecodedFrame, receivedAt: number): Promise<void> {
     let response: { readonly type: number; readonly body: object }
-    let settingsChanged = false
     try {
       if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
         const request = platformBalanceUpdateCodec.decode(frame.body)
         const applied = this.platformSettings.applyBalance(request, receivedAt, frame.body)
-        settingsChanged = applied
         response = { type: MessageType.PILE_BALANCE_RESPONSE, body: {
           pileCode: this.options.pileCode, physicalCard: request.physicalCard, result: applied ? 0 : 1,
         } }
       } else if (frame.type === MessageType.WORK_SETTING) {
         const request = workSettingCodec.decode(frame.body)
         const applied = this.platformSettings.applyWork(request, receivedAt, frame.body)
-        settingsChanged = applied
-        if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
-          workAllowed: request.permission === 1, powerPercent: request.powerPercent,
-        }, receivedAt)
+        if (applied) {
+          const appliedAt = this.now()
+          for (const gun of this.guns.values()) await gun.updatePlatformSettings({
+            workAllowed: request.permission === 1, powerPercent: request.powerPercent,
+          }, appliedAt)
+        }
         response = { type: MessageType.WORK_RESPONSE, body: {
           pileCode: this.options.pileCode, result: applied ? 0 : 1,
         } }
@@ -1017,15 +1025,17 @@ export class PileRuntime {
         const offset = request.time.getTime() - receivedAt
         validateCombinedClockOffset(receivedAt, offset, this.effectiveLocalSettings.testClockOffsetMs)
         const applied = this.platformSettings.applyTime(request, receivedAt, frame.body, offset)
-        settingsChanged = applied
         if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({ platformClockOffsetMs: offset }, receivedAt)
         response = { type: MessageType.TIME_RESPONSE, body: {
           pileCode: this.options.pileCode, time: request.time,
         } }
+      } else if (frame.type === MessageType.QR_CODE_SETTING) {
+        const request = qrCodeSettingCodec.decode(frame.body)
+        const applied = this.platformSettings.applyQrCode(request, receivedAt, frame.body)
+        response = { type: MessageType.QR_CODE_RESPONSE, body: { pileCode: this.options.pileCode, result: applied ? 0 : 1 } }
       } else {
         const request = billingModelSettingCodec.decode(frame.body)
         const applied = this.platformSettings.applyBillingModel(request, receivedAt, frame.body)
-        settingsChanged = applied
         if (applied) for (const gun of this.guns.values()) await gun.updatePlatformSettings({
           billingModel: this.platformSettings.effectiveBillingModel,
         }, receivedAt)
@@ -1034,7 +1044,7 @@ export class PileRuntime {
         } }
       }
     } catch (error) {
-      this.platformSettings.recordFailure(frame.type as 0x42 | 0x52 | 0x56 | 0x58, receivedAt, frame.body, error)
+      this.platformSettings.recordFailure(frame.type as 0x42 | 0x52 | 0x56 | 0x58 | 0xf0, receivedAt, frame.body, error)
       if (frame.type === MessageType.PLATFORM_BALANCE_UPDATE) {
         response = { type: MessageType.PILE_BALANCE_RESPONSE, body: {
           pileCode: this.options.pileCode,
@@ -1044,11 +1054,14 @@ export class PileRuntime {
         response = { type: MessageType.WORK_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       } else if (frame.type === MessageType.TIME_SETTING) {
         response = { type: MessageType.TIME_RESPONSE, body: { pileCode: this.options.pileCode, time: new Date(receivedAt) } }
+      } else if (frame.type === MessageType.QR_CODE_SETTING) {
+        response = { type: MessageType.QR_CODE_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       } else {
         response = { type: MessageType.BILLING_MODEL_SETTING_RESPONSE, body: { pileCode: this.options.pileCode, result: 1 } }
       }
     }
-    if (settingsChanged) this.notifyPlatformSettingsChanged()
+    // Rejected downlinks also add a history entry, without replacing the effective values.
+    this.notifyPlatformSettingsChanged()
     await this.writeResponse(frame.sequence, response)
   }
 

@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { MAX_FRAME_BODY_LENGTH } from '../frame'
 
 import {
   decodeCp56Time2a,
@@ -7,6 +8,7 @@ import {
   writeUIntLE,
 } from '../bytes'
 import {
+  assertBodyLength,
   assertEnum,
   assertUint8,
   createGunCode,
@@ -19,6 +21,8 @@ import {
   type MessageCodec,
   type PileBalanceResponse,
   type PlatformBalanceUpdate,
+  type QrCodeResponse,
+  type QrCodeSetting,
   type TimeResponse,
   type TimeSetting,
   type WorkResponse,
@@ -149,6 +153,46 @@ function timeCodec(type: number): MessageCodec<TimeSetting> {
       ]),
   })
 }
+
+// F0: pile BCD (7), QR type (1), prefix byte length (1), then the exact prefix bytes.
+const QR_CODE_SETTING_HEADER = 9
+const MAX_QR_PREFIX_BYTES = MAX_FRAME_BODY_LENGTH - QR_CODE_SETTING_HEADER
+const qrTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+function validateQrPrefix(prefix: string, byteLength: number): void {
+  if (byteLength < 1 || byteLength > MAX_QR_PREFIX_BYTES || /\s/u.test(prefix) ||
+    [...prefix].some((character) => character.charCodeAt(0) < 0x20 || character.charCodeAt(0) === 0x7f)) {
+    invalidField('prefix', prefix)
+  }
+}
+
+export const qrCodeSettingCodec: MessageCodec<QrCodeSetting> = {
+  type: MessageType.QR_CODE_SETTING,
+  decode(body) {
+    if (body.length < QR_CODE_SETTING_HEADER) assertBodyLength(body, QR_CODE_SETTING_HEADER)
+    const byteLength = body[8]
+    assertBodyLength(body, QR_CODE_SETTING_HEADER + byteLength)
+    const prefix = decodeField('prefix', () => qrTextDecoder.decode(body.subarray(QR_CODE_SETTING_HEADER)))
+    validateQrPrefix(prefix, byteLength)
+    return {
+      pileCode: decodeBcdField(body, 0, 7, 'pileCode', createPileCode),
+      qrType: enumValue(body[7], [0, 1] as const, 'qrType'),
+      prefix,
+    }
+  },
+  encode(message) {
+    assertEnum(message.qrType, [0, 1], 'qrType')
+    const bytes = Buffer.from(message.prefix, 'utf8')
+    validateQrPrefix(message.prefix, bytes.length)
+    return Buffer.concat([
+      encodeBcdField(createPileCode(message.pileCode), 7, 'pileCode'),
+      Buffer.from([message.qrType, bytes.length]),
+      bytes,
+    ])
+  },
+}
+
+export const qrCodeResponseCodec: MessageCodec<QrCodeResponse> = resultCodec(MessageType.QR_CODE_RESPONSE)
 
 export const timeSettingCodec = timeCodec(MessageType.TIME_SETTING)
 export const timeResponseCodec: MessageCodec<TimeResponse> = timeCodec(

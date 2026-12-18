@@ -41,6 +41,34 @@ describe('detail inspector', () => {
     expect(wrapper.text()).not.toContain('0011223344556677')
   })
 
+  it('distinguishes an actual zero-offset sync from no sync and hides automotive downlinks for two-wheel piles', async () => {
+    const store = createDetailsStore({} as never)
+    const pileCode = '12345678901234'
+    store.setInspector({ pileCode, protocolFamily: 'V16' })
+    const wrapper = mount(InspectorPanel, { props: { store }, global: { plugins: [ElementPlus] } })
+    expect(wrapper.get('[data-testid="platform-downlinks"]').text()).toContain('未收到对时')
+    expect(wrapper.get('[data-testid="platform-downlinks"]').text()).toContain('未收到平台二维码')
+
+    const receivedAt = new Date(2026, 6, 20, 10).getTime()
+    store.setInspector({
+      pileCode, protocolFamily: 'V16', powerPercent: 70,
+      lastTimeSync: { platformTimeMs: receivedAt, receivedAt, offsetMs: 0 },
+      qrCode: { qrType: 0, receivedAt, prefix: 'https://qr.example.test/?no=' },
+      history: [{ frameType: 0x56, receivedAt, result: 'applied' }, { frameType: 0xf0, receivedAt, result: 'failure' }],
+    })
+    await wrapper.vm.$nextTick()
+    const downlinks = wrapper.get('[data-testid="platform-downlinks"]').text()
+    for (const label of ['平台对时', '2026-07-20 10:00:00', '相对本机 0 ms', '整桩共用', '在枪卡片查看']) expect(downlinks).toContain(label)
+    expect(downlinks).not.toContain('qr.example.test')
+    expect(wrapper.text()).toContain('额定功率 70%')
+    expect(wrapper.text()).toContain('平台对时 · 已生效')
+    expect(wrapper.text()).toContain('二维码下发 · 未生效')
+
+    store.setInspector({ pileCode, protocolFamily: 'TWO_WHEEL' })
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="platform-downlinks"]').exists()).toBe(false)
+  })
+
   it('loads inspector details through named pile operations', async () => {
     const effectiveBillingQuery = vi.fn(async () => success('effectiveBillingQuery', {
       localModelCode: '1001',

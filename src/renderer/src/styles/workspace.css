@@ -205,3 +205,30 @@
 }
 
 .workspace-list__item:focus-visible { outline-offset: -3px; }
+
+
+.workspace-drawer-scroll {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 14px var(--drawer-gutter, 16px);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+
+.workspace-drawer-footer {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 11px var(--drawer-gutter, 16px);
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.workspace-drawer-footer .el-button { min-height: 34px; margin: 0; }
+.workspace-drawer-footer .el-button > span { gap: 5px; }
+.workspace-drawer-footer .drawer-feedback { flex: 1 0 100%; }
