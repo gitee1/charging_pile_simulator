@@ -1,0 +1,42 @@
+{
+  "status": "verified",
+  "run": "https://github.com/gitee1/charging_pile_simulator/actions/runs/50263640222",
+  "source_commit": "9efc8f8d505cb3e0478f5907604474a11356c0ae",
+  "id": 487641463,
+  "tag_name": "v1.0.1",
+  "html_url": "https://github.com/gitee1/charging_pile_simulator/releases/tag/v1.0.1",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "charging-pile-simulator-v1.0.1-windows-x64-setup.exe",
+      "size": 108810797,
+      "digest": "sha256:8b8bb58516dfd406ff2abfbaad10292a2af94ecadb4267cd9330c3987655e5a0",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.0.1/charging-pile-simulator-v1.0.1-windows-x64-setup.exe"
+    },
+    {
+      "name": "charging-pile-simulator-v1.0.1-windows-x64-portable.exe",
+      "size": 108643635,
+      "digest": "sha256:c8d2786eb3329289d3a29ca48332c5cb1a3a9e979cf3746c5cc9f277356b4323",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.0.1/charging-pile-simulator-v1.0.1-windows-x64-portable.exe"
+    },
+    {
+      "name": "charging-pile-simulator-v1.0.1-macos-arm64.dmg",
+      "size": 135250534,
+      "digest": "sha256:309bde9d0827800522442013f9a4ec1122fa6acecc5953629b1c64e363e67d2d",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.0.1/charging-pile-simulator-v1.0.1-macos-arm64.dmg"
+    },
+    {
+      "name": "charging-pile-simulator-v1.0.1-macos-x64.dmg",
+      "size": 138763527,
+      "digest": "sha256:79e9ce9e6c5c26f91aba85d2c80edb107b5af0c731fdf97c27bb73bee487a192",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.0.1/charging-pile-simulator-v1.0.1-macos-x64.dmg"
+    },
+    {
+      "name": "charging-pile-simulator-v1.0.1-SHA256SUMS.txt",
+      "size": 465,
+      "digest": "sha256:8756e1392862a5fdf441eab29c4ede2032bc735a74b4b0b93205dda40bd85b9a",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.0.1/charging-pile-simulator-v1.0.1-SHA256SUMS.txt"
+    }
+  ]
+}
