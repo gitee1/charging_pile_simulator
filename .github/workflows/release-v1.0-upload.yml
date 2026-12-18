@@ -1,0 +1,176 @@
+name: Attach verified v1.0 installers
+run-name: Attach verified v1.0 installers from run 50253020924
+
+on:
+  push:
+    branches: [codex/release-v1.0-packages]
+    paths: [.github/workflows/release-v1.0-upload.yml]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency: release-v1-0-packages
+
+env:
+  TAG: v1.0
+  SOURCE: dc19c648e19254bec0f5c87108320326925c471e
+  BUILD_HEAD: e520caaf0bea8ce54da61c2d9dd0cf93c4882b10
+  BUILD_RUN: '50253020924'
+  ASSET_PREFIX: charging-pile-simulator-v1.0
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify the build run and release tag
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_api="repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN"
+          gh api "$run_api" | jq -e --arg head "$BUILD_HEAD" \
+            'select(.head_sha == $head and .head_branch == "codex/release-v1.0-packages" and .status == "completed") | {id,head_sha,status}'
+          gh api --paginate "$run_api/jobs?per_page=100" | jq -se '
+            [.[].jobs[] | select(.conclusion == "success") | .name] as $passed |
+            ["Build windows x64", "Build macos arm64", "Build macos x64"] |
+            all(. as $wanted | ($passed | index($wanted)) != null)'
+          git fetch --no-tags origin "refs/tags/$TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE"
+      - name: Download the four verified installers
+        id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50253020924'
+          path: release-assets
+          pattern: installers-*
+          merge-multiple: true
+      - name: Attach and verify assets without replacing existing files
+        id: upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          phase() { printf '%s\n' "$*" | tee "$RUNNER_TEMP/release-phase.txt"; }
+          assets=(
+            "$ASSET_PREFIX-windows-x64-setup.exe"
+            "$ASSET_PREFIX-windows-x64-portable.exe"
+            "$ASSET_PREFIX-macos-arm64.dmg"
+            "$ASSET_PREFIX-macos-x64.dmg"
+          )
+          phase 'Check downloaded artifacts'
+          cd release-assets
+          for name in "${assets[@]}"; do test -s "$name"; done
+          sums="$ASSET_PREFIX-SHA256SUMS.txt"
+          sha256sum "${assets[@]}" > "$sums"
+          assets+=("$sums")
+
+          phase 'Find the authenticated release by tag'
+          repo_api="repos/$GITHUB_REPOSITORY"
+          release="$(gh api --paginate "$repo_api/releases?per_page=100" | jq -sc --arg tag "$TAG" '
+            [ .[][] | select(.tag_name == $tag) ] |
+            if length > 1 then error("more than one release uses v1.0") else .[0] end')"
+          cat > "$RUNNER_TEMP/v1.0-notes.md" <<'NOTES'
+          充电桩模拟器 v1.0，支持 YKC 汽车充电桩和 YMEB 两轮车充电桩。
+
+          - Windows x64：安装版（`setup.exe`）和便携版（`portable.exe`）。
+          - macOS：Apple 芯片（`arm64.dmg`）和 Intel 芯片（`x64.dmg`）。
+          - Windows 包未做 Authenticode 签名；macOS 应用为 ad-hoc 签名，未做 Apple 公证。系统可能提示无法验证发布者。
+          - 下载后可使用 `SHA256SUMS.txt` 核对文件。
+          NOTES
+          publish_draft=false
+          if [[ "$release" == null ]]; then
+            phase 'Create a draft using the existing tag'
+            release="$(gh api --method POST "$repo_api/releases" -f tag_name="$TAG" -f target_commitish="$SOURCE" \
+              -f name='充电桩模拟器 v1.0' -F draft=true -F body=@"$RUNNER_TEMP/v1.0-notes.md")"
+            publish_draft=true
+          elif jq -e --rawfile notes "$RUNNER_TEMP/v1.0-notes.md" '
+            .draft and .author.login == "github-actions[bot]" and .name == "充电桩模拟器 v1.0" and
+            ((.body | gsub("\\r"; "") | rtrimstr("\n")) == ($notes | rtrimstr("\n")))' <<< "$release" >/dev/null; then
+            # Resume only the draft created by the first installer publishing attempt.
+            publish_draft=true
+          fi
+          release_id="$(jq -er '.id' <<< "$release")"
+          release_api="$repo_api/releases/$release_id"
+          upload="$(jq -er '.upload_url | split("{")[0]' <<< "$release")"
+          test "$upload" = "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets"
+          list_assets() { gh api --paginate "$release_api/assets?per_page=100" | jq -sc 'add // []'; }
+          current="$(list_assets)"
+          for name in "${assets[@]}"; do
+            count="$(jq --arg name "$name" '[.[] | select(.name == $name)] | length' <<< "$current")"
+            if [[ "$count" == 1 ]]; then continue; fi
+            test "$count" == 0
+            phase "Upload $name"
+            body="$RUNNER_TEMP/upload-response.json"
+            if ! http="$(curl --silent --show-error --fail-with-body --connect-timeout 20 --max-time 240 \
+              --output "$body" --write-out '%{http_code}' --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              --header 'Content-Type: application/octet-stream' \
+              --data-binary "@$name" "$upload?name=$name")"; then
+              phase "Upload failed for $name (HTTP $http)"
+              if [[ -s "$body" ]]; then jq -c '{message, status, errors: [.errors[]? | {resource,code,field}]}' "$body" > "$RUNNER_TEMP/release-api-error.json" || true; fi
+              exit 1
+            fi
+            jq -e --arg name "$name" 'select(.state == "uploaded" and .name == $name) | {name,size,digest}' "$body"
+          done
+
+          phase 'Verify all five remote assets'
+          current="$(list_assets)"
+          verified="$RUNNER_TEMP/verified-assets.jsonl"
+          : > "$verified"
+          for name in "${assets[@]}"; do
+            digest="sha256:$(sha256sum "$name" | cut -d ' ' -f 1)"
+            size="$(stat -c %s "$name")"
+            asset="$(jq -ce --arg name "$name" --argjson size "$size" '
+              [.[] | select(.name == $name and .size == $size and .state == "uploaded")] |
+              if length == 1 then .[0] else error("uploaded asset size or state mismatch: " + $name) end' <<< "$current")"
+            remote_digest="$(jq -r '.digest // empty' <<< "$asset")"
+            if [[ -n "$remote_digest" ]]; then
+              test "$remote_digest" = "$digest"
+            else
+              asset_id="$(jq -er '.id' <<< "$asset")"
+              gh api "$repo_api/releases/assets/$asset_id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/verify-download"
+              test "sha256:$(sha256sum "$RUNNER_TEMP/verify-download" | cut -d ' ' -f 1)" = "$digest"
+            fi
+            jq -c --arg digest "$digest" '{name,size,digest:$digest,browser_download_url}' <<< "$asset" >> "$verified"
+          done
+          if [[ "$publish_draft" == true ]]; then
+            phase 'Publish the verified automation-created draft'
+            gh api --method PATCH "$release_api" -F draft=false >/dev/null
+          fi
+          phase 'Confirm the release record'
+          gh api "$release_api" | jq -e --arg tag "$TAG" --arg source "$SOURCE" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg build "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" --slurpfile assets "$verified" \
+            'select(.tag_name == $tag) | {status:"verified", run:$run, build:$build, source_commit:$source, id, tag_name, html_url, draft, prerelease, assets:$assets}' \
+            > "$RUNNER_TEMP/release-result.json"
+          cat "$RUNNER_TEMP/release-result.json"
+      - name: Record the result on the publishing branch
+        if: always()
+        env:
+          PROVENANCE: ${{ steps.provenance.outcome }}
+          DOWNLOAD: ${{ steps.download.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        shell: bash
+        run: |
+          result=.github/release-v1.0-result.json
+          if [[ "$UPLOAD" == success ]]; then
+            cp "$RUNNER_TEMP/release-result.json" "$result"
+          else
+            phase="$(cat "$RUNNER_TEMP/release-phase.txt" 2>/dev/null || true)"
+            error="$(cat "$RUNNER_TEMP/release-api-error.json" 2>/dev/null || true)"
+            jq -n --arg p "$PROVENANCE" --arg d "$DOWNLOAD" --arg u "$UPLOAD" --arg phase "$phase" --arg error "$error" \
+              --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '{status:"not_verified",run:$run,provenance:$p,download:$d,upload:$u,phase:$phase,api_error:$error}' > "$result"
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$result"
+          git commit -m 'chore: record verified v1.0 release upload result'
+          git push origin HEAD:refs/heads/codex/release-v1.0-packages
