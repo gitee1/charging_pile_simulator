@@ -7,6 +7,7 @@ import type { BillingModel } from '../../core/billing/model'
 import type { ScenarioProgressSnapshot, ScenarioRuntimeParameters, ScenarioStopCause } from './scenario-runner'
 import {
   createInitialGunState,
+  createPowerLossBill,
   reduceGun,
   type AuthAttempt,
   type BillRecord,
@@ -48,6 +49,7 @@ export interface GunRuntimeOptions {
   readonly billingModel?: BillingModel
   readonly dcProfile?: DcProtocolProfile
   readonly onBill?: (bill: BillRecord) => void | Promise<void>
+  readonly onChargingStarted?: (gun: GunRuntime, at: number) => Promise<void>
   readonly onEvent?: (effect: Extract<GunEffect, { type: 'event' }>) => void
   readonly snapshot?: () => BillingSnapshot | undefined
   readonly now?: () => number
@@ -146,6 +148,11 @@ export class GunRuntime {
 
   get gunState(): GunState {
     return this.state
+  }
+
+  powerLossBill(now: number): BillRecord | undefined {
+    if (this.state.phase !== 'charging') return undefined
+    return createPowerLossBill(this.state, this.currentBillingSnapshot(now))
   }
 
   get settlementWaiterCount(): number { return this.settlementWaiters.size }
@@ -258,7 +265,8 @@ export class GunRuntime {
     if (!transactionKey && this.state.startAttempt) {
       this.lockedSessionScenario = this.liveScenario ? structuredClone(this.liveScenario) : undefined
     }
-    if (transition.accepted && previousPhase !== 'charging' && this.state.phase === 'charging') {
+    const enteredCharging = transition.accepted && previousPhase !== 'charging' && this.state.phase === 'charging'
+    if (enteredCharging) {
       try {
         this.startBilling(this.commandTime(command))
       } catch (error) {
@@ -272,6 +280,13 @@ export class GunRuntime {
       this.scheduleBms()
     }
     try {
+      if (enteredCharging && this.options.onChargingStarted) {
+        const chargingTransaction = this.state.startAttempt!.transactionId
+        await this.options.onChargingStarted(this, this.commandTime(command))
+        if (this.state.phase !== 'charging' || !this.state.startAttempt?.transactionId.equals(chargingTransaction)) {
+          return transition.accepted
+        }
+      }
       await this.applyEffects(transition.effects, responseSequence)
       if (this.shouldSendImmediateRealtime(command, previousState, transition.effects)) {
         await this.sendRealtime()

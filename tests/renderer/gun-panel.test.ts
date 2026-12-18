@@ -109,6 +109,81 @@ describe('gun operation panels', () => {
     expect(wrapper.find('[data-metric="soc"]').exists()).toBe(false)
   })
 
+  it('shows the time of the latest platform response on a two-wheel port', async () => {
+    const pileCode = '1234567890123456'
+    const twoWheelSnapshot = (revision: number, reportedAt?: string) => ({ revision, piles: [{
+      pileCode, pileType: 'AC', protocolFamily: 'TWO_WHEEL', status: 'RUNNING',
+      guns: [{ portNo: 3, status: 1, at: '2026-12-18T06:45:50.000Z', reportedAt }],
+    }] })
+    const store = createGunsStore({})
+    store.consumeSnapshot(twoWheelSnapshot(1))
+    const wrapper = mount(GunGrid, { props: { store, pileCode }, global: { plugins: [ElementPlus] } })
+    try {
+      expect(wrapper.get('footer').text()).toBe('最近响应：--')
+
+      store.consumeSnapshot(twoWheelSnapshot(2, '2026-12-18T06:45:49.718Z'))
+      await wrapper.vm.$nextTick()
+
+      expect(wrapper.get('footer').text()).toBe('最近响应：2026-12-18 14:45:49')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('shows the order on the matching two-wheel port until settlement is confirmed', async () => {
+    const pileCode = '1234567890123456'
+    const orderNo = '2026121808000201'
+    const idlePort = { phase: 'idle', status: 0, orderNo: '0000000000000000' }
+    const twoWheelSnapshot = (revision: number, port: Record<string, unknown>) => ({ revision, piles: [{
+      pileCode, pileType: 'AC', protocolFamily: 'TWO_WHEEL', status: 'RUNNING',
+      guns: [{ portNo: 1, ...idlePort }, { portNo: 3, ...port }],
+    }] })
+    const store = createGunsStore({})
+    store.consumeSnapshot(twoWheelSnapshot(1, idlePort))
+    const wrapper = mount(GunGrid, { props: { store, pileCode }, global: { plugins: [ElementPlus] } })
+    try {
+      const [idle, port] = wrapper.findAllComponents(GunPanel)
+      expect(port.get('.transaction-line').text()).toContain('订单：暂无订单')
+
+      store.consumeSnapshot(twoWheelSnapshot(2, { phase: 'charging', status: 1, orderNo, startSource: 'remote' }))
+      await wrapper.vm.$nextTick()
+
+      expect(idle.get('.transaction-line').text()).toContain('订单：暂无订单')
+      expect(port.text()).toContain('充电中')
+      expect(port.get('.transaction-line').text()).toContain('启动方式：平台远程启动')
+      expect(port.get('[data-testid="transaction-id"]').text()).toBe(orderNo)
+      expect(port.get('.transaction-line').text()).toContain('订单：进行中')
+
+      store.consumeSnapshot(twoWheelSnapshot(3, { phase: 'settlement-pending', status: 0, orderNo, startSource: 'remote' }))
+      await wrapper.vm.$nextTick()
+
+      expect(port.get('.transaction-line').text()).toContain('订单：待确认')
+      expect(port.get('[data-testid="transaction-id"]').text()).toBe(orderNo)
+
+      store.consumeSnapshot(twoWheelSnapshot(4, idlePort))
+      await wrapper.vm.$nextTick()
+
+      expect(port.get('.transaction-line').text()).toContain('订单：暂无订单')
+      expect(port.get('[data-testid="transaction-id"]').text()).toBe('暂无流水号')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not treat the all-zero two-wheel order number as an order', () => {
+    const pileCode = '1234567890123456'
+    const store = createGunsStore({})
+    store.consumeSnapshot({ revision: 1, piles: [{
+      pileCode, pileType: 'AC', protocolFamily: 'TWO_WHEEL', status: 'RUNNING',
+      guns: [{ portNo: 3, status: 1, orderNo: '0000000000000000', instantaneousPower: 5000 }],
+    }] })
+
+    const [port] = store.gunsForPile(pileCode)
+    expect(port?.phase).toBe('charging')
+    expect(port?.orderStatus).toBeUndefined()
+    expect(port?.transactionId).toBeUndefined()
+  })
+
   it('switches the charging port to a configured gear and displays the confirmed power', async () => {
     const pileCode = '1234567890123456'
     const twoWheelSnapshot = (revision: number, gear: number, instantaneousPower: number) => ({ revision, piles: [{

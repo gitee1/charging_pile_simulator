@@ -15,7 +15,7 @@ let appService: Awaited<ReturnType<typeof createAppService>> | undefined
 let runtimeComposition: DesktopRuntimeComposition | undefined
 let startupController: AbortController | undefined
 let startupFlight: Promise<void> | undefined
-let shutdownFlight: Promise<void> | undefined
+let quitFlight: Promise<void> | undefined
 let allowQuit = false
 
 async function createWindow(signal?: AbortSignal): Promise<void> {
@@ -63,7 +63,9 @@ async function createWindow(signal?: AbortSignal): Promise<void> {
     },
     createWindow: () => {
       const preload = join(__dirname, '../preload/index.js')
-      return new BrowserWindow({ ...WINDOW_OPTIONS, webPreferences: { ...WINDOW_OPTIONS.webPreferences, preload } })
+      const window = new BrowserWindow({ ...WINDOW_OPTIONS, webPreferences: { ...WINDOW_OPTIONS.webPreferences, preload } })
+      if (process.platform !== 'darwin') window.on('close', requestQuit)
+      return window
     },
     prepareWindow: (window, service) => {
       configureWindowSecurity(window.webContents, session.defaultSession)
@@ -91,10 +93,35 @@ void app.whenReady().then(() => {
   if (!(error instanceof DesktopStartupCanceledError)) console.error('Failed to start desktop service', error)
 })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', (event) => {
+app.on('before-quit', requestQuit)
+
+function requestQuit(event: Electron.Event): void {
   if (allowQuit) return
   event.preventDefault()
-  if (shutdownFlight) return
+  quitFlight ??= Promise.resolve().then(confirmAndQuit)
+    .catch((error) => console.error('Failed to quit desktop service', error))
+    .finally(() => { quitFlight = undefined })
+}
+
+async function confirmAndQuit(): Promise<void> {
+  const chargingCount = runtimeComposition?.countChargingDevices() ?? 0
+  if (chargingCount > 0) {
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      title: '退出软件',
+      message: `有 ${chargingCount} 台设备正在充电`,
+      detail: '退出会中断正在进行的模拟充电。汽车桩下次启动并登录平台后，将补传断电账单。',
+      buttons: ['继续运行', '退出软件'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showMessageBox(mainWindow, options)
+      : await dialog.showMessageBox(options)
+    if (result.response !== 1) return
+  }
+
   const dispose = disposeHandlers
   disposeHandlers = undefined
   const window = mainWindow
@@ -103,7 +130,7 @@ app.on('before-quit', (event) => {
   const service = appService
   runtimeComposition = undefined
   appService = undefined
-  shutdownFlight = stopDesktop({
+  await stopDesktop({
     cancelStartup: () => startupController?.abort(new DesktopStartupCanceledError()),
     startupFlight,
     dispose,
@@ -111,7 +138,7 @@ app.on('before-quit', (event) => {
     composition,
     service,
     quit: () => { allowQuit = true; app.quit() },
-  }).catch((error) => console.error('Failed to close desktop service during shutdown', error))
-})
+  })
+}
 
 export { createWindow }

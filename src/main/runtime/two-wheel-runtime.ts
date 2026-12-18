@@ -70,10 +70,15 @@ export interface TwoWheelRuntimeOptions {
   readonly onRealtimeReported?: (runtime: TwoWheelRuntime) => void | Promise<void>
 }
 
+interface TwoWheelRuntimePortSnapshot extends TwoWheelPortSnapshot {
+  readonly gunCode: string
+  readonly reportedAt?: string
+}
+
 export interface TwoWheelRuntimeSnapshot {
   readonly at: number
-  readonly ports: readonly TwoWheelPortSnapshot[]
-  readonly guns: readonly TwoWheelPortSnapshot[]
+  readonly ports: readonly TwoWheelRuntimePortSnapshot[]
+  readonly guns: readonly TwoWheelRuntimePortSnapshot[]
 }
 
 interface TwoWheelOrder {
@@ -128,6 +133,7 @@ export class TwoWheelRuntime {
   private readonly cardBalances = new Map<number, number>()
   private readonly pendingCardStarts = new Map<number, PendingCardStart>()
   private readonly pendingLocalStarts = new Set<number>()
+  private readonly lastStatusResponseAt = new Map<number, string>()
   private parameters: TwoWheelParameters = cloneParameters(DEFAULT_PARAMETERS)
   private protocolError?: Error
 
@@ -400,11 +406,13 @@ export class TwoWheelRuntime {
       case TwoWheelCommand.ALL_PORT_STATUS_REQUEST: {
         const request = twoWheelAllPortStatusRequestCodec.decode(frame.data)
         await this.sendResponse(TwoWheelCommand.ALL_PORT_STATUS, encodeAllPortStatus(this.statusMessage(request.flag !== 0xfe)), frame.sessionId)
+        await this.recordStatusResponse(this.ports.keys())
         return
       }
       case TwoWheelCommand.PORT_STATUS_REQUEST: {
         const portNo = twoWheelPortRequestCodec.decode(frame.data).portNo
         await this.sendResponse(TwoWheelCommand.PORT_STATUS, twoWheelPortStatusCodec.encode(toPortStatus(this.machineByPort(portNo).snapshot())), frame.sessionId)
+        await this.recordStatusResponse([portNo])
         return
       }
       case TwoWheelCommand.ALL_PORT_STATUS:
@@ -632,8 +640,19 @@ export class TwoWheelRuntime {
   private async sendActive(command: number, data: Buffer): Promise<void> { await this.transport.sendActive(command, data) }
   private async sendResponse(command: number, data: Buffer, sessionId: Buffer): Promise<void> { await this.transport.sendResponse(command, data, sessionId) }
 
-  private displaySnapshot(machine: TwoWheelPortMachine): TwoWheelPortSnapshot {
-    return { ...machine.snapshot(), gunCode: String(machine.portNo).padStart(2, '0') } as TwoWheelPortSnapshot
+  private async recordStatusResponse(portNos: Iterable<number>): Promise<void> {
+    const at = new Date(this.now()).toISOString()
+    for (const portNo of portNos) this.lastStatusResponseAt.set(portNo, at)
+    await this.options.onRealtimeReported?.(this)
+  }
+
+  private displaySnapshot(machine: TwoWheelPortMachine): TwoWheelRuntimePortSnapshot {
+    const reportedAt = this.lastStatusResponseAt.get(machine.portNo)
+    return {
+      ...machine.snapshot(),
+      gunCode: String(machine.portNo).padStart(2, '0'),
+      ...(reportedAt ? { reportedAt } : {}),
+    }
   }
 
   private machine(gunCode: string): TwoWheelPortMachine { const machine = this.guns.get(gunCode as GunCode); if (!machine) throw new Error(`两轮端口不存在: ${gunCode}`); return machine }

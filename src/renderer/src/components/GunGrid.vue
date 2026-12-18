@@ -17,8 +17,19 @@ onMounted(() => { if (!store.hasSnapshot) void store.refresh(); void store.start
 async function runPileAction(operation: PileOperation) {
   if (!selectedPileCode.value) return
   if (operation !== 'pileRecover') {
-    const action = operation === 'pileDisconnect' ? '断开网络' : '设备重启'
-    try { await ElMessageBox.confirm(`${action}将影响当前桩全部充电枪，是否继续？`, `${action}确认`, { type: 'warning', confirmButtonText: '继续', cancelButtonText: '取消' }) } catch { return }
+    const isVehiclePile = pile.value?.protocolFamily !== 'TWO_WHEEL'
+    const disconnect = operation === 'pileDisconnect'
+    const action = disconnect ? '断开网络' : isVehiclePile ? '断电重启' : '设备重启'
+    const message = isVehiclePile
+      ? disconnect
+        ? '当前桩将断开平台连接。充电中的订单按该桩的断网策略继续充电或停止。'
+        : '当前桩将停止充电并重新登录平台，按断电时的计量补传账单。'
+      : `${action}将影响当前桩全部端口，是否继续？`
+    try {
+      await ElMessageBox.confirm(message, `${action}确认`, {
+        type: 'warning', confirmButtonText: action, cancelButtonText: '取消',
+      })
+    } catch { return }
   }
   await store.runPileAction(operation, selectedPileCode.value)
 }
@@ -46,7 +57,7 @@ async function runPileAction(operation: PileOperation) {
           aria-label="重启充电桩"
           @click="runPileAction('pileRestart')"
         >
-          <Power :size="15" />重启
+          <Power :size="15" />{{ pile.protocolFamily === 'TWO_WHEEL' ? '重启' : '断电重启' }}
         </ElButton>
       </div>
     </div>

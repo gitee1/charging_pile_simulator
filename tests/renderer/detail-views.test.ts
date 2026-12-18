@@ -1,7 +1,9 @@
 import { mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElDatePicker, ElSelect } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
+
+import type { OrderListItem, RequestOf } from '../../src/shared/ipc-contract'
 
 import BillingPeriods from '../../src/renderer/src/components/BillingPeriods.vue'
 import ToolSettingsPanel from '../../src/renderer/src/components/ToolSettingsPanel.vue'
@@ -78,38 +80,84 @@ describe('billing, platform and order detail views', () => {
     expect(platform.findAll('input:not([readonly])')).toHaveLength(2)
   })
 
-  it('renders all order states and only confirms resend for eligible unconfirmed orders', async () => {
+  it('shows order details and resend restrictions while refreshing the list after an eligible resend', async () => {
+    const rows = [
+      order('ACTIVE-1', { status: 'active', resendDisabledReason: '结算后可补传' }),
+      order('PENDING-1'),
+      order('CONFIRMED-1', { status: 'confirmed', resendDisabledReason: '平台已确认，无需补传' }),
+      order('ILLEGAL-1', { status: 'illegal' }),
+      order('EXHAUSTED-1', { status: 'exhausted', resendDisabledReason: '桩登录平台后可补传' }),
+      order('ZERO-1', { status: 'zero-energy' }),
+    ]
     const manualResend = vi.fn(async () => success('manualResend', { accepted: true }))
-    const orderQuery = vi.fn(async () => success('orderQuery', { orderId: 'QUERY-1', status: 'pending', modelCode: '1005', clockOffsetMs: 60, retryCount: 1 }))
-    const store = createDetailsStore({ manualResend, orderQuery } as never)
-    store.setOrders([
-      { orderId: 'ACTIVE-1', status: 'active', modelCode: '1001', clockOffsetMs: 0, retryCount: 0 },
-      { orderId: 'PENDING-1', status: 'pending', modelCode: '1001', clockOffsetMs: 10, retryCount: 2 },
-      { orderId: 'CONFIRMED-1', status: 'confirmed', modelCode: '1001', clockOffsetMs: 20, retryCount: 1 },
-      { orderId: 'ILLEGAL-1', status: 'illegal', modelCode: '1002', clockOffsetMs: 30, retryCount: 3 },
-      { orderId: 'EXHAUSTED-1', status: 'exhausted', modelCode: '1003', clockOffsetMs: 40, retryCount: 4 },
-      { orderId: 'ZERO-1', status: 'zero-energy', modelCode: '1004', clockOffsetMs: 50, retryCount: 0 },
-    ])
-    const wrapper = mount(OrdersView, { props: { store, confirmResend: async () => true }, global: { plugins: [ElementPlus] } })
-    for (const text of ['充电中', '待确认', '已确认', '非法账单', '重试耗尽', '零电量', '模型 1001', '时钟偏移 10 ms', '重试 2 次']) expect(wrapper.text()).toContain(text)
-    expect(wrapper.find('[data-order-id="CONFIRMED-1"] button').attributes('disabled')).toBeDefined()
-    await wrapper.find('[data-order-id="PENDING-1"] button').trigger('click')
-    expect(manualResend).toHaveBeenCalledWith({ orderId: 'PENDING-1' })
-    await wrapper.find('[data-testid="order-query-input"] input').setValue('QUERY-1')
-    await wrapper.find('[data-testid="order-query-submit"]').trigger('click')
-    expect(orderQuery).toHaveBeenCalledWith({ orderId: 'QUERY-1' })
-    expect(store.orders[0]).toMatchObject({ orderId: 'QUERY-1', modelCode: '1005' })
+    const orderList = vi.fn(async () => success('orderList', { items: rows, total: rows.length, page: 1 }))
+    const store = createDetailsStore({ manualResend, orderList } as never)
+    const confirmResend = vi.fn(async () => true)
+    const wrapper = mount(OrdersView, { props: { store, confirmResend }, global: { plugins: [ElementPlus] } })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('PENDING-1'))
+    for (const text of ['充电中', '待确认', '已确认', '非法账单', '重试耗尽', '零电量', '东区测试桩', '快充枪 01', '1.0250', '1.2300', '2026-12-18 08:00:00', '2026-12-18 08:30:00']) {
+      expect(wrapper.text()).toContain(text)
+    }
+
+    const pending = wrapper.get('[data-order-id="PENDING-1"]')
+    const confirmed = wrapper.get('[data-order-id="CONFIRMED-1"]')
+    const offline = wrapper.get('[data-order-id="EXHAUSTED-1"]')
+    expect(confirmed.text()).toContain('平台已确认，无需补传')
+    expect(confirmed.get('.order-action button').attributes('disabled')).toBeDefined()
+    expect(offline.text()).toContain('桩登录平台后可补传')
+    expect(offline.get('.order-action button').attributes('disabled')).toBeDefined()
+    expect(pending.get('.order-action button').attributes('disabled')).toBeUndefined()
+    await pending.get('.order-action button').trigger('click')
+    expect(confirmResend).toHaveBeenCalledOnce()
+    expect(manualResend).toHaveBeenCalledWith({ orderId: 'PENDING-1', pileId: '10000000000001' })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('补传请求已发送。'))
+    expect(orderList).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
   })
 
-  it('loads order center data on mount instead of staying empty until an exact search', async () => {
-    const orderList = vi.fn(async () => success('orderList', {
-      items: [{ orderId: 'ACTIVE-1', status: 'active', modelCode: '1001', clockOffsetMs: 0, retryCount: 0 }],
-    }))
+  it('submits combined filters, pages over the result and resets to the first unfiltered page', async () => {
+    const orderList = vi.fn(async (request: RequestOf<'orderList'>) => {
+      const items = request.keyword ? [order('SECOND-1')] : [order(request.page === 2 ? 'SECOND-1' : 'FIRST-1')]
+      return success('orderList', { items, total: request.keyword ? 1 : 51, page: request.page })
+    })
     const store = createDetailsStore({ orderList } as never)
     const wrapper = mount(OrdersView, { props: { store }, global: { plugins: [ElementPlus] } })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('FIRST-1'))
+    expect(orderList).toHaveBeenCalledWith({ pageSize: 50, page: 1 })
+    await wrapper.findAll('.order-pagination button')[1].trigger('click')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('SECOND-1'))
+    expect(orderList).toHaveBeenLastCalledWith({ pageSize: 50, page: 2 })
 
-    await vi.waitFor(() => expect(orderList).toHaveBeenCalledWith({ pageSize: 100 }))
-    await vi.waitFor(() => expect(wrapper.text()).toContain('ACTIVE-1'))
-    expect(wrapper.text()).toContain('充电中')
+    const from = new Date(2026, 11, 18, 8)
+    const to = new Date(2026, 11, 18, 9)
+    await wrapper.get('#order-keyword').setValue('  SECOND  ')
+    await wrapper.get('#order-pileKeyword').setValue('东区')
+    await wrapper.get('#order-gunKeyword').setValue('01')
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    wrapper.getComponent(ElSelect).vm.$emit('update:modelValue', 'pending')
+    wrapper.get('[data-order-filter="from"]').getComponent(ElDatePicker).vm.$emit('update:modelValue', from)
+    wrapper.get('[data-order-filter="to"]').getComponent(ElDatePicker).vm.$emit('update:modelValue', to)
+    await wrapper.get('form').trigger('submit')
+    expect(orderList).toHaveBeenLastCalledWith({
+      pageSize: 50, page: 1, keyword: 'SECOND', pileKeyword: '东区', gunKeyword: '01', status: 'pending',
+      from: from.getTime(), to: to.getTime() + 999, resendable: true,
+    })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('第 1 / 1 页'))
+    await wrapper.get('.order-buttons button').trigger('click')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('FIRST-1'))
+    expect(orderList).toHaveBeenLastCalledWith({ pageSize: 50, page: 1 })
+    expect(wrapper.get<HTMLInputElement>('#order-keyword').element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
+    wrapper.unmount()
   })
 })
+
+function order(orderId: string, values: Partial<OrderListItem> = {}): OrderListItem {
+  const startAt = new Date(2026, 11, 18, 8).getTime()
+  return {
+    orderId, pileCode: '10000000000001', pileId: '10000000000001', pileName: '东区测试桩',
+    gunCode: '01', gunName: '快充枪', protocolFamily: 'V16', status: 'pending', createdAt: startAt,
+    startAt, endAt: startAt + 30 * 60_000, energyKwh: '1.0250', amountYuan: '1.2300',
+    modelCode: '1001', clockOffsetMs: 0, retryCount: 0, ...values,
+  }
+}

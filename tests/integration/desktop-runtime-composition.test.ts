@@ -92,7 +92,7 @@ describe('desktop runtime composition', () => {
     } finally { await composition.close(); await platform.close() }
   })
 
-  it('recovers a manually disconnected pile with a fresh runtime instead of reusing a closed bill repository', async () => {
+  it('resumes a manually disconnected pile without replacing its charging runtime', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'ykc-desktop-recover-'))
     const platform = new FakePlatform(); const port = await platform.listen()
     const repository = new ConfigurationRepository({ dataRoot: root })

@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { inject } from 'vue'
-import { Calculator, ClipboardList, Gauge, PlugZap, ScrollText, Settings2, Workflow, Zap } from '@lucide/vue'
-import { RouterLink, RouterView, routerKey } from 'vue-router'
+import { computed, inject } from 'vue'
+import { BookOpen, Calculator, ClipboardList, Gauge, PlugZap, ScrollText, Settings2, Workflow, Zap } from '@lucide/vue'
+import { RouterLink, RouterView, routeLocationKey, routerKey } from 'vue-router'
 import InspectorPanel from '../components/InspectorPanel.vue'
 import ProtocolDock from '../components/ProtocolDock.vue'
 const hasRouter = inject(routerKey, null) !== null
+const route = inject(routeLocationKey, null)
+const showInspector = computed(() => !route?.meta.hideInspector)
 const nav = [
   { to: '/workbench', label: '工作台', icon: Gauge },
   { to: '/piles', label: '桩配置', icon: PlugZap },
@@ -13,10 +15,14 @@ const nav = [
   { to: '/platform', label: '平台设置', icon: Settings2 },
   { to: '/orders', label: '订单中心', icon: ClipboardList },
   { to: '/protocol', label: '协议日志', icon: ScrollText },
+  { to: '/help', label: '使用帮助', icon: BookOpen },
 ]
 </script>
 <template>
-  <div class="shell">
+  <div
+    class="shell"
+    :class="{ 'shell--without-inspector': !showInspector }"
+  >
     <aside
       data-slot="left-navigation"
       class="left"
@@ -61,6 +67,7 @@ const nav = [
       </div>
     </main>
     <aside
+      v-show="showInspector"
       data-slot="right-inspector"
       class="right"
     >
@@ -86,6 +93,7 @@ const nav = [
   height: 100%;
   background: var(--surface-workspace);
 }
+.shell--without-inspector { grid-template-columns: var(--shell-left-width) minmax(0, 1fr); }
 .left, .right, .center, .dock { min-width: 0; min-height: 0; }
 .left {
   overflow-y: auto;

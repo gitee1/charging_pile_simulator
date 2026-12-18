@@ -10,10 +10,11 @@ import { SessionLog } from '../../src/main/persistence/session-log'
 import { registerIpcHandlers } from '../../src/main/ipc/register-handlers'
 import { TwoWheelRuntime } from '../../src/main/runtime/two-wheel-runtime'
 import { createAppService } from '../../src/main/services/app-service'
-import { DesktopRuntimeComposition } from '../../src/main/services/desktop-runtime-composition'
+import { DesktopRuntimeComposition, type DesktopRuntimeCompositionOptions } from '../../src/main/services/desktop-runtime-composition'
 import { createPreloadApi } from '../../src/preload/api'
 import {
   TwoWheelCommand,
+  twoWheelAllPortStatusRequestCodec,
   twoWheelLoginCodec,
   twoWheelLoginResponseCodec,
   twoWheelHeartbeatCodec,
@@ -122,7 +123,7 @@ class FakeTwoWheelPlatform {
   }
 }
 
-async function createFixture(portCount: number) {
+async function createFixture(portCount: number, publish?: DesktopRuntimeCompositionOptions['publish']) {
   const root = await mkdtemp(path.join(tmpdir(), 'ykc-two-wheel-composition-'))
   const platform = new FakeTwoWheelPlatform()
   const port = await platform.listen()
@@ -149,7 +150,7 @@ async function createFixture(portCount: number) {
     signal: 31,
   })
   const sessionLog = await SessionLog.open({ dataRoot: root })
-  const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog })
+  const composition = new DesktopRuntimeComposition({ dataRoot: root, sessionLog, publish })
   return { root, platform, pileCode, sessionLog, composition }
 }
 
@@ -187,6 +188,7 @@ describe('two-wheel desktop runtime composition', () => {
       const startFrame = await platform.waitForCommand(TwoWheelCommand.LOCAL_START)
       expect(twoWheelLocalStartCodec.decode(startFrame.data)).toMatchObject({ portNo: 1, status: 1 })
       expect(await composition.snapshot()).toMatchObject({ piles: [expect.objectContaining({ guns: expect.arrayContaining([expect.objectContaining({ portNo: 1, phase: 'charging' })]) })] })
+      expect(composition.countChargingDevices()).toBe(1)
 
       await expect(composition.commandService.execute({ pileCode, gunCode: '01', command: 'local-stop' })).resolves.toMatchObject({ accepted: true })
       const settlementFrame = await platform.waitForCommand(TwoWheelCommand.SETTLEMENT)
@@ -198,6 +200,29 @@ describe('two-wheel desktop runtime composition', () => {
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
       expect(await composition.snapshot()).toMatchObject({ piles: [expect.objectContaining({ guns: expect.arrayContaining([expect.objectContaining({ portNo: 1, phase: 'idle' })]) })] })
+      expect(composition.countChargingDevices()).toBe(0)
+    } finally {
+      await composition.close()
+      await sessionLog.close()
+      await platform.close()
+    }
+  })
+
+  it('publishes per-port response times after replying to a B0 query over TCP', async () => {
+    const publish = vi.fn()
+    const { platform, pileCode, sessionLog, composition } = await createFixture(2, publish)
+    try {
+      await composition.batchStart({ pileIds: [pileCode] })
+      const sessionId = Buffer.from('010203040506', 'hex')
+      platform.send(TwoWheelCommand.ALL_PORT_STATUS_REQUEST, twoWheelAllPortStatusRequestCodec.encode({ flag: 0 }), sessionId)
+
+      await vi.waitFor(() => {
+        expect(platform.frames).toContainEqual(expect.objectContaining({ command: TwoWheelCommand.ALL_PORT_STATUS, sessionId }))
+        expect(publish).toHaveBeenCalledWith(expect.objectContaining({ piles: [expect.objectContaining({ pileCode, guns: [
+          expect.objectContaining({ portNo: 1, reportedAt: expect.any(String) }),
+          expect.objectContaining({ portNo: 2, reportedAt: expect.any(String) }),
+        ] })] }))
+      })
     } finally {
       await composition.close()
       await sessionLog.close()
@@ -207,7 +232,7 @@ describe('two-wheel desktop runtime composition', () => {
 
   it('switches only the remotely started port over IPC and reports the correct port through settlement', async () => {
     const { root, platform, pileCode, sessionLog, composition } = await createFixture(3)
-    const service = await createAppService({ dataRoot: root, sessionLog, runtimeCommandService: composition.commandService })
+    const service = await createAppService({ dataRoot: root, sessionLog, runtimeCommandService: composition.commandService, operationPorts: composition.operationPorts })
     const handlers = new Map<string, (event: unknown, request: unknown) => unknown>()
     const dispose = registerIpcHandlers({ handle: (channel, handler) => handlers.set(channel, handler), removeHandler: (channel) => handlers.delete(channel) }, service)
     const api = createPreloadApi({ invoke: async (channel, request) => handlers.get(channel)?.({}, request) })
@@ -223,6 +248,10 @@ describe('two-wheel desktop runtime composition', () => {
       expect(await composition.snapshot()).toMatchObject({ piles: [{ guns: [
         { portNo: 1, phase: 'idle' }, { portNo: 2, phase: 'idle' }, { portNo: 3, phase: 'charging' },
       ] }] })
+
+      await expect(api.orderList({ pageSize: 50, keyword: orderNo.slice(-4), gunKeyword: '3' })).resolves.toMatchObject({
+        ok: true, value: { items: [{ orderId: orderNo, pileCode, protocolFamily: 'TWO_WHEEL', gunCode: '03', status: 'active', startAt: expect.any(Number), resendDisabledReason: '结算后可补传' }], total: 1 },
+      })
 
       await expect(api.setTwoWheelGear({ pileId: pileCode, gunId: '01', gear: 5 })).resolves.toMatchObject({ ok: true, value: { accepted: false } })
       await expect(api.setTwoWheelGear({ pileId: pileCode, gunId: '03', gear: 5 })).resolves.toMatchObject({ ok: true, value: { accepted: true } })
@@ -254,6 +283,12 @@ describe('two-wheel desktop runtime composition', () => {
         expect(await composition.snapshot()).toMatchObject({ piles: [{ guns: [
           { portNo: 1, phase: 'idle' }, { portNo: 2, phase: 'idle' }, { portNo: 3, phase: 'idle' },
         ] }] })
+        await expect(api.orderList({ pageSize: 50, status: 'confirmed' })).resolves.toMatchObject({
+          ok: true, value: { items: [{
+            orderId: orderNo, pileCode, gunCode: '03', status: 'confirmed', startAt: expect.any(Number), endAt: expect.any(Number),
+            energyKwh: expect.stringMatching(/^\d+\.\d{3}$/), amountYuan: expect.stringMatching(/^\d+\.\d{2}$/), resendDisabledReason: '平台已确认，无需补传',
+          }], total: 1 },
+        })
       })
     } finally {
       dispose()

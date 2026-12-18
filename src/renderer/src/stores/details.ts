@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 import type { PreloadApi } from '../../../preload/api'
 import type { PlatformQrCodeType } from '../../../shared/qr-code'
-import type { Operation, OperationResult, RequestOf } from '../../../shared/ipc-contract'
+import type { Operation, OperationResult, OrderListItem, OrderListPage, RequestOf } from '../../../shared/ipc-contract'
 
 export const RATE_FIELD_KEYS = [
   'sharpElectricityRate', 'sharpServiceRate', 'peakElectricityRate', 'peakServiceRate',
@@ -33,8 +33,6 @@ export interface InspectorDetails {
   balances: readonly { card: string; balanceCents: string; balanceYuan: string }[]
   history: readonly { at: string; summary: string }[]
 }
-export type OrderStatus = 'active' | 'pending' | 'confirmed' | 'illegal' | 'exhausted' | 'zero-energy'
-export interface OrderDetails { orderId: string; status: OrderStatus; modelCode: string; clockOffsetMs: number; retryCount: number }
 export interface ToolSettings { testClockOffsetMs: number; retentionDays: number; rolledFileCount: number; nextCleanupAt: number }
 
 type DetailsApi = Partial<{ [O in Operation]: (request: RequestOf<O>) => Promise<OperationResult<unknown>> }>
@@ -152,42 +150,65 @@ function normalizeInspector(value: unknown): InspectorDetails {
   }
 }
 
-function normalizeOrder(value: unknown): OrderDetails {
-  const source = record(value); const allowed: readonly OrderStatus[] = ['active', 'pending', 'confirmed', 'illegal', 'exhausted', 'zero-energy']
-  const status = allowed.includes(source.status as OrderStatus) ? source.status as OrderStatus : 'pending'
-  return { orderId: text(source.orderId), status, modelCode: text(source.modelCode), clockOffsetMs: finite(source.clockOffsetMs), retryCount: finite(source.retryCount) }
-}
-
 declare global { interface Window { ykc: PreloadApi } }
 const rendererApi = (): DetailsApi => typeof window !== 'undefined' && window.ykc ? window.ykc : {}
 
 export function createDetailsStore(api: DetailsApi = rendererApi()) {
-  const state = reactive({ presets: [] as BillingPresetDraft[], inspector: null as InspectorDetails | null, orders: [] as OrderDetails[], toolSettings: { testClockOffsetMs: 0, retentionDays: 30, rolledFileCount: 0, nextCleanupAt: 0 } as ToolSettings, busy: false, error: '', notice: '' })
+  const state = reactive({ presets: [] as BillingPresetDraft[], inspector: null as InspectorDetails | null, toolSettings: { testClockOffsetMs: 0, retentionDays: 30, rolledFileCount: 0, nextCleanupAt: 0 } as ToolSettings, busy: false, error: '', notice: '' })
+  const orderPage = reactive({ items: [] as OrderListItem[], total: 0, page: 1, loading: false, error: '' })
   let inspectorLoadGeneration = 0
+
+  async function requestValue<O extends Operation>(operation: O, request: RequestOf<O>): Promise<unknown> {
+    const method = api[operation] as ((input: RequestOf<O>) => Promise<unknown>) | undefined
+    if (!method) throw new Error('当前环境不支持该操作')
+    const result = await method(request)
+    if (!validResult(operation, result)) throw new Error('服务返回格式不正确')
+    if (!result.ok) throw new Error(result.error.message || '操作失败')
+    return result.value
+  }
+
   const call = async <O extends Operation>(operation: O, request: RequestOf<O>): Promise<unknown | null> => {
     state.busy = true; state.error = ''; state.notice = ''
     try {
-      const method = api[operation] as ((input: RequestOf<O>) => Promise<unknown>) | undefined
-      if (!method) throw new Error('当前环境不支持该操作')
-      const result = await method(request)
-      if (!validResult(operation, result)) throw new Error('服务返回格式不正确')
-      if (!result.ok) { state.error = result.error.message || '操作失败'; return null }
-      return result.value
+      return await requestValue(operation, request)
     } catch (error) { state.error = error instanceof Error ? error.message : '操作失败'; return null } finally { state.busy = false }
   }
+
+  async function loadOrders(request: RequestOf<'orderList'>): Promise<boolean> {
+    if (orderPage.loading) return false
+    orderPage.loading = true
+    orderPage.error = ''
+    try {
+      const result = await requestValue('orderList', request) as OrderListPage | undefined
+      if (!result || !Array.isArray(result.items) || typeof result.total !== 'number' || typeof result.page !== 'number') {
+        throw new Error('订单列表返回格式不正确')
+      }
+      orderPage.items = result.items
+      orderPage.total = result.total
+      orderPage.page = result.page
+      return true
+    } catch (error) {
+      orderPage.error = error instanceof Error ? error.message : '加载订单失败'
+      return false
+    } finally {
+      orderPage.loading = false
+    }
+  }
+
   const refreshPresets = async () => { const value = await call('billingPresetList', { pageSize: 100 }); if (value !== null) state.presets = list(value).map(normalizePreset); return value !== null }
   return {
-    get presets() { return state.presets as readonly BillingPresetDraft[] }, get inspector() { return state.inspector }, get orders() { return state.orders as readonly OrderDetails[] }, get toolSettings() { return state.toolSettings as Readonly<ToolSettings> }, get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice },
-    setPresets(values: readonly unknown[]) { state.presets = values.map(normalizePreset) }, setInspector(value: unknown) { state.inspector = normalizeInspector(value) }, setOrders(values: readonly unknown[]) { state.orders = values.map(normalizeOrder) }, refreshPresets,
+    get presets() { return state.presets as readonly BillingPresetDraft[] }, get inspector() { return state.inspector }, get toolSettings() { return state.toolSettings as Readonly<ToolSettings> }, get busy() { return state.busy }, get error() { return state.error }, get notice() { return state.notice },
+    setPresets(values: readonly unknown[]) { state.presets = values.map(normalizePreset) }, setInspector(value: unknown) { state.inspector = normalizeInspector(value) }, refreshPresets,
     async createPreset(preset: BillingPresetDraft) { const payload = normalizePreset(preset); const value = await call('billingPresetCreate', { preset: payload as unknown as Record<string, unknown> }); if (value !== null) state.presets = [...state.presets.filter(({ id }) => id !== preset.id), normalizePreset(value)]; return value !== null },
     async updatePreset(presetId: string, preset: BillingPresetDraft) { const payload = normalizePreset(preset); const value = await call('billingPresetUpdate', { presetId, preset: payload as unknown as Record<string, unknown> }); if (value !== null) state.presets = state.presets.map((item) => item.id === presetId ? normalizePreset(value) : item); return value !== null },
     async deletePreset(presetId: string) { const value = await call('billingPresetDelete', { presetId }); if (value !== null) state.presets = state.presets.filter(({ id }) => id !== presetId); return value !== null },
     async importPresets(format: 'json' | 'csv') { const value = await call('billingPresetImport', { kind: 'billing-presets', format }); if (value !== null) state.presets = list(value).map(normalizePreset); return value !== null },
     async loadInspector(pileId: string, pileConfig?: unknown) { const generation = ++inspectorLoadGeneration; const [billing, platform] = await Promise.all([call('effectiveBillingQuery', { pileId }), call('platformQuery', { pileId })]); if (generation === inspectorLoadGeneration) state.inspector = normalizeInspector({ pileCode: pileId, ...record(pileConfig), ...record(billing), ...record(platform), protocolFamily: text(record(platform).protocolFamily, text(record(billing).protocolFamily, text(record(pileConfig).protocolFamily))) }); return billing !== null && platform !== null },
-    async loadOrders() { const value = await call('orderList', { pageSize: 100 }); if (value !== null) state.orders = list(value).map(normalizeOrder); return value !== null },
-    async loadOrder(orderId: string) { const value = await call('orderQuery', { orderId }); if (value !== null) { const order = normalizeOrder(value); state.orders = [order, ...state.orders.filter((item) => item.orderId !== order.orderId)] } return value !== null },
-    canResend(order: OrderDetails) { return order.status !== 'active' && order.status !== 'confirmed' },
-    async resend(orderId: string) { const value = await call('manualResend', { orderId }); if (value !== null) state.notice = '补传命令已接受'; return value !== null },
+    get orderPage() { return orderPage as Readonly<typeof orderPage> },
+    loadOrders,
+    async resendOrder({ orderId, pileId }: Pick<OrderListItem, 'orderId' | 'pileId'>) {
+      await requestValue('manualResend', { orderId, pileId })
+    },
     async loadToolSettings() { const [clock, retention] = await Promise.all([call('testClockOffsetGet', {}), call('retentionStatus', {})]); state.toolSettings = { testClockOffsetMs: finite(record(clock).offsetMs), retentionDays: finite(record(retention).days, 30), rolledFileCount: finite(record(retention).rolledFileCount), nextCleanupAt: finite(record(retention).nextCleanupAt) }; return clock !== null && retention !== null },
     async updateClockOffset(offsetMs: number) { const value = await call('testClockOffsetUpdate', { offsetMs }); if (value !== null) state.toolSettings.testClockOffsetMs = finite(record(value).offsetMs, offsetMs); return value !== null },
     async updateRetention(days: number) { const value = await call('retentionUpdate', { days }); if (value !== null) state.toolSettings = { ...state.toolSettings, retentionDays: finite(record(value).days, days), rolledFileCount: finite(record(value).rolledFileCount, state.toolSettings.rolledFileCount), nextCleanupAt: finite(record(value).nextCleanupAt, state.toolSettings.nextCleanupAt) }; return value !== null },

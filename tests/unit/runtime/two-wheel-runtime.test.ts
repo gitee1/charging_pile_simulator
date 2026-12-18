@@ -43,7 +43,7 @@ class FakeTwoWheelTransport extends EventEmitter implements TwoWheelTransport {
   setHeartbeatIntervalSeconds(seconds: number): void { this.heartbeatIntervals.push(seconds) }
 }
 
-function runtime(transport: FakeTwoWheelTransport, now?: () => number, overrides?: Partial<Pick<TwoWheelRuntimeOptions, 'gunCodes' | 'frameLog'>>) {
+function runtime(transport: FakeTwoWheelTransport, now?: () => number, overrides?: Partial<Pick<TwoWheelRuntimeOptions, 'gunCodes' | 'frameLog' | 'onRealtimeReported'>>) {
   return new TwoWheelRuntime({
     pileCode: createTwoWheelPileCode('1234567890123456'),
     gunCodes: [createGunCode('01'), createGunCode('02')],
@@ -114,6 +114,70 @@ describe('TwoWheelRuntime', () => {
     try {
       transport.emit('protocolFrame', { at: 0, direction, rawHex, command })
       expect(appendFrameEvent).toHaveBeenCalledWith(expect.objectContaining({ gunId, type: command, hex: rawHex }))
+    } finally {
+      await instance.stop()
+    }
+  })
+
+  it('updates all ports for B0/B1 and only the queried port for B2/B3', async () => {
+    const transport = new FakeTwoWheelTransport()
+    const onRealtimeReported = vi.fn()
+    const sessionId = Buffer.from('010203040506', 'hex')
+    let now = Date.parse('2026-12-18T06:45:00.000Z')
+    const instance = runtime(transport, () => now, { onRealtimeReported })
+    const timestamps = () => instance.snapshot().guns.map((gun) => gun.reportedAt)
+
+    await instance.start()
+    try {
+      instance.tick()
+      await flushRuntime()
+      expect(timestamps()).toEqual([undefined, undefined])
+      onRealtimeReported.mockClear()
+      const activeCount = transport.active.length
+
+      for (const flag of [0, 0xfe]) {
+        now += 1000
+        transport.emit('frame', { command: TwoWheelCommand.ALL_PORT_STATUS_REQUEST, sessionId, data: Buffer.from([flag]) })
+        await flushRuntime()
+        expect(transport.responses.at(-1)).toMatchObject({ command: TwoWheelCommand.ALL_PORT_STATUS, sessionId })
+        const at = new Date(now).toISOString()
+        expect(timestamps()).toEqual([at, at])
+      }
+
+      const allPortsAt = new Date(now).toISOString()
+      now += 1000
+      transport.emit('frame', { command: TwoWheelCommand.PORT_STATUS_REQUEST, sessionId, data: Buffer.from([2]) })
+      await flushRuntime()
+      expect(transport.responses.at(-1)).toMatchObject({ command: TwoWheelCommand.PORT_STATUS, sessionId })
+      expect(timestamps()).toEqual([allPortsAt, new Date(now).toISOString()])
+      expect(onRealtimeReported).toHaveBeenCalledTimes(3)
+      expect(transport.active).toHaveLength(activeCount)
+    } finally {
+      await instance.stop()
+    }
+  })
+
+  it('retains the last status response time if sending the next reply fails', async () => {
+    const transport = new FakeTwoWheelTransport()
+    const onRealtimeReported = vi.fn()
+    let now = Date.parse('2026-12-18T06:45:00.000Z')
+    const instance = runtime(transport, () => now, { onRealtimeReported })
+    const query = { command: TwoWheelCommand.ALL_PORT_STATUS_REQUEST, sessionId: Buffer.alloc(6), data: Buffer.from([0]) }
+    await instance.start()
+    try {
+      onRealtimeReported.mockClear()
+      const lastResponseAt = new Date(now).toISOString()
+      transport.emit('frame', query)
+      await flushRuntime()
+
+      now += 1000
+      vi.spyOn(transport, 'sendResponse').mockRejectedValueOnce(new Error('socket write failed'))
+      transport.emit('frame', query)
+      await flushRuntime()
+
+      expect(instance.lastProtocolError?.message).toBe('socket write failed')
+      expect(instance.snapshot().guns.map((gun) => gun.reportedAt)).toEqual([lastResponseAt, lastResponseAt])
+      expect(onRealtimeReported).toHaveBeenCalledTimes(1)
     } finally {
       await instance.stop()
     }

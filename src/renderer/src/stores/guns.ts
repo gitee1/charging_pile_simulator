@@ -102,12 +102,16 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
   const portNo = twoWheel ? number(source.portNo) : undefined
   const rawFaults = Array.isArray(source.faults) ? source.faults.map(String) : text(source.fault) ? [String(source.fault)] : []
   const elapsedMilliseconds = number(source.elapsedMilliseconds)
-  const orderNo = text(source.orderNo)
-  const transactionId = text(source.transactionId) ?? (orderNo && orderNo !== '0000000000000000' ? orderNo : undefined)
+  const rawOrderNo = text(source.orderNo)
+  const orderNo = rawOrderNo === '0000000000000000' ? undefined : rawOrderNo
+  const transactionId = text(source.transactionId) ?? orderNo
   const instantaneousPowerW = twoWheel ? fixed(source.instantaneousPower, 10, 1) : undefined
   const chargedEnergyKwh = twoWheel ? fixed(source.chargedEnergy, 1000, 3) : fixed(source.energyTenThousandths, 10000, 4)
   const amountYuan = twoWheel ? fixed(source.amount, 100, 2) : fixed(source.amountTenThousandths, 10000, 4)
   const phase = text(source.phase) ?? (twoWheel ? twoWheelPhase(source.status) : 'idle')
+  const twoWheelOrderStatus = phase === 'charging' ? 'active' : phase === 'settlement-pending' ? 'pending' : undefined
+  const orderStatus = text(source.orderStatus) ?? (twoWheel && orderNo ? twoWheelOrderStatus : undefined)
+  const reportedAt = beijingTime(source.reportedAt ?? (twoWheel ? undefined : source.at))
   const platformQr = record(source.platformQrCode)
   const platformQrCode = !twoWheel && (platformQr.qrType === 0 || platformQr.qrType === 1) &&
     typeof platformQr.link === 'string' && isHttpQrCodeLink(platformQr.link) &&
@@ -118,7 +122,7 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
     gunCode: String(source.gunCode ?? (twoWheel ? source.portNo : source.id) ?? index + 1).padStart(2, '0'),
     ...(portNo !== undefined && Number.isInteger(portNo) && portNo >= 1 && portNo <= 255 ? { portNo } : {}),
     phase,
-    ...(text(source.orderStatus) ? { orderStatus: text(source.orderStatus) } : {}),
+    ...(orderStatus ? { orderStatus } : {}),
     atHome: twoWheel ? false : source.atHome === true || source.gunAtHome === 1,
     pluggedIn: twoWheel ? false : source.pluggedIn === true || source.pluggedIn === 1,
     emergencyStopped: source.emergencyStopped === true || source.emergencyStopped === 1,
@@ -144,7 +148,7 @@ function normalizeGun(value: unknown, index: number, protocolFamily: ProtocolFam
     ...(number(source.gear) !== undefined ? { gear: number(source.gear) } : {}),
     ...(number(source.stopReason) !== undefined ? { stopReason: number(source.stopReason) } : {}),
     faults: Object.freeze(rawFaults),
-    ...(beijingTime(source.reportedAt ?? source.at) ? { reportedAt: beijingTime(source.reportedAt ?? source.at) } : {}),
+    ...(reportedAt ? { reportedAt } : {}),
     actions: normalizeActions(source.actions),
   })
 }

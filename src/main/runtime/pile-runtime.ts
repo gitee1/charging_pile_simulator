@@ -39,6 +39,7 @@ import {
   InMemoryBillRetryRepository,
   type BillRetryRepository,
 } from '../persistence/bill-retry-repository'
+import type { JsonPowerLossCheckpoints } from '../persistence/power-loss-checkpoints'
 import { GunRuntime, type PeriodicMessage, type RuntimeScheduler } from './gun-runtime'
 import { PlatformSettingsState, type PlatformSettingsSnapshot } from './platform-settings-state'
 import type {
@@ -84,6 +85,7 @@ export interface PileRuntimeOptions {
   readonly protocolEventLimit?: number
   readonly protocolEventSink?: ProtocolEventSink
   readonly billRetryRepository?: BillRetryRepository
+  readonly powerLossCheckpoints?: Pick<JsonPowerLossCheckpoints, 'load' | 'save' | 'clear'>
   readonly disconnectPolicy?: 'CONTINUE_LOCAL_CHARGING' | 'STOP_IMMEDIATELY'
   readonly scenarioController?: ScenarioRunner
   readonly frameLog?: Pick<SessionLog, 'appendFrameEvent'>
@@ -124,6 +126,7 @@ interface LocalSettingsSnapshot {
 
 type BillTimerPolicy = 'transition-effects' | 'preserve-pending'
 const AUTH_SEQUENCE_SPACE = 0x1_0000
+const POWER_LOSS_CHECKPOINT_INTERVAL_MS = 5_000
 
 export class PileRuntime {
   readonly guns = new Map<GunCode, GunRuntime>()
@@ -131,6 +134,7 @@ export class PileRuntime {
   private readonly eventRing: ProtocolRuntimeEvent[] = []
   private readonly protocolEventLimit: number
   private readonly billTimers = new Map<string, unknown>()
+  private powerLossCheckpointTimer?: unknown
   private readonly automaticBillFlights = new Set<string>()
   private readonly transport: PileTransport
   private readonly scheduler: RuntimeScheduler
@@ -158,6 +162,7 @@ export class PileRuntime {
   private readonly remoteStopTails = new Map<GunCode, Promise<void>>()
   private modelRequestOutstanding = false
   private disconnectSettlementFlight?: Promise<void>
+  private manualNetworkStop?: Promise<void>
   private started = false
   private startFlight?: Promise<void>
   private queuedStartFlight?: Promise<void>
@@ -340,6 +345,12 @@ export class PileRuntime {
         sendBatch: (messages) => this.sendBatch(gunCode, messages),
         respond: (sequence, message) => this.writeResponse(sequence, message),
         onBill: (bill) => this.persistAndSendBill(gunCode, bill),
+        onChargingStarted: options.powerLossCheckpoints ? (gun, at) => {
+          const signal = this.lifecycleController.signal
+          return this.savePowerLossCheckpoints([gun], signal, at).catch((error: unknown) => {
+            if (!signal.aborted) this.logError(error)
+          })
+        } : undefined,
         onEvent: ({ event }) => this.recordEvent({
           at: event.at, direction: 'error', detail: `${event.kind}${event.detail ? `: ${event.detail}` : ''}`,
         }),
@@ -446,6 +457,35 @@ export class PileRuntime {
     return this.trackRuntimeOperation(flight)
   }
 
+  disconnectNetwork(): Promise<void> {
+    if (!this.started) return Promise.resolve()
+    if (this.manualNetworkStop) return this.manualNetworkStop
+    const stop = this.transport.stop(this.lifecycleController.signal)
+    this.onDisconnected()
+    const settlement = this.disconnectSettlementFlight
+    this.manualNetworkStop = this.trackRuntimeOperation(stop.then(async () => {
+      // Recovery retries any settlement whose persist or offline write failed.
+      await settlement?.catch(() => undefined)
+    }))
+    return this.manualNetworkStop
+  }
+
+  async recoverNetwork(): Promise<void> {
+    const stop = this.manualNetworkStop
+    if (!stop) return
+    const signal = this.lifecycleController.signal
+    await stop
+    if (signal.aborted || this.manualNetworkStop !== stop) return
+    this.manualNetworkStop = undefined
+    try {
+      await this.trackRuntimeOperation(this.transport.start(signal))
+      if (!this.usesPostLoginRecovery) await this.onlineRecoveryFlight
+    } catch (error) {
+      if (!signal.aborted && !this.manualNetworkStop) this.manualNetworkStop = Promise.resolve()
+      throw error
+    }
+  }
+
   start(): Promise<void> {
     if (this.stopFlight && this.queuedStartFlight) return this.queuedStartFlight
     if (!this.stopFlight && this.startFlight) return this.startFlight
@@ -454,6 +494,7 @@ export class PileRuntime {
     const flight = this.enqueueLifecycle(async () => {
       if (this.started) return
       this.lifecycleController = new AbortController()
+      this.manualNetworkStop = undefined
       this.lifecycleGeneration += 1
       const generation = this.lifecycleGeneration
       const signal = this.lifecycleController.signal
@@ -467,11 +508,14 @@ export class PileRuntime {
         for (const state of this.billRepository.listStagedSettlements?.() ?? []) {
           this.pendingSettlementBills.set(state.transactionKey, state)
         }
+        await this.restorePowerLossBills(generation, signal)
+        this.assertStartCurrent(generation, signal)
         this.bindListeners()
         await this.transport.start(signal)
         this.assertStartCurrent(generation, signal)
         if (!this.usesPostLoginRecovery) await this.onlineRecoveryFlight
         this.assertStartCurrent(generation, signal)
+        if (this.options.powerLossCheckpoints) this.schedulePowerLossCheckpoint(generation)
         this.options.onStarted?.(this)
       } catch (error) {
         if (this.stopFlight) throw error
@@ -514,6 +558,10 @@ export class PileRuntime {
         resolve('TIMEOUT')
       }, this.shutdownTimeoutMs)
     })
+    const finalCheckpoint = this.started && this.options.powerLossCheckpoints
+      ? this.savePowerLossCheckpoints(this.guns.values(), shutdownController.signal)
+      : undefined
+    void finalCheckpoint?.catch(() => undefined)
     this.started = false
     this.lifecycleGeneration += 1
     this.lifecycleController.abort(new Error('Pile runtime is stopping'))
@@ -543,6 +591,7 @@ export class PileRuntime {
       const operations = [
         observe(Promise.resolve().then(() => this.transport.stop(shutdownController.signal))),
         ...ownedFlights.map((owned) => observe(Promise.resolve(owned))),
+        ...(finalCheckpoint ? [observe(finalCheckpoint)] : []),
         observe(Promise.resolve().then(() => this.billRepository.close?.(shutdownController.signal))),
         observe(Promise.resolve().then(() => this.options.onStopped?.(this))),
       ]
@@ -1243,8 +1292,10 @@ export class PileRuntime {
     }
     this.preparedScenarioBills.set(originalKey, prepared)
     const unique = new Map(prepared.map((candidate) => [candidate.record.transactionId.toString('hex'), candidate]))
-    for (const candidate of unique.values()) {
-      const state = createBillRetryState(candidate, this.options.billRetryStrategy ?? 'COMBINED')
+    for (const [key, candidate] of unique) {
+      // Keep the active order linked if a test scenario deliberately rewrites the bill's ID.
+      const settled = key === originalKey ? candidate : { ...candidate, originalTransactionKey: originalKey }
+      const state = createBillRetryState(settled, this.options.billRetryStrategy ?? 'COMBINED')
       this.pendingSettlementBills.set(state.transactionKey, state)
       await this.runSettlementPersistence(state.transactionKey, async () => {
         this.assertLifecycleCurrent(generation, signal)
@@ -1253,6 +1304,60 @@ export class PileRuntime {
         await this.commitStagedSettlement(state, signal, generation)
       })
     }
+  }
+
+  private async savePowerLossCheckpoints(guns: Iterable<GunRuntime>, signal: AbortSignal, at = this.now()): Promise<void> {
+    const repository = this.options.powerLossCheckpoints
+    if (!repository) return
+    const checkpoints: BillRetryState[] = []
+    for (const gun of guns) {
+      const bill = gun.powerLossBill(at)
+      if (bill) checkpoints.push(createBillRetryState(bill, this.options.billRetryStrategy ?? 'COMBINED'))
+    }
+    await repository.save(checkpoints, signal)
+  }
+
+  private schedulePowerLossCheckpoint(generation: number): void {
+    if (!this.started || generation !== this.lifecycleGeneration) return
+    const signal = this.lifecycleController.signal
+    const timer = this.scheduler.set(() => {
+      if (this.powerLossCheckpointTimer !== timer || signal.aborted) return
+      this.powerLossCheckpointTimer = undefined
+      void this.savePowerLossCheckpoints(this.guns.values(), signal)
+        .catch((error: unknown) => { if (!signal.aborted) this.logError(error) })
+        .finally(() => this.schedulePowerLossCheckpoint(generation))
+    }, POWER_LOSS_CHECKPOINT_INTERVAL_MS)
+    this.powerLossCheckpointTimer = timer
+  }
+
+  private async restorePowerLossBills(generation: number, signal: AbortSignal): Promise<void> {
+    const repository = this.options.powerLossCheckpoints
+    if (!repository) return
+    const checkpoints = await repository.load()
+    if (checkpoints.length === 0) return
+    const settledKeys = new Set<string>()
+    for (const bills of [this.billRetries, this.pendingSettlementBills]) {
+      for (const state of bills.values()) {
+        settledKeys.add(state.transactionKey)
+        if (state.bill.originalTransactionKey) settledKeys.add(state.bill.originalTransactionKey)
+      }
+    }
+    for (const state of checkpoints) {
+      this.assertLifecycleCurrent(generation, signal)
+      // A final or durably staged settlement always wins over an earlier meter checkpoint.
+      if (settledKeys.has(state.transactionKey)) continue
+      const saved = await this.billRepository.compareAndSet(state, undefined, signal)
+      this.assertLifecycleCurrent(generation, signal)
+      const bill = saved ? state : this.billRepository.read(state.transactionKey)
+      if (!bill) throw new Error(`Power-loss bill ${state.transactionKey} could not be persisted`)
+      this.billRetries.set(state.transactionKey, bill)
+    }
+    await this.clearPowerLossCheckpoints(checkpoints.map(({ transactionKey }) => transactionKey), signal)
+  }
+
+  private async clearPowerLossCheckpoints(keys: readonly string[], signal: AbortSignal): Promise<void> {
+    try { await this.options.powerLossCheckpoints?.clear(keys, signal) }
+    catch (error) { if (!signal.aborted) this.logError(error) }
   }
 
   private async persistPendingSettlements(signal?: AbortSignal): Promise<void> {
@@ -1305,6 +1410,9 @@ export class PileRuntime {
     this.assertLifecycleCurrent(generation, signal)
     this.billRetries.set(state.transactionKey, recovered)
     this.pendingSettlementBills.delete(state.transactionKey)
+    if (this.options.powerLossCheckpoints) {
+      await this.clearPowerLossCheckpoints([state.bill.originalTransactionKey ?? state.transactionKey], signal)
+    }
   }
 
   private assertRecoveryCurrent(signal?: AbortSignal): void {
@@ -1537,6 +1645,8 @@ export class PileRuntime {
   }
 
   private clearRuntimeTimers(): void {
+    if (this.powerLossCheckpointTimer !== undefined) this.scheduler.clear(this.powerLossCheckpointTimer)
+    this.powerLossCheckpointTimer = undefined
     for (const gun of this.guns.values()) gun.stop()
     for (const timer of this.billTimers.values()) this.scheduler.clear(timer)
     this.billTimers.clear()

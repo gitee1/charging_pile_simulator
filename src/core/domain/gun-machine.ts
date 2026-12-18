@@ -113,6 +113,7 @@ export type SupportedMessage =
 
 export interface BillRecord {
   readonly record: TransactionRecord
+  readonly originalTransactionKey?: string
   readonly model: Readonly<BillingModel>
   readonly clockOffsetMs: number
   readonly createdAt: number
@@ -930,6 +931,22 @@ function realtime(state: GunState, status: 1 | 2 | 3): RealtimeData {
       outletOvertemperature: state.fault === 'temperature',
       highVoltageContactor: state.fault === 'electronic-lock',
     },
+  }
+}
+
+// Derive the same bill as a disconnect stop without changing the running gun.
+export function createPowerLossBill(state: GunState, snapshot?: BillingSnapshot): BillRecord | undefined {
+  const attempt = state.startAttempt
+  if (!attempt || state.phase !== 'charging') return undefined
+  const effective = snapshot
+    ? stateWithSnapshot(state, snapshot.endTime.getTime() - attempt.clockOffsetMs, snapshot) ?? state
+    : state
+  const capturedAt = (effective.startAttempt ?? attempt).snapshot.endTime.getTime() - attempt.clockOffsetMs
+  return {
+    record: transactionRecord(effective, capturedAt, stopReasonForCause('disconnect')),
+    model: attempt.model,
+    clockOffsetMs: attempt.clockOffsetMs,
+    createdAt: capturedAt,
   }
 }
 

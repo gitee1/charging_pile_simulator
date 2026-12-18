@@ -68,10 +68,50 @@ export const billingPresetDeleteRequestSchema = z.object({ presetId: id }).stric
 export const billingPresetImportRequestSchema = z.object({ kind: z.literal('billing-presets'), format: z.enum(['json', 'csv']) }).strict()
 export const effectiveBillingQueryRequestSchema = z.object({ pileId }).strict()
 export const platformQueryRequestSchema = z.object({ pileId }).strict()
-export const orderListRequestSchema = list
-export const orderQueryRequestSchema = z.object({ orderId: id }).strict()
-export const manualResendRequestSchema = z.object({ orderId: id }).strict()
+export const ORDER_STATUSES = ['active', 'pending', 'confirmed', 'illegal', 'exhausted', 'zero-energy'] as const
+export type OrderStatus = (typeof ORDER_STATUSES)[number]
+
+export interface OrderListItem {
+  readonly orderId: string
+  readonly pileId: string
+  readonly pileCode: string
+  readonly pileName: string
+  readonly gunCode: string
+  readonly gunName: string
+  readonly protocolFamily: 'V16' | 'TWO_WHEEL'
+  readonly status: OrderStatus
+  readonly createdAt: number
+  readonly startAt?: number
+  readonly endAt?: number
+  readonly energyKwh: string
+  readonly amountYuan: string
+  readonly modelCode: string
+  readonly clockOffsetMs: number
+  readonly retryCount: number
+  readonly resendDisabledReason?: string
+}
+
+export interface OrderListPage {
+  readonly items: OrderListItem[]
+  readonly total: number
+  readonly page: number
+}
+
 const timestampFilter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
+export const orderListRequestSchema = list.extend({
+  page: z.number().int().min(1).optional(),
+  keyword: z.string().trim().max(128).optional(),
+  pileKeyword: z.string().trim().max(128).optional(),
+  gunKeyword: z.string().trim().max(128).optional(),
+  status: z.enum(ORDER_STATUSES).optional(),
+  from: timestampFilter.optional(),
+  to: timestampFilter.optional(),
+  resendable: z.boolean().optional(),
+}).refine(({ from, to }) => from === undefined || to === undefined || from <= to, {
+  path: ['from'], message: 'from must not exceed to',
+})
+export const orderQueryRequestSchema = z.object({ orderId: id, pileId: pileId.optional() }).strict()
+export const manualResendRequestSchema = orderQueryRequestSchema
 export const logQueryRequestSchema = z.object({ pageSize, cursor: z.string().min(1).max(256).optional(), pileId: pileId.optional(), gunId: gunId.optional(), type: z.number().int().min(0).max(0xff).optional(), direction: z.enum(['in', 'out']).optional(), error: z.boolean().optional(), from: timestampFilter.optional(), to: timestampFilter.optional(), keyword: z.string().max(128).optional() }).strict().superRefine((value, context) => { if (value.from !== undefined && value.to !== undefined && value.from > value.to) context.addIssue({ code: 'custom', path: ['from'], message: 'from must not exceed to' }) })
 export const retentionUpdateRequestSchema = z.object({ days: z.number().int().min(1).max(365) }).strict()
 export const retentionStatusRequestSchema = empty()

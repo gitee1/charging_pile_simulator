@@ -1,7 +1,12 @@
+import { execFile } from 'node:child_process'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
 
-import { test, expect } from './fixtures/electron-app'
+import { test, expect, launchElectron } from './fixtures/electron-app'
+import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
+import { JsonPowerLossCheckpoints } from '../../src/main/persistence/power-loss-checkpoints'
+import { JsonBillRetryRepository } from '../../src/main/persistence/bill-retry-repository'
 import {
   billingModelVerifyResponseCodec,
   billingModelVerifyRequestCodec,
@@ -125,6 +130,159 @@ test('runs and settles AC card and DC VIN starts through the real Electron bridg
   })), orderIds), { timeout: 5_000 }).toEqual(['confirmed', 'confirmed'])
 })
 
+test('guards window close and app quit while a pile is charging', async ({ appPage, electronApp, platform }) => {
+  const pileCode = createPileCode('10000000000006')
+  const gunCode = createGunCode('01')
+  const transactionId = Buffer.alloc(16, 0x66)
+  const started = await appPage.evaluate(async (config) => {
+    const created = await window.ykc.pileCreate({ config })
+    const run = await window.ykc.batchStart({ pileIds: [config.pileCode] })
+    return { created, run }
+  }, pile(pileCode, 'AC', platform.port))
+  expect(started).toMatchObject({ created: { ok: true }, run: { ok: true } })
+
+  const verify = await platform.server.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST, undefined, 5_000)
+  platform.server.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE, billingModelVerifyResponseCodec.encode({
+    pileCode, modelCode: createModelCode('0001'), result: 0,
+  }))
+  const plugged = await appPage.evaluate(({ pileId, gunId }) => window.ykc.plug({ pileId, gunId }), { pileId: pileCode, gunId: gunCode })
+  expect(plugged).toMatchObject({ ok: true, value: { accepted: true } })
+  platform.server.send(verify.socket, 700, MessageType.REMOTE_START_REQUEST, remoteStartRequestCodec.encode({
+    transactionId, pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 10_000n,
+  }))
+  await platform.server.waitForType(MessageType.REALTIME_DATA, ({ body }) => {
+    const realtime = realtimeDataCodec.decode(body)
+    return realtime.status === 3 && realtime.transactionId.equals(transactionId)
+  }, 5_000)
+
+  const result = await electronApp.evaluate(async ({ app, BrowserWindow, dialog }) => {
+    const window = BrowserWindow.getAllWindows()[0]!
+    const prompts: { attached: boolean; options?: Electron.MessageBoxOptions }[] = []
+    let respond!: (result: Electron.MessageBoxReturnValue) => void
+    const pending = new Promise<Electron.MessageBoxReturnValue>((resolve) => { respond = resolve })
+    dialog.showMessageBox = async (parent: Electron.BaseWindow | Electron.MessageBoxOptions, options?: Electron.MessageBoxOptions) => {
+      prompts.push({ attached: parent === window, options })
+      if (prompts.length === 1) return pending
+      return { response: 1, checkboxChecked: false }
+    }
+
+    window.close()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const shownOnWindowClose = prompts.length
+    window.close()
+    app.quit()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    respond({ response: 0, checkboxChecked: false })
+    return { shownOnWindowClose, prompts }
+  })
+  expect(result.shownOnWindowClose).toBe(1)
+  expect(result.prompts).toMatchObject([{
+    attached: true,
+    options: { message: '有 1 台设备正在充电', buttons: ['继续运行', '退出软件'], defaultId: 0, cancelId: 0 },
+  }])
+  const order = await appPage.evaluate((orderId) => window.ykc.orderQuery({ orderId }), transactionId.toString('hex'))
+  expect(order).toMatchObject({ ok: true, value: { status: 'active' } })
+
+  await Promise.all([
+    electronApp.waitForEvent('close', { timeout: 8_000 }),
+    electronApp.evaluate(({ app }) => { setImmediate(() => app.quit()) }),
+  ])
+})
+
+for (const stateBeforeCrash of ['charging', 'awaiting confirmation'] as const) {
+  test(`resends the same order after forcibly reopening Electron while ${stateBeforeCrash}`, async ({ appPage, electronApp, dataRoot, platform }) => {
+    const pileCode = createPileCode('10000000000007')
+    const gunCode = createGunCode('01')
+    const transactionId = Buffer.alloc(16, 0x77)
+    const orderId = transactionId.toString('hex')
+    const started = await appPage.evaluate(async (config) => {
+      const created = await window.ykc.pileCreate({ config })
+      const run = await window.ykc.batchStart({ pileIds: [config.pileCode] })
+      return { created, run }
+    }, pile(pileCode, 'AC', platform.port))
+    expect(started).toMatchObject({ created: { ok: true }, run: { ok: true } })
+
+    const server = platform.server
+    const verify = await server.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST, undefined, 5_000)
+    server.send(verify.socket, verify.sequence, MessageType.BILLING_MODEL_VERIFY_RESPONSE, billingModelVerifyResponseCodec.encode({
+      pileCode, modelCode: createModelCode('0001'), result: 0,
+    }))
+    const plugged = await appPage.evaluate((location) => window.ykc.plug(location), { pileId: pileCode, gunId: gunCode })
+    expect(plugged).toMatchObject({ ok: true, value: { accepted: true } })
+    server.send(verify.socket, 700, MessageType.REMOTE_START_REQUEST, remoteStartRequestCodec.encode({
+      transactionId, pileCode, gunCode, logicalCard: '0000000000000001' as never, physicalCard: Buffer.alloc(8), balance: 10_000n,
+    }))
+    await server.waitForType(MessageType.REALTIME_DATA, ({ body }) => {
+      const realtime = realtimeDataCodec.decode(body)
+      return realtime.status === 3 && realtime.transactionId.equals(transactionId)
+    }, 5_000)
+
+    const appDataRoot = path.join(dataRoot, 'data')
+    const [entry] = await new ConfigurationRepository({ dataRoot: appDataRoot }).listWithOrderStorageKeys()
+    const ordersRoot = path.join(appDataRoot, 'orders', entry.orderStorageKey)
+    const checkpoints = new JsonPowerLossCheckpoints(ordersRoot)
+    const lastCheckpoint = async () => (await checkpoints.load()).find(({ transactionKey }) => transactionKey === orderId)
+    await expect.poll(async () => (await lastCheckpoint())?.bill.record.totalEnergyTenThousandths ?? 0n, { timeout: 8_000 }).toBeGreaterThan(0n)
+
+    const billFrameForOrder = ({ body }: { body: Buffer }) => transactionRecordCodec.decode(body).transactionId.equals(transactionId)
+    let expectedBill = (await lastCheckpoint())!.bill.record
+    if (stateBeforeCrash === 'awaiting confirmation') {
+      server.send(verify.socket, 701, MessageType.REMOTE_STOP_REQUEST, remoteStopRequestCodec.encode({ pileCode, gunCode }))
+      const original = await server.waitForType(MessageType.TRANSACTION_RECORD, billFrameForOrder, 5_000)
+      expectedBill = transactionRecordCodec.decode(original.body)
+      expect(expectedBill.stopReason).toBe(0x40)
+      await expect.poll(async () => {
+        const repository = new JsonBillRetryRepository(ordersRoot)
+        try {
+          await repository.initialize()
+          return repository.read(orderId)?.automaticAttempts
+        } finally { await repository.close() }
+      }).toBe(1)
+    } else {
+      expect(server.frames.some(({ type }) => type === MessageType.TRANSACTION_RECORD)).toBe(false)
+    }
+
+    const closed = electronApp.waitForEvent('close', { timeout: 8_000 })
+    const pid = electronApp.process().pid
+    if (!pid) throw new Error('The isolated test instance has no process ID')
+    await Promise.all([closed, promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'])])
+
+    const reopened = await launchElectron(dataRoot)
+    try {
+      const page = await reopened.firstWindow()
+      await page.waitForLoadState('domcontentloaded')
+      if (stateBeforeCrash === 'awaiting confirmation') {
+        // Advance the reopened instance past the persisted 30-second retry deadline.
+        await reopened.evaluate(() => {
+          const now = Date.now.bind(Date)
+          Date.now = () => now() + 30_000
+        })
+      } else {
+        expectedBill = (await lastCheckpoint())!.bill.record
+        expect(expectedBill.stopReason).toBe(0x83)
+      }
+      const restart = await page.evaluate((pileId) => window.ykc.batchStart({ pileIds: [pileId] }), pileCode)
+      expect(restart).toMatchObject({ ok: true })
+      const recovered = await page.evaluate((id) => window.ykc.orderQuery({ orderId: id }), orderId)
+      expect(recovered).toMatchObject({ ok: true, value: { status: 'pending', orderId } })
+      const resent = await server.waitForType(MessageType.TRANSACTION_RECORD, (frame) => frame.socket !== verify.socket && billFrameForOrder(frame), 5_000)
+      expect(transactionRecordCodec.decode(resent.body)).toEqual(expectedBill)
+      expect((await checkpoints.load())).toEqual([])
+
+      server.send(resent.socket, 702, MessageType.TRANSACTION_CONFIRMATION, transactionConfirmationCodec.encode({ transactionId, result: 0 }))
+      await expect.poll(() => page.evaluate((id) => window.ykc.orderQuery({ orderId: id }), orderId)).toMatchObject({
+        ok: true, value: { status: 'confirmed', orderId },
+      })
+      const restartAgain = await page.evaluate((pileId) => window.ykc.pileRestart({ pileId }), pileCode)
+      expect(restartAgain).toMatchObject({ ok: true })
+      const relogin = await server.waitForType(MessageType.BILLING_MODEL_VERIFY_REQUEST, ({ socket }) => socket !== verify.socket && socket !== resent.socket, 5_000)
+      expect(server.frames.some((frame) => frame.socket === relogin.socket && frame.type === MessageType.TRANSACTION_RECORD)).toBe(false)
+    } finally {
+      await reopened.close()
+    }
+  })
+}
+
 test('exposes platform, log and tool operations and rejects an unknown order', async ({ appPage }) => {
   const results = await appPage.evaluate(async () => {
     const api = window.ykc
@@ -197,7 +355,7 @@ test('queries protocol logs emitted by a real desktop pile runtime', async ({ ap
 test('settles, confirms, filters and exports a non-zero remotely started order', async ({ appPage, electronApp, dataRoot, platform }, testInfo) => {
   const pileCode = createPileCode('10000000000005')
   const gunCode = createGunCode('01')
-  const config = pile(pileCode, 'AC', platform.port)
+  const config = { ...pile(pileCode, 'AC', platform.port), displayName: '东区测试桩', gunDisplayNames: { [gunCode]: '一号枪' } }
   const started = await appPage.evaluate(async (input) => {
     const created = await window.ykc.pileCreate({ config: input })
     if (!created.ok) return { created }
@@ -301,8 +459,12 @@ test('settles, confirms, filters and exports a non-zero remotely started order',
   const orderRow = appPage.locator(`[data-order-id="${orderId}"]`)
   const table = appPage.getByRole('table', { name: '订单记录' })
   const search = appPage.getByRole('search', { name: '查询订单' })
-  await expect(orderRow.getByRole('rowheader')).toHaveText(orderId)
+  await expect(orderRow.locator('.order-id')).toHaveText(orderId)
   await expect(orderRow.getByText('待确认')).toBeVisible()
+  await expect(orderRow.getByText('东区测试桩')).toBeVisible()
+  await expect(orderRow.getByText('一号枪 01')).toBeVisible()
+  await expect(orderRow.locator('time').first()).toHaveText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+  await expect(orderRow.locator('time').last()).toHaveText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
   await expect(orderRow.getByRole('button', { name: '补传' })).toBeEnabled()
   const hasHorizontalOverflow = await table.evaluate((element) => {
     const scrollArea = element.parentElement!
@@ -311,21 +473,43 @@ test('settles, confirms, filters and exports a non-zero remotely started order',
   })
   expect(hasHorizontalOverflow).toBe(false)
 
+  const keywordInput = search.getByRole('textbox', { name: '订单号', exact: true })
+  const pileInput = search.getByRole('textbox', { name: '桩', exact: true })
+  const resendable = search.getByRole('checkbox', { name: '仅看可补传' })
+  const resendableLabel = search.getByText('仅看可补传', { exact: true })
+  await keywordInput.fill(orderId.slice(0, 8))
+  await pileInput.fill('不存在的桩')
+  await keywordInput.press('Enter')
+  await expect(appPage.getByText('未找到符合条件的订单')).toBeVisible()
+  await pileInput.fill('东区')
+  await search.getByRole('textbox', { name: '枪口 / 端口' }).fill('1')
+  await resendableLabel.click()
+  await expect(resendable).toBeChecked()
+  await search.getByRole('button', { name: '查询' }).click()
+  await expect(orderRow).toBeVisible()
+
   const billsBeforeResend = platform.server.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD).length
-  const resent = await appPage.evaluate(async (id) => window.ykc.manualResend({ orderId: id }), orderId)
-  expect(resent.ok && (resent.value as { accepted?: boolean }).accepted, JSON.stringify(resent)).toBe(true)
+  await orderRow.getByRole('button', { name: '补传', exact: true }).click()
+  await appPage.getByRole('button', { name: '确认补传', exact: true }).click()
   await expect.poll(() => platform.server.frames.filter(({ type }) => type === MessageType.TRANSACTION_RECORD).length, { timeout: 5_000 }).toBe(billsBeforeResend + 1)
+  await expect(appPage.getByText('补传请求已发送。')).toBeVisible()
 
   platform.server.send(socket, 702, MessageType.TRANSACTION_CONFIRMATION, transactionConfirmationCodec.encode({ transactionId: Buffer.from(orderId, 'hex'), result: 0 }))
   await expect.poll(async () => appPage.evaluate(async (id) => {
     const order = await window.ykc.orderQuery({ orderId: id })
     return order.ok ? (order.value as { status?: string }).status : `error:${order.error.code}`
   }, orderId), { timeout: 5_000 }).toBe('confirmed')
-  await search.getByRole('textbox', { name: '订单号' }).fill(orderId)
-  await search.getByRole('textbox', { name: '订单号' }).press('Enter')
-  await expect(orderRow.getByText('已确认')).toBeVisible()
-  await expect(orderRow.getByRole('button', { name: '补传' })).toBeDisabled()
-  await appPage.screenshot({ path: testInfo.outputPath('orders-with-record-960x640.png') })
+  await appPage.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(appPage.getByText('未找到符合条件的订单')).toBeVisible()
+  await resendableLabel.click()
+  await expect(resendable).not.toBeChecked()
+  await keywordInput.press('Enter')
+  await expect(orderRow.getByText('已确认', { exact: true })).toBeVisible()
+  await expect(orderRow.getByRole('button', { name: '补传', exact: true })).toBeDisabled()
+  await expect(orderRow.getByText('平台已确认，无需补传')).toBeVisible()
+  await appPage.screenshot({ path: testInfo.outputPath('orders-with-record-960x640.png'), animations: 'disabled' })
+  await appPage.setViewportSize({ width: 1440, height: 900 })
+  await appPage.screenshot({ path: testInfo.outputPath('orders-with-record-1440x900.png'), animations: 'disabled' })
   const ineligible = await appPage.evaluate(async (id) => window.ykc.manualResend({ orderId: id }), orderId)
   expect(ineligible).toMatchObject({ ok: false, error: { code: 'ORDER_NOT_RESENDABLE' } })
 

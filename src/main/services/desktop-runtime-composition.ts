@@ -4,8 +4,10 @@ import type { PileConfig } from '../../core/domain/models'
 import type { BillRetryState } from '../../core/domain/bill-retry'
 import type { ScenarioFault, ScenarioScope, ScenarioTarget } from '../../core/domain/scenario-fault'
 import { createGunCode, createPileCode, createTwoWheelPileCode } from '../../core/protocol/messages'
+import type { OrderListItem, OrderListPage, OrderStatus, RequestOf } from '../../shared/ipc-contract'
 import { ConfigurationRepository } from '../persistence/configuration-repository'
 import { JsonBillRetryRepository } from '../persistence/bill-retry-repository'
+import { JsonPowerLossCheckpoints } from '../persistence/power-loss-checkpoints'
 import { JsonScenarioTemplateStore } from '../persistence/scenario-template-store'
 import type { SessionLog } from '../persistence/session-log'
 import { PileRuntime } from '../runtime/pile-runtime'
@@ -93,13 +95,19 @@ export class DesktopRuntimeComposition {
   }
 
   async pileDisconnect(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
-    await this.stopRuntime(String(request.pileId))
+    const pileId = String(request.pileId)
+    const runtime = this.runtimes.get(pileId)
+    if (runtime && !isTwoWheelRuntime(runtime)) await runtime.disconnectNetwork()
+    else await this.stopRuntime(pileId)
     await this.publish()
     return { accepted: true, status: 'accepted' }
   }
 
   async pileRecover(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
-    await this.startRuntime(String(request.pileId))
+    const pileId = String(request.pileId)
+    const runtime = this.runtimes.get(pileId)
+    if (runtime && !isTwoWheelRuntime(runtime)) await runtime.recoverNetwork()
+    else await this.startRuntime(pileId)
     await this.publish()
     return { accepted: true, status: 'accepted' }
   }
@@ -188,83 +196,42 @@ export class DesktopRuntimeComposition {
     return { pileCode: pileId, localModelCode: '0001', effectiveModelCode: String(modelRecord?.modelCode ?? '0001'), billingModel: model }
   }
 
-  async orderQuery(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const orderId = String(request.orderId)
-    const order = await this.resolveOrder(orderId)
-    if (order.kind === 'active') return {
-      orderId,
-      status: 'active',
-      modelCode: order.modelCode,
-      clockOffsetMs: order.clockOffsetMs,
-      retryCount: 0,
-    }
-    if (order.kind === 'two-wheel') return {
-      orderId,
-      status: order.order.status,
-      modelCode: '0001',
-      clockOffsetMs: 0,
-      retryCount: 0,
-      createdAt: order.order.createdAt,
-      portNo: order.order.portNo,
-      chargedEnergy: order.order.chargedEnergy,
-      amount: order.order.amount,
-    }
-    return settledOrderDto(order.state)
+  async orderQuery(request: Record<string, unknown>): Promise<OrderRow> {
+    return this.resolveOrder(request as RequestOf<'orderQuery'>)
   }
 
-  async orderList(request: Record<string, unknown>): Promise<{ items: Record<string, unknown>[] }> {
-    const pageSize = Number.isFinite(Number(request.pageSize)) ? Math.max(1, Math.min(500, Number(request.pageSize))) : 100
-    const active = new Map<string, Record<string, unknown>>()
-    for (const runtime of this.runtimes.values()) {
-      if (isTwoWheelRuntime(runtime)) {
-        for (const order of runtime.listOrders()) {
-          if (order.status !== 'pending') continue
-          active.set(order.orderId, {
-            orderId: order.orderId,
-            status: order.status,
-            modelCode: '0001',
-            clockOffsetMs: 0,
-            retryCount: 0,
-            createdAt: order.createdAt,
-          })
-        }
-        continue
-      }
-      for (const gun of runtime.guns.values()) {
-        const attempt = gun.gunState.startAttempt
-        if (!attempt) continue
-        const orderId = attempt.transactionId.toString('hex')
-        active.set(orderId, {
-          orderId,
-          status: 'active',
-          modelCode: String(attempt.model.modelCode),
-          clockOffsetMs: attempt.clockOffsetMs,
-          retryCount: 0,
-          createdAt: attempt.createdAt,
-        })
-      }
-    }
-
-    const settled: Record<string, unknown>[] = []
-    const configs = await this.configurations.listWithOrderStorageKeys()
-    for (const { orderStorageKey } of configs) {
-      const repository = await this.ensureOrderRepository(orderStorageKey)
-      for (const state of repository.list()) {
-        if (active.has(state.transactionKey)) continue
-        settled.push(settledOrderDto(state))
-      }
-    }
-    settled.sort((left, right) => Number(right.createdAt ?? 0) - Number(left.createdAt ?? 0))
-    return { items: [...active.values(), ...settled].slice(0, pageSize) }
+  async orderList(request: Record<string, unknown>): Promise<OrderListPage> {
+    const filters = request as RequestOf<'orderList'>
+    const pageSize = filters.pageSize ?? 100
+    const matches = (await this.collectOrderRows()).filter((order) => matchesOrderFilters(order, filters))
+    matches.sort((left, right) =>
+      Number(right.status === 'active') - Number(left.status === 'active') ||
+      right.createdAt - left.createdAt || left.pileId.localeCompare(right.pileId) || left.orderId.localeCompare(right.orderId),
+    )
+    const total = matches.length
+    const page = Math.min(filters.page ?? 1, Math.max(1, Math.ceil(total / pageSize)))
+    return { items: matches.slice((page - 1) * pageSize, page * pageSize), total, page }
   }
 
   async manualResend(request: Record<string, unknown>): Promise<{ accepted: true; status: 'accepted' }> {
-    const orderId = String(request.orderId)
-    const order = await this.resolveOrder(orderId)
-    if (order.kind === 'active' || !order.runtime || !await order.runtime.manualResendBill(orderId)) {
-      throw new AppServiceError(`Order is not eligible for manual resend: ${orderId}`, 'ORDER_NOT_RESENDABLE')
+    const order = await this.resolveOrder(request as RequestOf<'manualResend'>)
+    if (order.resendDisabledReason) throw new AppServiceError(order.resendDisabledReason, 'ORDER_NOT_RESENDABLE')
+    const runtime = this.runtimes.get(order.pileId)
+    if (!runtime || !await runtime.manualResendBill(order.orderId)) {
+      throw new AppServiceError('订单状态已变化，刷新后可查看最新状态', 'ORDER_NOT_RESENDABLE')
     }
     return { accepted: true, status: 'accepted' }
+  }
+
+  countChargingDevices(): number {
+    let count = 0
+    for (const runtime of this.runtimes.values()) {
+      const charging = isTwoWheelRuntime(runtime)
+        ? [...runtime.ports.values()].some((port) => port.isCharging)
+        : [...runtime.guns.values()].some((gun) => gun.gunState.phase === 'charging')
+      if (charging) count += 1
+    }
+    return count
   }
 
   async snapshot(): Promise<{ piles: unknown[] }> {
@@ -377,7 +344,27 @@ export class DesktopRuntimeComposition {
       runner = new ScenarioRunner({ targets: [], mode: 'MANUAL', speed: 1, runtimePort: this.scenarioRuntimes, eventLog: this.options.sessionLog })
       this.runnersByType.set(config.pileType, runner)
     }
-    const runtime = new PileRuntime({ pileCode: createPileCode(config.pileCode), pileType: config.pileType, gunCodes, protocolVersion: config.protocolVersion, billingModel, host: config.host, port: config.port, ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw), idleRealtimeIntervalSeconds: config.idleRealtimeInterval, chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval, disconnectPolicy: config.disconnectPolicy, scenarioController: runner, billRetryRepository: new JsonBillRetryRepository(orderDataRoot(this.options.dataRoot, orderStorageKey)), frameLog: this.options.sessionLog, eventLog: this.options.sessionLog, onRealtimeReported: () => { void this.publish().catch(() => undefined) }, onPlatformSettingsChanged: () => { void this.publish().catch(() => undefined) } })
+    const ordersRoot = orderDataRoot(this.options.dataRoot, orderStorageKey)
+    const runtime = new PileRuntime({
+      pileCode: createPileCode(config.pileCode),
+      pileType: config.pileType,
+      gunCodes,
+      protocolVersion: config.protocolVersion,
+      billingModel,
+      host: config.host,
+      port: config.port,
+      ratedPowerWatts: decimalKilowattsToWatts(config.ratedPowerKw),
+      idleRealtimeIntervalSeconds: config.idleRealtimeInterval,
+      chargingRealtimeIntervalSeconds: config.chargingRealtimeInterval,
+      disconnectPolicy: config.disconnectPolicy,
+      scenarioController: runner,
+      billRetryRepository: new JsonBillRetryRepository(ordersRoot),
+      powerLossCheckpoints: new JsonPowerLossCheckpoints(ordersRoot),
+      frameLog: this.options.sessionLog,
+      eventLog: this.options.sessionLog,
+      onRealtimeReported: () => { void this.publish().catch(() => undefined) },
+      onPlatformSettingsChanged: () => { void this.publish().catch(() => undefined) },
+    })
     this.registerRunnerTargets(runner, runtime, targets)
     this.runners.set(config.pileCode, runner)
     this.scenarioRuntimes.register(runtime)
@@ -447,6 +434,7 @@ export class DesktopRuntimeComposition {
     const entry = (await this.configurations.listWithOrderStorageKeys()).find(({ config }) => config.pileCode === pileId)
     if (!entry) throw new Error(`Pile not found: ${pileId}`)
     await this.ensureOrderRepository(entry.orderStorageKey)
+    if (this.runtimes.has(pileId)) return
     const runtime = this.createRuntime(entry.config, entry.orderStorageKey)
     this.runtimes.set(pileId, runtime)
     try { await runtime.start() } catch (error) {
@@ -458,33 +446,42 @@ export class DesktopRuntimeComposition {
     }
   }
 
-  private async resolveOrder(orderId: string): Promise<ActiveOrder | TwoWheelActiveOrder | SettledOrder> {
-    const candidates: (ActiveOrder | TwoWheelActiveOrder | SettledOrder)[] = []
-    for (const [pileId, runtime] of this.runtimes) {
-      if (isTwoWheelRuntime(runtime)) {
-        const order = runtime.listOrders().find((candidate) => candidate.orderId === orderId)
-        if (order) candidates.push({ kind: 'two-wheel', pileId, runtime, order })
-        continue
-      }
-      for (const gun of runtime.guns.values()) {
-        const attempt = gun.gunState.startAttempt
-        if (attempt?.transactionId.toString('hex') === orderId) {
-          candidates.push({
-            kind: 'active', pileId, runtime,
-            modelCode: String(attempt.model.modelCode), clockOffsetMs: attempt.clockOffsetMs,
+  private async resolveOrder(target: RequestOf<'orderQuery'>): Promise<OrderRow> {
+    const candidates = await this.collectOrderRows(target)
+    if (candidates.length === 0) throw new AppServiceError(`Order not found: ${target.orderId}`, 'NOT_FOUND')
+    if (candidates.length > 1) throw new AppServiceError(`Order id is ambiguous: ${target.orderId}`, 'AMBIGUOUS_ORDER')
+    return candidates[0]
+  }
+
+  private async collectOrderRows(target?: RequestOf<'orderQuery'>): Promise<OrderRow[]> {
+    const rows: OrderRow[] = []
+    for (const { config, orderStorageKey } of await this.configurations.listWithOrderStorageKeys()) {
+      if (target?.pileId && target.pileId !== config.pileCode) continue
+      const repository = await this.ensureOrderRepository(orderStorageKey)
+      const runtime = this.runtimes.get(config.pileCode)
+      const stored = target ? repository.read(target.orderId) : undefined
+      const states = target ? (stored ? [stored] : []) : repository.list()
+      const settledIds = new Set(states.map(({ transactionKey }) => transactionKey))
+      for (const state of states) rows.push(settledOrderDto(config, state, runtime))
+      if (runtime && isTwoWheelRuntime(runtime)) {
+        rows.push(...twoWheelOrderDtos(config, runtime, target?.orderId))
+      } else if (runtime) {
+        for (const { gunState: gun } of runtime.guns.values()) {
+          const attempt = gun.startAttempt
+          if (!attempt) continue
+          const orderId = attempt.transactionId.toString('hex')
+          if ((target && orderId !== target.orderId) || settledIds.has(orderId)) continue
+          rows.push({
+            ...orderLocation(config, gun.pileCode, gun.gunCode, 'V16'),
+            orderId, status: 'active', createdAt: attempt.createdAt, startAt: attempt.snapshot.startTime.getTime(),
+            energyKwh: decimalUnits(attempt.snapshot.totalEnergy4, 4), amountYuan: decimalUnits(attempt.snapshot.totalAmount4, 4),
+            modelCode: String(attempt.model.modelCode), clockOffsetMs: attempt.clockOffsetMs, retryCount: 0,
+            resendDisabledReason: '结算后可补传',
           })
         }
       }
     }
-    const configs = await this.configurations.listWithOrderStorageKeys()
-    for (const { config: { pileCode }, orderStorageKey } of configs) {
-      const repository = await this.ensureOrderRepository(orderStorageKey)
-      const state = repository.read(orderId)
-      if (state) candidates.push({ kind: 'settled', pileId: pileCode, runtime: this.runtimes.get(pileCode), state })
-    }
-    if (candidates.length === 0) throw new AppServiceError(`Order not found: ${orderId}`, 'NOT_FOUND')
-    if (candidates.length > 1) throw new AppServiceError(`Order id is ambiguous across piles: ${orderId}`, 'AMBIGUOUS_ORDER')
-    return candidates[0]
+    return rows
   }
 
   private async ensureOrderRepository(orderStorageKey: string): Promise<JsonBillRetryRepository> {
@@ -507,41 +504,119 @@ interface DesktopRuntimeState {
   readonly loggedIn: boolean
 }
 
-interface ActiveOrder {
-  readonly kind: 'active'
-  readonly pileId: string
-  readonly runtime: PileRuntime
-  readonly modelCode: string
-  readonly clockOffsetMs: number
-}
-
-interface TwoWheelActiveOrder {
-  readonly kind: 'two-wheel'
-  readonly pileId: string
-  readonly runtime: TwoWheelRuntime
-  readonly order: ReturnType<TwoWheelRuntime['listOrders']>[number]
-}
-
-interface SettledOrder {
-  readonly kind: 'settled'
-  readonly pileId: string
-  readonly runtime?: DesktopRuntime
-  readonly state: BillRetryState
+interface OrderRow extends OrderListItem {
+  readonly portNo?: number
+  readonly chargedEnergy?: number
+  readonly amount?: number
 }
 
 function orderDataRoot(dataRoot: string, pileId: string): string {
   return path.join(dataRoot, 'orders', pileId)
 }
 
-function settledOrderDto(state: BillRetryState): Record<string, unknown> {
+function orderLocation(config: PileConfig, pileCode: string, gunCode: string, protocolFamily: OrderRow['protocolFamily']) {
   return {
-    orderId: state.transactionKey,
-    status: orderStatus(state),
-    modelCode: state.bill.model.modelCode,
-    clockOffsetMs: state.bill.clockOffsetMs,
-    retryCount: Math.max(0, state.automaticAttempts - 1) + state.manualAttempts,
-    createdAt: state.bill.createdAt,
+    pileId: config.pileCode, pileCode, pileName: config.displayName ?? '',
+    gunCode, gunName: config.gunDisplayNames?.[gunCode] ?? '', protocolFamily,
   }
+}
+
+function settledOrderDto(config: PileConfig, state: BillRetryState, runtime?: DesktopRuntime): OrderRow {
+  const { bill } = state
+  const { record } = bill
+  const status = orderStatus(state)
+  let resendDisabledReason = resendAvailability(status, runtime)
+  if (!resendDisabledReason && runtime && isTwoWheelRuntime(runtime)) resendDisabledReason = '桩当前协议与账单不一致'
+  return {
+    ...orderLocation(config, record.pileCode, record.gunCode, 'V16'),
+    orderId: state.transactionKey, status, createdAt: bill.createdAt,
+    startAt: record.startTime.getTime(), endAt: record.endTime.getTime(),
+    energyKwh: decimalUnits(record.totalEnergyTenThousandths, 4), amountYuan: decimalUnits(record.totalAmountTenThousandths, 4),
+    modelCode: bill.model.modelCode, clockOffsetMs: bill.clockOffsetMs,
+    retryCount: Math.max(0, state.automaticAttempts - 1) + state.manualAttempts,
+    ...(resendDisabledReason ? { resendDisabledReason } : {}),
+  }
+}
+
+function twoWheelOrderDtos(config: PileConfig, runtime: TwoWheelRuntime, orderId?: string): OrderRow[] {
+  const settled = runtime.listOrders()
+  const rows: OrderRow[] = []
+  for (const order of settled) {
+    if (orderId && order.orderId !== orderId) continue
+    let resendDisabledReason = resendAvailability(order.status, runtime)
+    if (!resendDisabledReason && runtime.ports.get(order.portNo)?.retrySettlement()?.orderNo !== order.orderId) {
+      resendDisabledReason = '端口已无待补传账单'
+    }
+    const endAt = twoWheelOrderTime(order.endTime)
+    rows.push({
+      ...twoWheelOrderFields(config, order),
+      orderId: order.orderId, status: order.status, createdAt: order.createdAt,
+      ...(endAt === undefined ? {} : { endAt }),
+      ...(resendDisabledReason ? { resendDisabledReason } : {}),
+      // Keep the original query fields out of paginated list DTOs.
+      ...(orderId ? { portNo: order.portNo, chargedEnergy: order.chargedEnergy, amount: order.amount } : {}),
+    })
+  }
+  const settledIds = new Set(settled.map((order) => order.orderId))
+  for (const port of runtime.ports.values()) {
+    if (!port.isCharging) continue
+    const order = port.snapshot()
+    if ((orderId && order.orderNo !== orderId) || settledIds.has(order.orderNo)) continue
+    const fields = twoWheelOrderFields(config, order)
+    rows.push({
+      ...fields, orderId: order.orderNo, status: 'active', createdAt: fields.startAt ?? 0,
+      resendDisabledReason: '结算后可补传',
+      ...(orderId ? { portNo: order.portNo, chargedEnergy: order.chargedEnergy, amount: order.amount } : {}),
+    })
+  }
+  return rows
+}
+
+function twoWheelOrderFields(config: PileConfig, order: { portNo: number; startTime: string; chargedEnergy: number; amount: number }) {
+  const startAt = twoWheelOrderTime(order.startTime)
+  return {
+    ...orderLocation(config, config.pileCode, String(order.portNo).padStart(2, '0'), 'TWO_WHEEL'),
+    ...(startAt === undefined ? {} : { startAt }),
+    energyKwh: decimalUnits(order.chargedEnergy, 3), amountYuan: decimalUnits(order.amount, 2),
+    modelCode: '0001', clockOffsetMs: 0, retryCount: 0,
+  }
+}
+
+function twoWheelOrderTime(value: string): number | undefined {
+  const parts = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(value)
+  if (!parts || value === '000000000000') return undefined
+  const [year, month, day, hour, minute, second] = parts.slice(1).map(Number)
+  return new Date(2000 + year, month - 1, day, hour, minute, second).getTime()
+}
+
+function decimalUnits(value: bigint | number, precision: number): string {
+  const raw = String(value)
+  const negative = raw.startsWith('-')
+  const digits = (negative ? raw.slice(1) : raw).padStart(precision + 1, '0')
+  return `${negative ? '-' : ''}${digits.slice(0, -precision)}.${digits.slice(-precision)}`
+}
+
+function resendAvailability(status: OrderStatus, runtime?: DesktopRuntime): string | undefined {
+  if (status === 'active') return '结算后可补传'
+  if (status === 'confirmed') return '平台已确认，无需补传'
+  if (!runtime) return '启动桩后可补传'
+  if (!runtimeConnectionState(runtime).loggedIn) return '桩登录平台后可补传'
+  return undefined
+}
+
+function matchesOrderFilters(order: OrderRow, filters: RequestOf<'orderList'>): boolean {
+  const contains = (keyword: string | undefined, ...values: string[]) =>
+    !keyword || values.some((value) => value.toLowerCase().includes(keyword.toLowerCase()))
+  const gunKeyword = filters.gunKeyword?.replace(/^0+(?=\d+$)/, '')
+  const gunNumber = order.gunCode.replace(/^0+(?=\d+$)/, '')
+  const startAt = order.startAt
+  return contains(filters.keyword, order.orderId) &&
+    contains(filters.pileKeyword, order.pileCode, order.pileName, order.pileId) &&
+    (gunKeyword && /^\d+$/.test(gunKeyword) ? gunKeyword === gunNumber : contains(filters.gunKeyword, order.gunName, order.gunCode)) &&
+    (!filters.status || filters.status === order.status) &&
+    (filters.from === undefined || (startAt !== undefined && startAt >= filters.from)) &&
+    (filters.to === undefined || (startAt !== undefined && startAt <= filters.to)) &&
+    (!filters.resendable || !order.resendDisabledReason)
 }
 
 function isTwoWheelRuntime(runtime: DesktopRuntime): runtime is TwoWheelRuntime {

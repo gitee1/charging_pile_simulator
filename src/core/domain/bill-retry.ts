@@ -100,6 +100,7 @@ function ownBill(bill: BillRecord): BillRecord {
   return {
     createdAt: bill.createdAt,
     clockOffsetMs: bill.clockOffsetMs,
+    ...(bill.originalTransactionKey ? { originalTransactionKey: bill.originalTransactionKey } : {}),
     model: copyBillingModel(bill.model),
     record: transactionRecordCodec.decode(
       transactionRecordCodec.encode(bill.record),
@@ -454,6 +455,7 @@ export interface SerializedBillRetryState {
     readonly createdAt: number;
     readonly clockOffsetMs: number;
     readonly transactionBodyHex: string;
+    readonly originalTransactionKey?: string;
     readonly model: SerializedBillingModel;
   };
   readonly retry: Omit<
@@ -487,6 +489,7 @@ export function serializeBillRetryState(
     bill: {
       createdAt: bill.createdAt,
       clockOffsetMs: bill.clockOffsetMs,
+      ...(bill.originalTransactionKey ? { originalTransactionKey: bill.originalTransactionKey } : {}),
       transactionBodyHex: transactionRecordCodec
         .encode(bill.record)
         .toString("hex"),
@@ -744,7 +747,13 @@ export function deserializeBillRetryState(value: unknown): BillRetryState {
     !/^[0-9a-f]+$/iu.test(transactionBodyHex)
   )
     throw new TypeError("transactionBodyHex must be exactly 158 bytes of hex");
+  const originalTransactionKey = serializedBill.originalTransactionKey;
+  if (originalTransactionKey !== undefined &&
+    (typeof originalTransactionKey !== "string" || !/^[0-9a-f]{32}$/u.test(originalTransactionKey))) {
+    throw new TypeError("originalTransactionKey must be a 16-byte transaction ID in hex");
+  }
   const bill: BillRecord = {
+    ...(originalTransactionKey !== undefined ? { originalTransactionKey } : {}),
     createdAt: finiteNumber(serializedBill.createdAt, "bill.createdAt"),
     clockOffsetMs: finiteNumber(
       serializedBill.clockOffsetMs,

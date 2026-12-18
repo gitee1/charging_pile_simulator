@@ -8,6 +8,17 @@ import { FakePlatform } from '../../integration/fake-platform'
 export interface PlatformFixture { readonly server: FakePlatform; readonly port: number }
 type Fixtures = { electronApp: ElectronApplication; appPage: Page; dataRoot: string; platform: PlatformFixture; platformPort: number }
 
+export function launchElectron(dataRoot: string): Promise<ElectronApplication> {
+  const environment = { ...process.env }
+  delete environment.ELECTRON_RUN_AS_NODE
+  return electron.launch({
+    executablePath: path.resolve('node_modules/electron/dist/electron.exe'),
+    args: [path.resolve('out/main/index.js'), `--user-data-dir=${dataRoot}`],
+    env: { ...environment, NODE_ENV: 'test' },
+    timeout: 30_000,
+  })
+}
+
 export const test = base.extend<Fixtures>({
   // eslint-disable-next-line no-empty-pattern
   dataRoot: async ({}, use) => {
@@ -21,14 +32,7 @@ export const test = base.extend<Fixtures>({
   },
   platformPort: async ({ platform }, use) => use(platform.port),
   electronApp: async ({ dataRoot }, use) => {
-    const environment = { ...process.env }
-    delete environment.ELECTRON_RUN_AS_NODE
-    const application = await electron.launch({
-      executablePath: path.resolve('node_modules/electron/dist/electron.exe'),
-      args: [path.resolve('out/main/index.js'), `--user-data-dir=${dataRoot}`],
-      env: { ...environment, NODE_ENV: 'test' },
-      timeout: 30_000,
-    })
+    const application = await launchElectron(dataRoot)
     try { await use(application) } finally { await application.close() }
   },
   appPage: async ({ electronApp }, use) => {

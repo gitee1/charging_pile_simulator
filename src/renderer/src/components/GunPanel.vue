@@ -326,7 +326,11 @@ const injectFault = (fault: DeviceFault) => props.store.injectDeviceFault(props.
         </ElButton>
       </div>
     </div>
-    <footer><span>最近上报：{{ gun.reportedAt || '--' }}</span></footer>
+    <footer>
+      <span :title="isTwoWheel ? '桩最近一次成功回复平台端口状态查询的时间' : undefined">
+        {{ isTwoWheel ? '最近响应' : '最近上报' }}：{{ gun.reportedAt || '--' }}
+      </span>
+    </footer>
     <CardStartDialog
       v-model="cardOpen"
       :pile-code="pileCode"

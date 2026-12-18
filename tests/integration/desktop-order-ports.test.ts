@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import { describe, expect, it, vi } from 'vitest'
 
-import { MessageType, transactionConfirmationCodec } from '../../src/core/protocol/messages'
+import { MessageType, realtimeDataCodec, transactionConfirmationCodec, transactionRecordCodec } from '../../src/core/protocol/messages'
 import { ConfigurationRepository } from '../../src/main/persistence/configuration-repository'
 import type { PileRuntime } from '../../src/main/runtime/pile-runtime'
 import type { ScenarioRunner } from '../../src/main/runtime/scenario-runner'
@@ -21,34 +21,36 @@ describe('desktop order operation ports', () => {
   it('lists active and locally settled orders without requiring an exact order id search', async () => {
     const fixture = await createFixture()
     try {
-      await startActiveOrder(fixture.runtime, pileCode)
-      const activeList = await fixture.app.execute('orderList' as never, { pageSize: 100 })
+      const attempt = await startActiveOrder(fixture.runtime, pileCode)
+      const activeList = await fixture.app.execute('orderList', { pageSize: 100 })
 
       expect(activeList).toMatchObject({
         ok: true,
         value: {
-          items: [
-            {
-              orderId,
-              status: 'active',
-            },
-          ],
+          total: 1, page: 1, items: [{
+            orderId, status: 'active', pileId: pileCode, pileCode, pileName: `测试桩 ${pileCode}`,
+            gunCode, gunName: '一号枪', startAt: attempt.snapshot.startTime.getTime(),
+            resendDisabledReason: '结算后可补传',
+          }],
         },
       })
+      if (!activeList.ok) throw new Error('active order query failed')
+      expect(activeList.value).toMatchObject({ items: [expect.not.objectContaining({ endAt: expect.anything() })] })
 
       await fixture.runtime.localStop(gunCode as never)
       await fixture.platform.waitForType(MessageType.TRANSACTION_RECORD)
       await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)).toBeDefined())
-
-      const settledList = await fixture.app.execute('orderList' as never, { pageSize: 100 })
+      const state = fixture.runtime.billRetries.get(orderId)!
+      const record = state.bill.record
+      const settledList = await fixture.app.execute('orderList', { pageSize: 100 })
       expect(settledList).toMatchObject({
         ok: true,
         value: {
-          items: [
-            {
-              orderId,
-            },
-          ],
+          total: 1, items: [{
+            orderId, pileCode: record.pileCode, gunCode: record.gunCode,
+            startAt: record.startTime.getTime(), endAt: record.endTime.getTime(),
+            energyKwh: expect.stringMatching(/^\d+\.\d{4}$/), amountYuan: expect.stringMatching(/^\d+\.\d{4}$/),
+          }],
         },
       })
       const settledStatus = (settledList as { value?: { items?: { status?: string }[] } }).value?.items?.[0]?.status
@@ -106,11 +108,14 @@ describe('desktop order operation ports', () => {
 
       await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
         ok: true,
-        value: { orderId, status: 'confirmed' },
+        value: { orderId, status: 'confirmed', resendDisabledReason: '平台已确认，无需补传' },
       })
       await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
         ok: false,
         error: { code: 'ORDER_NOT_RESENDABLE' },
+      })
+      await expect(fixture.app.execute('orderList', { resendable: true })).resolves.toMatchObject({
+        ok: true, value: { items: [], total: 0 },
       })
       await expect(fixture.app.execute('orderQuery', { orderId: 'missing-order' })).resolves.toMatchObject({
         ok: false,
@@ -131,16 +136,28 @@ describe('desktop order operation ports', () => {
       await settleZeroEnergyOrder(fixture.runtime)
       await vi.waitFor(() => expect(fixture.runtime.billRetries.get(orderId)?.automaticAttempts).toBe(1))
 
+      fixture.platform.autoLogin = false
+      fixture.platform.drop(fixture.platform.socketForPile(pileCode as never))
+      await vi.waitFor(async () => {
+        await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
+          ok: true, value: { resendDisabledReason: '桩登录平台后可补传' },
+        })
+      })
+      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+        ok: false, error: { code: 'ORDER_NOT_RESENDABLE', message: '桩登录平台后可补传' },
+      })
+
       await fixture.composition.batchStop({ pileIds: [pileCode] })
       await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
         ok: true,
-        value: { orderId, status: 'zero-energy', retryCount: 0 },
+        value: { orderId, status: 'zero-energy', retryCount: 0, resendDisabledReason: '启动桩后可补传' },
       })
       await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
         ok: false,
         error: { code: 'ORDER_NOT_RESENDABLE' },
       })
 
+      fixture.platform.autoLogin = true
       await fixture.composition.batchStart({ pileIds: [pileCode] })
       const restarted = fixture.runtimes.get(pileCode)
       if (!restarted) throw new Error('desktop runtime was not restarted')
@@ -159,6 +176,79 @@ describe('desktop order operation ports', () => {
     }
   })
 
+  it('keeps charging during a manual network outage when the pile policy allows it', async () => {
+    const { runtime, platform, app, runtimes, close } = await createFixture()
+    try {
+      await startActiveOrder(runtime, pileCode)
+      const oldSocket = platform.socketForPile(pileCode as never)
+      expect(await app.execute('pileDisconnect', { pileId: pileCode })).toMatchObject({ ok: true })
+      expect(runtime.guns.get(gunCode as never)?.gunState).toMatchObject({ connected: false, phase: 'charging' })
+      expect(await app.execute('orderQuery', { orderId })).toMatchObject({ ok: true, value: { status: 'active' } })
+
+      expect(await app.execute('pileRecover', { pileId: pileCode })).toMatchObject({ ok: true })
+      const resumed = await platform.waitForType(MessageType.REALTIME_DATA, (frame) => frame.socket !== oldSocket)
+      expect(realtimeDataCodec.decode(resumed.body)).toMatchObject({ status: 3, transactionId })
+      expect(runtimes.get(pileCode)).toBe(runtime)
+      expect(platform.frames.some(({ type }) => type === MessageType.TRANSACTION_RECORD)).toBe(false)
+    } finally { await close() }
+  })
+
+  it('queues the same order for automatic resend when the manual network outage policy stops charging', async () => {
+    const { runtime, platform, app, close } = await createFixture([pileCode], 'STOP_IMMEDIATELY')
+    try {
+      await startActiveOrder(runtime, pileCode)
+      const oldSocket = platform.socketForPile(pileCode as never)
+      expect(await app.execute('pileDisconnect', { pileId: pileCode })).toMatchObject({ ok: true })
+      expect(runtime.guns.get(gunCode as never)?.gunState).toMatchObject({ connected: false, phase: 'idle' })
+      expect(runtime.billRetries.get(orderId)).toMatchObject({ automaticAttempts: 0, bill: { record: { stopReason: 0x83 } } })
+      expect(platform.frames.some(({ type }) => type === MessageType.TRANSACTION_RECORD)).toBe(false)
+
+      expect(await app.execute('pileRecover', { pileId: pileCode })).toMatchObject({ ok: true })
+      const resumed = await platform.waitForType(MessageType.TRANSACTION_RECORD, (frame) => frame.socket !== oldSocket)
+      expect(transactionRecordCodec.decode(resumed.body)).toMatchObject({ transactionId, pileCode, gunCode, stopReason: 0x83 })
+    } finally { await close() }
+  })
+
+  it('turns a DC charging order into a queued outage bill on a pile power cycle', async () => {
+    const { runtime, platform, app, close } = await createFixture([pileCode], 'CONTINUE_LOCAL_CHARGING', 'DC')
+    try {
+      await startActiveOrder(runtime, pileCode)
+      const oldSocket = platform.socketForPile(pileCode as never)
+      expect(await app.execute('pileRestart', { pileId: pileCode })).toMatchObject({ ok: true })
+      const resumed = await platform.waitForType(MessageType.TRANSACTION_RECORD, (frame) => frame.socket !== oldSocket)
+      expect(transactionRecordCodec.decode(resumed.body)).toMatchObject({ transactionId, pileCode, gunCode, stopReason: 0x83 })
+      expect(await app.execute('orderList', { pileKeyword: pileCode, pageSize: 20 })).toMatchObject({
+        ok: true, value: { total: 1, items: [{ orderId, endAt: expect.any(Number) }] },
+      })
+    } finally { await close() }
+  })
+
+  it('recovers the durable settlement instead of an older checkpoint even if a scenario changed the bill ID', async () => {
+    const { runtime, platform, app, close } = await createFixture()
+    try {
+      await startActiveOrder(runtime, pileCode)
+      const checkpoints = runtime.options.powerLossCheckpoints!
+      expect(await checkpoints.load()).toHaveLength(1)
+      // Reproduce an interruption after persisting the final bill but before clearing the meter checkpoint.
+      vi.spyOn(checkpoints, 'clear').mockResolvedValue(undefined)
+      const rewrittenOrderId = '12345678901234567890123456789012'
+      await runtime.options.scenarioController!.injectFault({ kind: 'CURRENT_GUN', target: {
+        pileId: pileCode, gunId: gunCode, pileType: 'AC',
+      } }, { type: 'WRONG_TRANSACTION_ID', value: rewrittenOrderId })
+      await runtime.localStop(gunCode as never)
+      await platform.waitForType(MessageType.TRANSACTION_RECORD, ({ body }) =>
+        transactionRecordCodec.decode(body).transactionId.toString('hex') === rewrittenOrderId,
+      )
+      expect(await checkpoints.load()).toHaveLength(1)
+
+      expect(await app.execute('pileRestart', { pileId: pileCode })).toMatchObject({ ok: true })
+      expect(await app.execute('orderList', { pageSize: 20 })).toMatchObject({
+        ok: true, value: { total: 1, items: [{ orderId: rewrittenOrderId }] },
+      })
+      expect(await checkpoints.load()).toEqual([])
+    } finally { await close() }
+  })
+
   it('retains order ownership when a stopped pile code is changed', async () => {
     const renamedPileCode = '10000000000009'
     const fixture = await createFixture()
@@ -173,11 +263,11 @@ describe('desktop order operation ports', () => {
       })).resolves.toMatchObject({ ok: true, value: { pileCode: renamedPileCode } })
       await expect(fixture.app.execute('orderQuery', { orderId })).resolves.toMatchObject({
         ok: true,
-        value: { orderId, status: 'zero-energy', retryCount: 0 },
+        value: { orderId, status: 'zero-energy', retryCount: 0, pileId: renamedPileCode, pileCode },
       })
 
       await fixture.composition.batchStart({ pileIds: [renamedPileCode] })
-      await expect(fixture.app.execute('manualResend', { orderId })).resolves.toMatchObject({
+      await expect(fixture.app.execute('manualResend', { orderId, pileId: renamedPileCode })).resolves.toMatchObject({
         ok: true,
         value: { accepted: true },
       })
@@ -228,6 +318,38 @@ describe('desktop order operation ports', () => {
       })
       expect(fixture.runtimes.get(pileCode)?.billRetries.get(orderId)?.manualAttempts).toBe(0)
       expect(fixture.runtimes.get(secondPileCode)?.billRetries.get(orderId)?.manualAttempts).toBe(0)
+
+      await expect(fixture.app.execute('orderQuery', { orderId, pileId: secondPileCode })).resolves.toMatchObject({
+        ok: true, value: { orderId, pileId: secondPileCode },
+      })
+      await expect(fixture.app.execute('manualResend', { orderId, pileId: secondPileCode })).resolves.toMatchObject({ ok: true })
+      expect(fixture.runtime.billRetries.get(orderId)?.manualAttempts).toBe(0)
+      expect(fixture.runtimes.get(secondPileCode)?.billRetries.get(orderId)?.manualAttempts).toBe(1)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('filters all orders before paginating, including simultaneous orders with identical numbers on distinct piles', async () => {
+    const otherPileCode = '10000000000002'
+    const fixture = await createFixture([pileCode, otherPileCode])
+    try {
+      const settled = await settleZeroEnergyOrder(fixture.runtime)
+      await startActiveOrder(fixture.runtimes.get(otherPileCode)!, otherPileCode)
+      await expect(fixture.app.execute('orderList', { pageSize: 1 })).resolves.toMatchObject({
+        ok: true, value: { total: 2, page: 1, items: [{ orderId, pileId: otherPileCode, status: 'active' }] },
+      })
+      await expect(fixture.app.execute('orderList', { pageSize: 1, page: 2 })).resolves.toMatchObject({
+        ok: true, value: { total: 2, page: 2, items: [{ orderId, pileId: pileCode, status: 'zero-energy' }] },
+      })
+      const startAt = settled.bill.record.startTime.getTime()
+      const filters = { keyword: orderId.slice(0, 8), pileKeyword: `测试桩 ${pileCode}`, gunKeyword: '1', status: 'zero-energy', resendable: true } as const
+      await expect(fixture.app.execute('orderList', { ...filters, pageSize: 1, page: 2, from: startAt, to: startAt })).resolves.toMatchObject({
+        ok: true, value: { total: 1, page: 1, items: [{ orderId, pileId: pileCode }] },
+      })
+      await expect(fixture.app.execute('orderList', { ...filters, from: startAt + 1 })).resolves.toMatchObject({
+        ok: true, value: { total: 0, items: [] },
+      })
     } finally {
       await fixture.close()
     }
@@ -294,7 +416,11 @@ describe('desktop order operation ports', () => {
   })
 })
 
-async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise<{
+async function createFixture(
+  pileCodes: readonly string[] = [pileCode],
+  disconnectPolicy: 'CONTINUE_LOCAL_CHARGING' | 'STOP_IMMEDIATELY' = 'CONTINUE_LOCAL_CHARGING',
+  pileType: 'AC' | 'DC' = 'AC',
+): Promise<{
   readonly app: AppService
   readonly composition: DesktopRuntimeComposition
   readonly configurations: ConfigurationRepository
@@ -309,8 +435,10 @@ async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise
   const repository = new ConfigurationRepository({ dataRoot: root })
   for (const configuredPileCode of pileCodes) await repository.create({
     pileCode: configuredPileCode,
-    pileType: 'AC',
-    ratedPowerKw: '7.000',
+    displayName: `测试桩 ${configuredPileCode}`,
+    gunDisplayNames: { [gunCode]: '一号枪' },
+    pileType,
+    ratedPowerKw: pileType === 'AC' ? '7.000' : '120.000',
     gunCount: 1,
     protocolVersion: 16,
     programVersion: 'V1.0',
@@ -326,7 +454,7 @@ async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise
     chargingRealtimeInterval: 15,
     bmsInterval: 15,
     reconnectDelays: [1, 2, 5],
-    disconnectPolicy: 'CONTINUE_LOCAL_CHARGING',
+    disconnectPolicy,
     unpluggedStartPolicy: 'V16_WAIT_60_SECONDS',
     billRetryPolicy: 'THIRTY_SECOND_THREE_RETRIES',
     defaultScenarioId: 'normal',
@@ -344,7 +472,7 @@ async function createFixture(pileCodes: readonly string[] = [pileCode]): Promise
   for (const configuredPileCode of pileCodes) {
     const runner = internals.runners.get(configuredPileCode)
     if (!runner) throw new Error('desktop scenario runner was not composed')
-    await runner.start({ kind: 'CURRENT_GUN', target: { pileId: configuredPileCode, gunId: gunCode, pileType: 'AC' } })
+    await runner.start({ kind: 'CURRENT_GUN', target: { pileId: configuredPileCode, gunId: gunCode, pileType } })
   }
   return {
     app,

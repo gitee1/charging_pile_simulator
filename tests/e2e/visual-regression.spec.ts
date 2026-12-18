@@ -5,7 +5,7 @@ const views = [
   { route: 'workbench', marker: 'workbench' }, { route: 'piles', marker: 'pile-config' },
   { route: 'scenarios', marker: 'scenario' }, { route: 'billing', marker: 'billing' },
   { route: 'platform', marker: 'platform' }, { route: 'orders', marker: 'orders' },
-  { route: 'protocol', marker: 'protocol' },
+  { route: 'protocol', marker: 'protocol' }, { route: 'help', marker: 'help' },
 ] as const
 
 const visualPile = (port: number) => ({
@@ -133,6 +133,16 @@ for (const viewport of viewports) {
       const screenshot = await appPage.screenshot({ path: testInfo.outputPath(`${view.route}-${viewport.width}x${viewport.height}.png`), fullPage: false })
       expect(screenshot.byteLength).toBeGreaterThan(10_000)
       await assertScreenshotIsNonBlank(appPage, screenshot, `${view.route} ${viewport.width}x${viewport.height}`)
+      if (view.route === 'help') {
+        await expect(appPage.locator('[data-slot="right-inspector"]')).toBeHidden()
+        if (viewport.width === 960) {
+          await workspace.getByRole('searchbox', { name: '搜索操作手册' }).fill('vin 车架号')
+          await expect(workspace.getByRole('heading', { name: 'VIN 启动充电' })).toBeVisible()
+          const workbench = workspace.getByRole('link', { name: '前往工作台' })
+          await workbench.scrollIntoViewIfNeeded()
+          await expect(workbench).toBeInViewport({ ratio: 1 })
+        }
+      }
       if (viewport.width === 960 && view.route === 'piles') {
         const lastInput = workspace.locator('[data-field="defaultScenarioId"] input')
         await lastInput.scrollIntoViewIfNeeded()
