@@ -1,0 +1,48 @@
+{
+  "status": "verified",
+  "run": "https://github.com/gitee1/charging_pile_simulator/actions/runs/50422708033",
+  "source_commit": "cb53e08a629a788bac1aafac7cdaf0d0f55f155b",
+  "id": 488662858,
+  "tag_name": "v1.1.0",
+  "html_url": "https://github.com/gitee1/charging_pile_simulator/releases/tag/v1.1.0",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "charging-pile-simulator-v1.1.0-windows-x64-setup.exe",
+      "size": 95875430,
+      "digest": "sha256:25d38abecb8dd3580d929c48e5b04ae587a4a49c3ee29d8e85f025ec9a0b23d6",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/charging-pile-simulator-v1.1.0-windows-x64-setup.exe"
+    },
+    {
+      "name": "charging-pile-simulator-v1.1.0-windows-x64-portable.exe",
+      "size": 95698338,
+      "digest": "sha256:a082b3e94dd5effd2ce460bdf4dd0ee0b0edbe9ae78f5e0d348225010fc51c4f",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/charging-pile-simulator-v1.1.0-windows-x64-portable.exe"
+    },
+    {
+      "name": "charging-pile-simulator-v1.1.0-macos-arm64.dmg",
+      "size": 135804555,
+      "digest": "sha256:bd9b78abd1a7a19bac24c06aa73f0b9d2c755351fbe4b78819caa41a32d6864a",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/charging-pile-simulator-v1.1.0-macos-arm64.dmg"
+    },
+    {
+      "name": "charging-pile-simulator-v1.1.0-macos-x64.dmg",
+      "size": 139309994,
+      "digest": "sha256:52e4e9b5e23be61c90fa331a931190686fee2e2c7db2f4f7aef4ff56e8c12e2d",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/charging-pile-simulator-v1.1.0-macos-x64.dmg"
+    },
+    {
+      "name": "latest.yml",
+      "size": 381,
+      "digest": "sha256:2afaa427a75151c5ca59bac5d879a675ae31e4b45b566589bb67b40048dcf1c6",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/latest.yml"
+    },
+    {
+      "name": "charging-pile-simulator-v1.1.0-SHA256SUMS.txt",
+      "size": 542,
+      "digest": "sha256:3b4039dbfe10d9f4170ac80c12f8032c9981b81686d7faa2edf417ae4f0a6c0a",
+      "browser_download_url": "https://github.com/gitee1/charging_pile_simulator/releases/download/v1.1.0/charging-pile-simulator-v1.1.0-SHA256SUMS.txt"
+    }
+  ]
+}
