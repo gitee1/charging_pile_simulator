@@ -81,7 +81,7 @@ export interface DesktopShutdownOptions<
   readonly window?: Window
   readonly composition?: Composition
   readonly service?: Service
-  readonly quit: () => void
+  readonly quit?: () => void
 }
 
 export async function stopDesktop<
@@ -98,7 +98,7 @@ export async function stopDesktop<
   if (options.window) try { options.window.destroy() } catch (error) { failures.push(error) }
   if (options.composition) try { await options.composition.close() } catch (error) { failures.push(error) }
   if (options.service) try { await options.service.close() } catch (error) { failures.push(error) }
-  try { options.quit() } catch (error) { failures.push(error) }
+  try { options.quit?.() } catch (error) { failures.push(error) }
   if (failures.length === 1) throw failures[0]
   if (failures.length > 1) throw new AggregateError(failures, 'Desktop shutdown failed')
 }

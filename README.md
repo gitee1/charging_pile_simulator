@@ -2,7 +2,35 @@
 
 一个用于充电平台协议联调、充电流程验证和异常复现的 Windows 和 macOS 桌面工具。可在一台电脑上同时运行多个模拟桩，通过 TCP 连接目标平台，按桩、枪口或端口独立模拟设备状态、充电过程、计量与结算。
 
-发布版本：[**v1.0.1**](https://github.com/gitee1/charging_pile_simulator/releases/tag/v1.0.1)。提供 Windows x64 安装版、便携版，以及 macOS Apple 芯片和 Intel 芯片的 DMG。
+发布版本见 [GitHub Releases](https://github.com/gitee1/charging_pile_simulator/releases)。提供 Windows x64 安装版、便携版，以及 macOS Apple 芯片和 Intel 芯片的 DMG。
+
+## 软件更新
+
+从 v1.1.0 起，打包版启动后会后台检查一次 GitHub 正式发布。也可以在左侧导航底部打开「软件更新」，查看当前版本或手动检查。下载和安装都需要手动确认。
+
+| 版本 | 升级方式 |
+| --- | --- |
+| Windows x64 安装版 | 在应用内下载并校验安装包，然后选择「退出并安装」。如有正在充电的设备，软件会再次确认。 |
+| Windows x64 便携版 | 在 GitHub 发布页下载新版便携 EXE，退出原软件后替换。 |
+| macOS DMG | 在 GitHub 发布页下载对应芯片的 DMG，退出后替换旧应用。当前未使用 Developer ID 签名，不在应用内安装。 |
+
+v1.0 / v1.0.1 没有内置更新入口，需要先从 Releases 手动升级。原本的桩配置、订单和日志目录不变。
+
+### 私有仓库访问
+
+仓库可以保持私有。用有仓库访问权限的 GitHub 账号登录浏览器，即可手动下载安装包。要在应用内检查私有发布，请在 GitHub 创建一个仅授权此仓库的细粒度个人访问令牌，仓库权限只需 **Contents: Read-only**。在启动软件的终端里为当前进程设置 `CHARGING_PILE_GITHUB_TOKEN`；软件不会保存令牌，也不会把令牌传给浏览器。不要将令牌写进脚本、聊天或安装包。
+
+Windows 安装版（在 PowerShell 7 中运行；如果选择了其他安装目录，请替换下方路径）：
+
+```powershell
+$env:CHARGING_PILE_GITHUB_TOKEN = Read-Host 'GitHub 只读令牌' -MaskInput
+try { & "$env:LOCALAPPDATA\Programs\ykc-charger-simulator\ykc-charger-simulator.exe" }
+finally { Remove-Item Env:CHARGING_PILE_GITHUB_TOKEN -ErrorAction SilentlyContinue }
+```
+
+macOS 可以在设置同名环境变量的终端中，直接运行已安装应用的 `Contents/MacOS/充电桩模拟器`。从普通快捷方式或 Finder 打开的私有仓库版仍可用「GitHub 发布页」手动下载。
+
+发布 Windows 更新时，GitHub Release 要同时附带工作流生成的安装包和 `latest.yml`，不能只上传 EXE。如果要让外部用户免令牌更新，可以另建一个只放发布资产的公开仓库，再将构建配置的 `build.win.publish` 和发布流程一同切到该仓库；无需公开源码。
 
 ## 项目初衷
 

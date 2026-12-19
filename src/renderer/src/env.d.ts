@@ -1,4 +1,6 @@
 import type { PreloadApi } from '../../preload/api'
 
-declare global { interface Window { ykc: PreloadApi } }
+import type { DesktopUpdateApi } from '../../shared/desktop-update'
+
+declare global { interface Window { ykc: PreloadApi; desktopUpdates?: DesktopUpdateApi } }
 export {}

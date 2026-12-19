@@ -23,6 +23,7 @@ assets=(
   "$ASSET_PREFIX-windows-x64-portable.exe"
   "$ASSET_PREFIX-macos-arm64.dmg"
   "$ASSET_PREFIX-macos-x64.dmg"
+  "latest.yml"
 )
 for name in "${assets[@]}"; do test -s "$name"; done
 sums="$ASSET_PREFIX-SHA256SUMS.txt"

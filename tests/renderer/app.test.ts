@@ -7,6 +7,6 @@ describe('App', () => {
   it('renders the application name', () => {
     const wrapper = mount(App)
 
-    expect(wrapper.get('h1').text()).toBe('云快充桩模拟器')
+    expect(wrapper.get('h1').text()).toBe('充电桩模拟器')
   })
 })

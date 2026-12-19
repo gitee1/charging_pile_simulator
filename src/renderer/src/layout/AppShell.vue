@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, inject } from 'vue'
-import { BookOpen, Calculator, ClipboardList, Gauge, PlugZap, ScrollText, Settings2, Workflow, Zap } from '@lucide/vue'
+import { BookOpen, Calculator, ClipboardList, Gauge, PlugZap, ScrollText, Settings2, Workflow } from '@lucide/vue'
 import { RouterLink, RouterView, routeLocationKey, routerKey } from 'vue-router'
+import { APP_NAME } from '../../../core/app-meta'
+import appIcon from '../assets/app-icon.svg'
 import InspectorPanel from '../components/InspectorPanel.vue'
 import ProtocolDock from '../components/ProtocolDock.vue'
+import SoftwareUpdate from '../components/SoftwareUpdate.vue'
 const hasRouter = inject(routerKey, null) !== null
 const route = inject(routeLocationKey, null)
 const showInspector = computed(() => !route?.meta.hideInspector)
@@ -28,8 +31,14 @@ const nav = [
       class="left"
     >
       <h1 class="brand">
-        <span class="brand-mark" aria-hidden="true"><Zap :size="18" /></span>
-        <span class="brand-name">云快充桩<span>模拟器</span></span>
+        <img
+          class="brand-mark"
+          :src="appIcon"
+          alt=""
+          width="32"
+          height="32"
+        >
+        <span class="brand-name">{{ APP_NAME }}</span>
       </h1>
       <nav aria-label="主导航">
         <template v-if="hasRouter">
@@ -38,7 +47,11 @@ const nav = [
             :key="item.to"
             :to="item.to"
           >
-            <component :is="item.icon" :size="16" aria-hidden="true" />
+            <component
+              :is="item.icon"
+              :size="16"
+              aria-hidden="true"
+            />
             {{ item.label }}
           </RouterLink>
         </template>
@@ -48,11 +61,18 @@ const nav = [
             :key="item.to"
             :href="'#' + item.to"
           >
-            <component :is="item.icon" :size="16" aria-hidden="true" />
+            <component
+              :is="item.icon"
+              :size="16"
+              aria-hidden="true"
+            />
             {{ item.label }}
           </a>
         </template>
       </nav>
+      <div class="left-footer">
+        <SoftwareUpdate />
+      </div>
     </aside>
     <main
       data-slot="center-router-view"
@@ -96,6 +116,8 @@ const nav = [
 .shell--without-inspector { grid-template-columns: var(--shell-left-width) minmax(0, 1fr); }
 .left, .right, .center, .dock { min-width: 0; min-height: 0; }
 .left {
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
   padding: 20px 12px;
   background: #182f46;
@@ -104,32 +126,18 @@ const nav = [
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   margin: 0 0 16px;
-  padding: 0 4px 17px;
+  padding: 0 0 17px;
   border-bottom: 1px solid #34495e;
   color: #f5f9ff;
-  font-size: 15px;
+  font-size: 13px;
   line-height: 1.35;
 }
-.brand-mark {
-  display: grid;
-  width: 32px;
-  height: 32px;
-  flex: 0 0 32px;
-  place-items: center;
-  border-radius: 9px;
-  background: #b9deff;
-  color: #1c3f63;
-}
-.brand-name { white-space: nowrap; }
-.brand-name span {
-  display: block;
-  margin-top: 2px;
-  color: #c6d6e5;
-  font-size: 11px;
-  font-weight: 400;
-}
+.brand-mark { display: block; width: 30px; height: 30px; flex: none; }
+.brand-name { font-weight: 650; }
+.left-footer { margin-top: auto; padding-top: 18px; }
+.left-footer :deep(.update-trigger) { border-top-color: #34495e; }
 .left nav { display: grid; gap: 4px; }
 .left a {
   display: flex;
@@ -174,5 +182,6 @@ const nav = [
     --shell-right-width: 224px;
   }
   .left, .right { padding-inline: 10px; }
+  .brand { gap: 6px; font-size: 12px; }
 }
 </style>

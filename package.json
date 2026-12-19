@@ -1,6 +1,8 @@
 {
   "name": "ykc-charger-simulator",
-  "version": "1.0.1",
+  "productName": "充电桩模拟器",
+  "description": "用于充电平台联调和充电流程验证的桌面模拟器",
+  "version": "1.1.0",
   "private": true,
   "engines": {
     "node": ">=22.12.0 <23"
@@ -9,17 +11,18 @@
   "main": "out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "pnpm verify:protocol && electron-vite build",
+    "build": "node scripts/verify-protocol-reference.mjs && electron-vite build",
     "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
     "lint": "eslint .",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
     "verify:protocol": "node scripts/verify-protocol-reference.mjs",
-    "dist:win": "pnpm build && electron-builder --win nsis portable"
+    "dist:win": "node scripts/verify-protocol-reference.mjs && electron-vite build && electron-builder --win nsis portable --x64 --publish never"
   },
   "dependencies": {
     "@lucide/vue": "1.24.0",
+    "electron-updater": "6.8.11",
     "element-plus": "2.11.8",
     "pinia": "3.0.4",
     "proper-lockfile": "4.1.2",
@@ -48,5 +51,42 @@
     "vite": "7.3.1",
     "vitest": "4.1.10",
     "vue-tsc": "3.3.7"
+  },
+  "build": {
+    "appId": "com.electron.ykc-charger-simulator",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "executableName": "ykc-charger-simulator",
+      "icon": "build/icon.ico",
+      "publish": {
+        "provider": "github",
+        "owner": "gitee1",
+        "repo": "charging_pile_simulator"
+      }
+    },
+    "nsis": {
+      "artifactName": "charging-pile-simulator-v${version}-windows-${arch}-setup.${ext}",
+      "differentialPackage": false
+    },
+    "portable": {
+      "artifactName": "charging-pile-simulator-v${version}-windows-${arch}-portable.${ext}"
+    },
+    "mac": {
+      "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "notarize": false,
+      "publish": null
+    },
+    "dmg": {
+      "artifactName": "charging-pile-simulator-v${version}-macos-${arch}.${ext}"
+    }
   }
 }

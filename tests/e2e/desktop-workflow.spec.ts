@@ -38,7 +38,7 @@ const pile = (pileCode: string, pileType: 'AC' | 'DC', port: number) => ({
 })
 
 test('runs and settles AC card and DC VIN starts through the real Electron bridge', async ({ appPage, platform }) => {
-  await expect(appPage.getByText('云快充桩模拟器')).toBeVisible()
+  await expect(appPage.getByText('充电桩模拟器')).toBeVisible()
   const configs = { ac: pile('10000000000001', 'AC', platform.port), dc: pile('10000000000002', 'DC', platform.port) }
   const created = await appPage.evaluate(async ({ ac, dc }) => {
     const api = window.ykc

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>充电桩模拟器</title>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="#204663"/>
+  <rect x="5.5" y="5.5" width="117" height="117" rx="25.5" fill="none" stroke="#4b7894" stroke-width="3"/>
+  <path d="M73 72h6c8 0 12 5 12 12v3a7 7 0 0 0 14 0V60" fill="none" stroke="#72e2d7" stroke-width="7" stroke-linecap="round"/>
+  <path d="M97 53l8-9h11v7l-5 6-2 9h-9l2-11-5 3z" fill="#72e2d7"/>
+  <path d="M40 22h24a13 13 0 0 1 13 13v60h6v9H22v-9h5V35a13 13 0 0 1 13-13z" fill="#ecf7ff"/>
+  <rect x="36" y="32" width="32" height="18" rx="4" fill="#204663"/>
+  <path d="M41 43h5l4-5 5 5h8" fill="none" stroke="#72e2d7" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M56 54 40 74h11l-3 15 17-22H54z" fill="#227f87"/>
+</svg>

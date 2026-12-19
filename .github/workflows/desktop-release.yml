@@ -62,36 +62,20 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          $config = @{
-            directories = @{ output = 'release-ci' }
-            files = @('out/**/*', 'package.json')
-            npmRebuild = $false
-            nsis = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-setup.${ext}' }
-            portable = @{ artifactName = $env:ASSET_PREFIX + '-windows-x64-portable.${ext}' }
-          }
-          $config | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 release-win.json
-          pnpm exec electron-builder --config release-win.json --win nsis portable --x64 --publish never
+          pnpm exec electron-builder --win nsis portable --x64 --publish never --config.directories.output=release-ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = $env:RELEASE_TAG.Substring(1)
-          $app = Get-Item -LiteralPath 'release-ci/win-unpacked/ykc-charger-simulator.exe'
-          if ($app.VersionInfo.ProductVersion -notin @($version, "$version.0")) { throw 'Incorrect Windows app version' }
-          if (!(Test-Path -LiteralPath 'release-ci/win-unpacked/resources/app.asar')) { throw 'App archive not found' }
+          ./scripts/verify-windows-release.ps1 -OutputDirectory release-ci
           New-Item -ItemType Directory -Path release-assets | Out-Null
           foreach ($kind in @('setup', 'portable')) {
-            $file = Get-Item -LiteralPath "release-ci/$env:ASSET_PREFIX-windows-x64-$kind.exe"
-            if ($file.Length -lt 10000000) { throw "Invalid installer size: $($file.Name)" }
-            Copy-Item -LiteralPath $file.FullName -Destination release-assets
+            Copy-Item -LiteralPath "release-ci/$env:ASSET_PREFIX-windows-x64-$kind.exe" -Destination release-assets
           }
+          Copy-Item -LiteralPath 'release-ci/latest.yml' -Destination release-assets
       - name: Package and verify the macOS disk image
         if: runner.os == 'macOS'
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          jq -n --arg name "$ASSET_PREFIX-macos-$ARCH.dmg" '{
-            directories: {output:"release-ci"}, files:["out/**/*", "package.json"], npmRebuild:false,
-            mac: {identity:"-", hardenedRuntime:false, notarize:false}, dmg:{artifactName:$name}
-          }' > release-mac.json
-          pnpm exec electron-builder --config release-mac.json --mac dmg "--$ARCH" --publish never
+          pnpm exec electron-builder --mac dmg "--$ARCH" --publish never --config.directories.output=release-ci
           image="release-ci/$ASSET_PREFIX-macos-$ARCH.dmg"
           hdiutil verify "$image"
           mount_dir="$(mktemp -d)"
@@ -102,6 +86,9 @@ jobs:
           plist="$app/Contents/Info.plist"
           binary="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "${RELEASE_TAG#v}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" = "$(node -p 'require("./package.json").productName')"
+          icon="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist")"
+          test -s "$app/Contents/Resources/${icon%.icns}.icns"
           target="$ARCH"; if [[ "$ARCH" == x64 ]]; then target=x86_64; fi
           test "$(lipo -archs "$app/Contents/MacOS/$binary")" = "$target"
           test -s "$app/Contents/Resources/app.asar"
